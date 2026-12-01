@@ -1,5 +1,19 @@
 # AI Engineer: changelog
 
+## 0.18.0 (2026-12-01)
+
+- New: diesel-mechanical locomotives (DM3, DM1U, and modded manual-gearbox
+  locomotives). The engineer shifts through the gears as speed and load
+  change, cuts throttle and retarder to zero before every shift so the
+  transmission takes no power-shift damage, stages multi-box gear changes to
+  prevent over-revving, starts from neutral into 1st on gearboxes like the
+  DM1U, holds brakes while shifting at a stand on a grade, and eases
+  throttle if the engine or fluid coupler runs hot. Moving a gear lever
+  yourself hands control back to you.
+- Fixed: on a steam locomotive with **Fire: You**, low water in the gauge
+  glass now only warns you instead of stopping the train (low steam pressure
+  still stops it).
+
 ## 0.17.0 (2026-11-28)
 
 - New: yard sorting. On the map, a yard with two or more freight tracks (an

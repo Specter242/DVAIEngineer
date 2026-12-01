@@ -270,7 +270,7 @@ namespace AIEngineer.Game
             return GlassSpans.TryGetValue(livery, out var span) ? span.Show(level) : Mathf.InverseLerp(crownSheet, 1f, level);
         }
 
-        /// <summary>Why the train must stand now: no fire, no steam, or (the player firing) no water in sight; null when it may go.</summary>
+        /// <summary>Why the train must stand now: no fire (crew firing) or no steam; null when it may go.</summary>
         public string Waiting(bool standing)
         {
             var lighting = firebox != null && firebox.fireOnReadOut.Value < 0.5f && FiresItself;

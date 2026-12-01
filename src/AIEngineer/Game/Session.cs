@@ -47,7 +47,9 @@ namespace AIEngineer.Game
             Conductor = new Conductor(settings);
             Controls = new LocoControls(loco);
             lastTick = Time.time;
-            Unsupported = WhyUnsupported(loco);
+            Gearbox = ManualGearboxRig.For(loco);
+            Controls.Gearbox = Gearbox;
+            Unsupported = WhyUnsupported(loco, Gearbox);
             Steam = SteamCrew.For(loco);
             Controls.Steam = Steam != null;
             if (Steam != null)
@@ -60,6 +62,9 @@ namespace AIEngineer.Game
 
         /// <summary>A loco's traction motors; null for one without.</summary>
         public TractionMotors Motors { get; }
+
+        /// <summary>A diesel-mechanical loco's manual gearbox(es); null for one without.</summary>
+        public ManualGearboxRig Gearbox { get; }
 
         /// <summary>Working as a helper on a doubleheaded train, from the lead's whistle and levers; null otherwise.</summary>
         public Helper Helper { get; private set; }
@@ -102,7 +107,7 @@ namespace AIEngineer.Game
 
         public LocoControls Controls { get; }
 
-        /// <summary>Why this loco can't be driven yet (steam, a manual gearbox); null if it can.</summary>
+        /// <summary>Why this loco can't be driven yet; null if it can.</summary>
         public string Unsupported { get; }
 
         /// <summary>When this session next ticks, in Time.time.</summary>
@@ -612,6 +617,7 @@ namespace AIEngineer.Game
             // a run that ends or is canceled can't leave the engineer held.
             Engineer.Holding = WatchTheFuse(state)
                 ? TractionMotors.FuseStatus
+                : Gearbox != null && Gearbox.Faulted ? "Gearbox shift didn't confirm: holding power off"
                 : Jobs != null && Jobs.Planning ? "Planning the jobs' next moves"
                 : Sort != null && Sort.HoldingReason != null ? Sort.HoldingReason
                 : KeepTheOrdersCars(now) ?? Steam?.Waiting(standing);
@@ -671,12 +677,14 @@ namespace AIEngineer.Game
             {
                 // Once as it takes over: cut in the brake valve, take off the loco's hand brake.
                 Controls.Prepare();
+                if (Gearbox != null)
+                    Main.Log($"{Name}: manual gearbox: {Gearbox.Summary()}");
                 prepared = true;
             }
             bool? forward = null;
             if (output.Toward.HasValue)
                 forward = output.Toward.Value == FrontEnd;
-            Controls.Apply(output.Controls, forward, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed, now, state.SpeedTowardA);
+            Controls.Apply(output.Controls, forward, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed, now, state.SpeedTowardA, state.Slipping);
             if (Steam != null)
             {
                 var stopAhead = Engineer.Route != null ? Math.Max(0, Engineer.StopAt - Engineer.Progress) : double.PositiveInfinity;
@@ -1034,11 +1042,13 @@ namespace AIEngineer.Game
             }
             state.LocoMassShare = mass > 0 ? locoMass / mass : 0;
             state.RiseTowardA = length > 1 ? (endA.transform.position.y - endB.transform.position.y) / length : 0;
-            state.MotorHeat = Motors?.Temperature ?? 0;
+            state.MotorHeat = Motors != null ? Motors.Temperature : (Gearbox?.ThermalHeat ?? 0);
             state.MotorAmpsShare = Motors?.AmpsShare ?? 0;
-            state.Steam = Steam != null;
+            state.DrivetrainMaxSpeed = Gearbox != null ? Gearbox.MaxSafeSpeedMs : 0;
             var v = endA.train.GetForwardSpeed();
             state.SpeedTowardA = endA.isFrontCoupler ? v : -v;
+            state.PowerCut = Gearbox != null && Gearbox.WillCutPower(state.SpeedTowardA, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed);
+            state.Steam = Steam != null;
             state.Length = length;
             state.CarCount = set.cars.Count;
             state.PowerCars = power;
@@ -1311,16 +1321,13 @@ namespace AIEngineer.Game
             return cars.Count;
         }
 
-        internal static string WhyUnsupported(TrainCar loco)
+        internal static string WhyUnsupported(TrainCar loco, ManualGearboxRig gearbox = null)
         {
             var flow = loco.SimController?.simFlow;
             if (flow == null)
                 return "has no controls the engineer can work";
-            foreach (var comp in flow.OrderedSimComps)
-            {
-                if (comp is ManualTransmissionInput)
-                    return "has a manual gearbox, not supported yet";
-            }
+            if (ManualGearboxRig.HasManualTransmission(loco) && (gearbox ?? ManualGearboxRig.For(loco)) == null)
+                return "has a manual gearbox that the engineer can't read";
             return null;
         }
     }

@@ -34,6 +34,13 @@ namespace AIEngineer.AdapterCheck
             Check(AIEngineer.Game.TractionMotors.TemperatureField != null && AIEngineer.Game.TractionMotors.FuseField != null, "the traction motors' temperature and fuse exist");
             Check(AIEngineer.Game.TractionMotors.MaxAmpsField != null && AIEngineer.Game.TractionMotors.GeneratorAmpsField != null, "the traction generator's current and limit exist");
             Check(AccessTools.Field(typeof(LocoSim.Implementations.Boiler), "crownSheetNormalizedWaterLevel") != null, "the boiler's crown sheet level exists");
+            Check(AccessTools.Field(typeof(LocoSim.Implementations.PortReference), "port") != null, "PortReference.port exists (manual gearbox & steam)");
+            Check(typeof(LocoSim.Implementations.ManualTransmissionInput).GetField("controlExtIn") != null
+                && AccessTools.Field(typeof(LocoSim.Implementations.ManualTransmissionInput), "gear0IsNeutral") != null
+                && typeof(LocoSim.Implementations.SmoothTransmission).GetField("gearRatios") != null
+                && typeof(LocoSim.Implementations.DieselEngineDirect).GetField("engineRpm") != null
+                && AIEngineer.Game.ManualGearboxRig.DirectOverheatThresholdField != null,
+                "manual gearbox sim component fields exist");
             AppDomain.CurrentDomain.AssemblyResolve += Resolve;
             CheckLoads(AccessTools.DeclaredMethod(typeof(StartingItemsController), "InstantiateItem"), "the game's saved-item loader");
             CheckLoads(AccessTools.EnumeratorMoveNext(AccessTools.DeclaredMethod(typeof(GlobalShopController), "InstantiatePurchasedItems")), "the game's purchased-item loader");

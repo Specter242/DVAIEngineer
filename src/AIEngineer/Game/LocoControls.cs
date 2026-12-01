@@ -106,6 +106,18 @@ namespace AIEngineer.Game
         // What the engineer last asked for.
         private float lastAsk = float.NaN;
 
+        /// <summary>The normalized control setting <see cref="Set"/> will actually command after spring clamping and notch quantization.</summary>
+        public float Quantized(float want)
+        {
+            if (control == null)
+                return 0f;
+            want = Mathf.Clamp(Mathf.Clamp01(want), springLo, springHi);
+            var steps = cabNotches > 1 ? cabNotches - 1f
+                : control.IsNotched && control.NotchCount > 1f ? control.NotchCount - 1f
+                : 0f;
+            return steps >= 1f ? Mathf.Round(want * steps) / steps : want;
+        }
+
         public void Set(float want, float now)
         {
             if (control == null)
@@ -140,6 +152,26 @@ namespace AIEngineer.Game
                 settleUntil = now + SettleTime;
             }
             // What took (a blocked control keeps its value), not what was asked.
+            seen = control.Value;
+        }
+
+        /// <summary>
+        /// Drives the control to exact zero whenever it reads any positive value,
+        /// bypassing the normal movement deadband (required by the manual gearbox
+        /// zero-power-shift interlock).
+        /// </summary>
+        public void ForceZero(float now)
+        {
+            if (control == null)
+                return;
+            lastAsk = 0f;
+            landedAsk = float.NaN;
+            landedAt = float.NaN;
+            if (control.Value > 0f)
+            {
+                control.Set(0f);
+                settleUntil = now + SettleTime;
+            }
             seen = control.Value;
         }
 
@@ -199,6 +231,9 @@ namespace AIEngineer.Game
 
         /// <summary>A steam loco: the reverser is its cutoff, notched up as it gathers speed.</summary>
         public bool Steam { get; set; }
+
+        /// <summary>A diesel-mechanical loco's manual gearbox(es); null for any other loco.</summary>
+        public ManualGearboxRig Gearbox { get; set; }
 
         public LocoControls(TrainCar loco)
         {
@@ -266,6 +301,7 @@ namespace AIEngineer.Game
                     else
                         h.Hand.CabGone();
                 }
+                Gearbox?.CabStateChanged(cab, cabSettleUntil);
             }
             // Its levers are fitted over a frame or two (another mod's too): scan at 0.5 s
             // intervals across the settle window, plus one final scan once it ends.
@@ -299,6 +335,7 @@ namespace AIEngineer.Game
                 said = said == null ? new StringBuilder() : said.Append(", ");
                 said.Append(h.Name).Append(' ').Append(moved);
             }
+            Gearbox?.SettleCab(now, ref said);
             return said?.ToString();
         }
 
@@ -349,7 +386,7 @@ namespace AIEngineer.Game
             foreach (var h in hands)
                 if (h.Name == name)
                     return h.Hand.Movement;
-            return "";
+            return Gearbox?.Movement(name) ?? "";
         }
 
         public bool HasDynamicBrake => dynamicBrake.Present;
@@ -381,7 +418,7 @@ namespace AIEngineer.Game
             : locoBrake.TakenByPlayer(now) ? "loco brake"
             : dynamicBrake.TakenByPlayer(now) ? "dynamic brake"
             : throttle.TakenByPlayer(now) ? "throttle"
-            : null;
+            : Gearbox?.MovedByAnother(now);
 
         /// <summary>
         /// Whether all that was moved is the throttle, eased: what the
@@ -390,7 +427,7 @@ namespace AIEngineer.Game
         /// </summary>
         public bool OnlyThrottleEased(float now) =>
             throttle.TakenByPlayer(now) && throttle.Lowered && !reverser.TakenByPlayer(now) && !trainBrake.TakenByPlayer(now)
-            && !locoBrake.TakenByPlayer(now) && !dynamicBrake.TakenByPlayer(now);
+            && !locoBrake.TakenByPlayer(now) && !dynamicBrake.TakenByPlayer(now) && Gearbox?.MovedByAnother(now) == null;
 
         /// <summary>Takes the eased throttle as its own, and opens it no further for a few seconds.</summary>
         public void FollowEasedThrottle(float now)
@@ -425,6 +462,7 @@ namespace AIEngineer.Game
             locoBrake.Release();
             dynamicBrake.Release();
             reverser.Release();
+            Gearbox?.Release();
         }
 
         /// <summary>The way the reverser drives the loco: true toward its front, false back, null in neutral.</summary>
@@ -526,11 +564,30 @@ namespace AIEngineer.Game
         /// <param name="forward">Whether the loco moves toward its own front; null leaves the reverser.</param>
         /// <param name="standing">Whether the train stands: the reverser moves only then.</param>
         /// <param name="speed">Speed, m/s, either way: a steam loco's cutoff is notched up with it.</param>
-        public void Apply(ControlOutput output, bool? forward, bool standing, float now, double speed = 0)
+        /// <param name="slipping">Whether driven wheels are currently slipping.</param>
+        public void Apply(ControlOutput output, bool? forward, bool standing, float now, double speed = 0, bool slipping = false)
         {
             var power = (float)output.Throttle;
+            var dyn = (float)output.DynamicBrake;
             if (now < ceilingUntil)
                 power = Mathf.Min(power, throttleCeiling);
+            var shifting = false;
+            if (Gearbox != null)
+            {
+                var gearOut = Gearbox.Step(throttle.Value, dynamicBrake.Value, power, dyn, speed, standing, slipping, now);
+                if (gearOut.CutPower)
+                {
+                    // Zero-power-shift interlock: throttle and dynamic brake/retarder must stay at zero
+                    // before moving levers and through the transmission transition.
+                    power = 0f;
+                    dyn = 0f;
+                    shifting = true;
+                }
+                else if (gearOut.ThrottleScale < 1.0)
+                {
+                    power *= (float)gearOut.ThrottleScale;
+                }
+            }
             // Power asked and the throttle held at idle a while: close it once, as a driver resets
             // a power cut (Realistic Brakes cuts a diesel's power while the brake pipe is low, and
             // gives it back only once the pipe has recharged and the throttle is closed; the engineer
@@ -540,7 +597,15 @@ namespace AIEngineer.Game
             // (a DE2 under Realistic Brakes, 0.83 from idle, 2026-11-20).
             var since = float.IsNaN(lastApply) ? 0f : Mathf.Max(0f, now - lastApply);
             lastApply = now;
-            if (power > 0.05f && throttle.Value < 0.001f)
+            if (heldCeiling < 1f)
+            {
+                power = Mathf.Min(power, heldCeiling);
+                heldCeiling = Mathf.Min(1f, heldCeiling + HeldReopenRate * since);
+            }
+            // Only count "held at idle" when we are actually asking for a non-zero throttle setting
+            // after both our reopen ramp and notch quantization (coarse-notched throttles like DM1U
+            // round small power requests to notch 0; resetting on those deadlocks reopening).
+            if (!shifting && throttle.Quantized(power) > 0.05f && throttle.Value < 0.001f)
             {
                 if (float.IsNaN(heldAtIdleSince))
                     heldAtIdleSince = now;
@@ -548,16 +613,12 @@ namespace AIEngineer.Game
                 {
                     heldAtIdleSince = now;
                     heldCeiling = 0f;
+                    power = 0f;
                     Main.Log($"{loco.ID}: the throttle stays at idle with power asked (a power cut?); closing it to reset");
                 }
             }
             else
                 heldAtIdleSince = float.NaN;
-            if (heldCeiling < 1f)
-            {
-                power = Mathf.Min(power, heldCeiling);
-                heldCeiling = Mathf.Min(1f, heldCeiling + HeldReopenRate * since);
-            }
 
             if (Steam)
             {
@@ -593,13 +654,16 @@ namespace AIEngineer.Game
                     {
                         // The reverser moves only at a stand, and with the throttle shut
                         // (the game blocks it otherwise); until then, no power.
-                        throttle.Set(0f, now);
+                        throttle.ForceZero(now);
                         power = 0f;
                         if (standing)
                             reverser.Set(want, now);
                     }
                 }
-                throttle.Set(power, now);
+                if (shifting)
+                    throttle.ForceZero(now);
+                else
+                    throttle.Set(power, now);
             }
             if (sander != null)
             {
@@ -607,9 +671,17 @@ namespace AIEngineer.Game
                 if (Mathf.Abs(sander.Value - sand) > 0.01f)
                     sander.Set(sand);
             }
-            dynamicBrake.Set((float)output.DynamicBrake, now);
-            WorkLocoBrake((float)output.LocoBrake, (float)output.TrainBrake, now);
-            WorkTrainBrake((float)output.TrainBrake, now);
+            if (shifting)
+                dynamicBrake.ForceZero(now);
+            else
+                dynamicBrake.Set(dyn, now);
+            var locoBrakeOut = (float)output.LocoBrake;
+            var trainBrakeOut = (float)output.TrainBrake;
+            var holdStandingShift = shifting && standing;
+            if (holdStandingShift)
+                locoBrakeOut = Mathf.Max(locoBrakeOut, 1f);
+            WorkLocoBrake(locoBrakeOut, trainBrakeOut, now);
+            WorkTrainBrake(trainBrakeOut, now, holdNoRelease: holdStandingShift);
         }
 
         private void WorkLocoBrake(float level, float trainBrakeLevel, float now)
@@ -656,24 +728,30 @@ namespace AIEngineer.Game
             reverser.Set(want, now);
         }
 
-        private void WorkTrainBrake(float level, float now)
+        private void WorkTrainBrake(float level, float now, bool holdNoRelease = false)
         {
             if (!trainBrake.Present)
                 return;
-            if (level <= 0.01f)
-                BrakesMod.EnsureRunning(loco);
             var brakes = loco.brakeSystem;
             if (brakes == null || brakes.selfLappingController)
             {
+                if (holdNoRelease)
+                    level = Mathf.Max(level, trainBrake.Value);
+                if (!holdNoRelease && level <= 0.01f)
+                    BrakesMod.EnsureRunning(loco);
                 trainBrake.Set(level, now);
                 return;
             }
+            if (!holdNoRelease && level <= 0.01f)
+                BrakesMod.EnsureRunning(loco);
             // Manual lap: above 0.9 emergency, 0.5-0.9 apply, 0.1-0.5 lap, below release.
+            // During a standing gearbox shift (holdNoRelease), lap instead of releasing so cars
+            // never lose pipe pressure holding them on a grade.
             var target = Mathf.Lerp(6f, 4.5f, level);
             var pipe = brakes.brakePipePressure;
             float handle;
             if (level <= 0.01f || pipe < target - 0.12f)
-                handle = 0f;
+                handle = holdNoRelease ? 0.3f : 0f;
             else if (pipe > target + 0.06f)
                 handle = 0.7f;
             else

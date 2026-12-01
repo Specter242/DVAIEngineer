@@ -802,7 +802,7 @@ namespace AIEngineer.Diagnostics
             }
             Check("firing: low steam is warned of", said.Any(n => n.StartsWith("steam is down", StringComparison.Ordinal)), string.Join(" | ", said));
 
-            // Water out of sight, the train running.
+            // Water out of sight, the train running: warns the firing player without stopping the train.
             // Just in the bottom of the glass, over the crown sheet: under it the boiler would blow up.
             var lowLevel = Enumerable.Range(0, 200).Select(i => i / 200f).FirstOrDefault(l => crew.GlassAt(l) >= 0.05f);
             works.Force(13f, goodLevel);
@@ -810,25 +810,21 @@ namespace AIEngineer.Diagnostics
             for (var i = 0; i < 40 && Mathf.Abs(loco.GetForwardSpeed()) < 1.5f; i++)
                 yield return new WaitForSeconds(1);
             float dry = 0;
-            while (dry < 45 && !((s.Engineer.Status ?? "").StartsWith("Water out of sight", StringComparison.Ordinal) && Mathf.Abs(loco.GetForwardSpeed()) < 0.05f))
+            var slowed = false;
+            while (dry < 10)
             {
                 works.Force(13f, lowLevel);
                 yield return new WaitForSeconds(1);
                 dry += 1;
                 Listen();
+                if (Mathf.Abs(loco.GetForwardSpeed()) < 1.0f)
+                    slowed = true;
             }
             var dryStatus = s.Engineer.Status;
-            Check("firing: water out of sight stops the train", (dryStatus ?? "").StartsWith("Water out of sight", StringComparison.Ordinal) && said.Any(n => n.StartsWith("the water is out of sight", StringComparison.Ordinal)),
+            Check("firing: water out of sight warns without stopping the train",
+                !slowed && !(dryStatus ?? "").StartsWith("Water out of sight", StringComparison.Ordinal) && said.Any(n => n == "the water is out of sight in the glass"),
                 $"after {dry:F0} s at level {lowLevel:F2} (reads {crew.GlassReadForTest:F2} of the glass); status '{dryStatus}'; {loco.GetForwardSpeed() * 3.6f:F1} km/h");
-            var dryAt = loco.transform.position;
-            float wet = 0;
-            while (wet < 45 && Vector3.Distance(loco.transform.position, dryAt) < 4)
-            {
-                works.Force(13f, goodLevel);
-                yield return new WaitForSeconds(1);
-                wet += 1;
-            }
-            Check("firing: with water back it goes on by itself", Vector3.Distance(loco.transform.position, dryAt) >= 4, $"{Vector3.Distance(loco.transform.position, dryAt):F1} m in {wet:F0} s; status '{s.Engineer.Status}'");
+            works.Force(13f, goodLevel);
 
             // The fire out.
             if (works.Firebox != null && lit)
@@ -950,6 +946,188 @@ namespace AIEngineer.Diagnostics
             d.Stop(secure: true);
             yield return new WaitForSeconds(2);
             yield return ClearSpawned(new[] { loco, diesel });
+        }
+
+        /// <summary>
+        /// Diesel-mechanical self-test: DM3 (two 3-speed boxes, 7-gear ladder,
+        /// retarder) on the level and on a climb, and DM1U (single N+6 box,
+        /// starting from Neutral). Checks upshifting, downshifting on stop,
+        /// zero power-shift damage, and zero over-rev.
+        /// </summary>
+        private static IEnumerator Dm3Part()
+        {
+            var world = Host.World;
+            var level = LevelTracks(world);
+            var climbs = Climbs(world);
+            var levelTrack = level.FirstOrDefault(c => c.Length >= 800) ?? level.FirstOrDefault();
+            var climbTrack = climbs.FirstOrDefault(c => c.Grade >= 0.010 && c.Grade <= 0.020 && c.Length >= 400);
+
+            yield return Caught("dm3: level run", RunManualGearbox(world, "dm3: level run", levelTrack, "LocoDM3", hoppers: 1, targetKmh: 45, meters: 350, seconds: 120, startNeutral: false, isLevel: true, expectedBoxes: 2, expectedGears: 7, maxRpmLimit: 1050, maxRatioExpected: 9.5f));
+            yield return Caught("dm3: grade climb", RunManualGearbox(world, "dm3: grade climb", climbTrack, "LocoDM3", hoppers: 1, targetKmh: 35, meters: 220, seconds: 140, startNeutral: false, isLevel: false, expectedBoxes: 2, expectedGears: 7, maxRpmLimit: 1050, maxRatioExpected: 15.5f));
+            yield return Caught("dm1u: neutral start and run", RunManualGearbox(world, "dm1u: neutral start and run", levelTrack, "LocoDM1U", hoppers: 0, targetKmh: 35, meters: 200, seconds: 90, startNeutral: true, isLevel: true, expectedBoxes: 1, expectedGears: 6, maxRpmLimit: 2250, maxRatioExpected: 11.0f));
+        }
+
+        private static IEnumerator RunManualGearbox(
+            World world,
+            string name,
+            Slope slope,
+            string liveryId,
+            int hoppers,
+            double targetKmh,
+            double meters,
+            float seconds,
+            bool startNeutral,
+            bool isLevel,
+            int expectedBoxes,
+            int expectedGears,
+            float maxRpmLimit,
+            float maxRatioExpected)
+        {
+            if (slope == null || Livery(liveryId) == null)
+            {
+                Fail(name, slope == null ? "no free track" : $"no {liveryId} livery");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, new[] { liveryId }, hoppers, fromLowEnd: true, level: isLevel);
+            var cars = builtCars;
+            if (cars == null)
+            {
+                Fail(name, $"couldn't place {liveryId} on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.First(c => c.IsLoco);
+            var s = Host.SessionFor(loco, true);
+            if (s == null || s.Unsupported != null || s.Gearbox == null)
+            {
+                Fail(name, s == null ? "no session" : s.Unsupported ?? "no manual gearbox rig");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            Check($"{name}: gearbox rig", s.Gearbox.Model.BoxCount == expectedBoxes && s.Gearbox.Model.Ladder.Count == expectedGears,
+                $"{loco.ID} ({liveryId}): {s.Gearbox.Summary()}");
+
+            var flow = loco.SimController.simFlow;
+            var transmissions = flow.OrderedSimComps.OfType<SmoothTransmission>().ToList();
+            var inputs = flow.OrderedSimComps.OfType<ManualTransmissionInput>().ToList();
+            var direct = flow.OrderedSimComps.OfType<DieselEngineDirect>().FirstOrDefault();
+            var directDrive = flow.OrderedSimComps.OfType<DieselEngineDirectDrive>().FirstOrDefault();
+            var rpmPort = direct != null ? direct.engineRpm : directDrive?.engineRpmReadOut;
+            var configuredMaxRpm = direct != null ? direct.engineRpmMaxReadOut.Value : (directDrive != null ? directDrive.engineRpmMax : 0f);
+            var configuredIdleRpm = direct != null ? direct.engineIdleRpmNormalizedReadOut.Value * configuredMaxRpm : (directDrive != null ? directDrive.engineRpmIdle : 0f);
+
+            if (startNeutral && inputs.Count > 0)
+            {
+                inputs[0].controlExtIn.ExternalValueUpdate(0f);
+                yield return new WaitForSeconds(1.5f);
+            }
+
+            yield return HeldOnItsBrakes(s, cars);
+            float startRatio = 1f;
+            for (var i = 0; i < transmissions.Count; i++)
+                startRatio *= transmissions[i].gearRatioReadOut.Value;
+            if (startNeutral)
+                Check($"{name}: started in neutral", startRatio <= 0.01f, $"start ratio {startRatio:F2}");
+
+            var dmg = loco.GetComponent<DV.Damage.DamageController>();
+            var hasMechPt = dmg != null && dmg.mechanicalPT != null;
+            var mechBefore = hasMechPt ? dmg.mechanicalPT.HealthPercentage : -1f;
+
+            // Latch EVERY sim-tick power-shift damage pulse and peak RPM directly from port updates
+            // so 0.25 s polling and final settling can never miss a transient spike.
+            float latchedPowerShiftDmg = 0f;
+            float latchedPeakRpm = rpmPort != null ? rpmPort.Value : 0f;
+            int shiftEvents = 0;
+            Action<float> onRpm = v => { if (v > latchedPeakRpm) latchedPeakRpm = v; };
+            if (rpmPort != null)
+                rpmPort.ValueUpdatedInternally += onRpm;
+            var dmgHandlers = new List<(Port port, Action<float> handler)>();
+            var shiftHandlers = new List<(Port port, Action<float> handler)>();
+            foreach (var st in transmissions)
+            {
+                Action<float> onDmg = v => { if (v > 0f) latchedPowerShiftDmg += v; };
+                st.generatedDamageReadOut.ValueUpdatedInternally += onDmg;
+                dmgHandlers.Add((st.generatedDamageReadOut, onDmg));
+                Action<float> onShift = v => { if (v > 0.5f) shiftEvents++; };
+                st.gearChangeInProgressReadOut.ValueUpdatedInternally += onShift;
+                shiftHandlers.Add((st.gearChangeInProgressReadOut, onShift));
+            }
+
+            s.SetRoad(true, targetKmh / 3.6);
+            double run = 0;
+            float elapsed = 0f, peakSpeed = 0f, lowestRatio = float.MaxValue;
+            var derailed = false;
+
+            while (elapsed < seconds && run < meters)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var v = loco.GetForwardSpeed();
+                run += Math.Max(0, v) * 0.25;
+                peakSpeed = Mathf.Max(peakSpeed, Math.Abs(v) * 3.6f);
+                float combined = 1f;
+                for (var i = 0; i < transmissions.Count; i++)
+                    combined *= transmissions[i].gearRatioReadOut.Value;
+                if (combined > 0.1f && Math.Abs(v) > 0.5f)
+                    lowestRatio = Mathf.Min(lowestRatio, combined);
+                if (cars.Any(c => c == null || c.derailed))
+                {
+                    derailed = true;
+                    break;
+                }
+                if (Mathf.Abs(elapsed % 10f) < 0.2f)
+                    Line(string.Format(CultureInfo.InvariantCulture, "  {0}: t={1:F0} run={2:F0} m v={3:F1} km/h ratio={4:F1} rpm={5:F0} thr={6:F2} | {7}",
+                        name, elapsed, run, v * 3.6f, combined, rpmPort != null ? rpmPort.Value : 0f, s.Controls.Throttle, s.Engineer.Status));
+            }
+
+            // Command a stop and let it brake and downshift to rest (listeners stay active through final settling!).
+            s.SetRoad(true, 0);
+            float stopWait = 0f;
+            while (stopWait < 40f && Math.Abs(loco.GetForwardSpeed()) > 0.15f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                stopWait += 0.25f;
+            }
+            yield return new WaitForSeconds(3.0f);
+
+            // Detach listeners after final settling.
+            if (rpmPort != null)
+                rpmPort.ValueUpdatedInternally -= onRpm;
+            foreach (var h in dmgHandlers)
+                h.port.ValueUpdatedInternally -= h.handler;
+            foreach (var h in shiftHandlers)
+                h.port.ValueUpdatedInternally -= h.handler;
+
+            var mechAfter = hasMechPt ? dmg.mechanicalPT.HealthPercentage : -1f;
+            var mechLoss = hasMechPt ? mechBefore - mechAfter : 1f;
+            float endRatio = 1f;
+            for (var i = 0; i < transmissions.Count; i++)
+                endRatio *= transmissions[i].gearRatioReadOut.Value;
+            var firstRatio = (float)s.Gearbox.Model.FirstGearRatio;
+            // Match stock DieselEngineDirect.cs:212 over-rev threshold (engineRpm > engineRpmMax) with numerical tolerance only.
+            var rpmLimit = configuredMaxRpm > 1f ? Mathf.Min(maxRpmLimit, configuredMaxRpm + 1f) : maxRpmLimit;
+
+            var ok = !derailed
+                && hasMechPt
+                && rpmPort != null
+                && configuredMaxRpm > 1f
+                && latchedPeakRpm > configuredIdleRpm * 1.1f
+                && latchedPeakRpm <= rpmLimit
+                && shiftEvents > 0
+                && run >= meters * 0.9
+                && lowestRatio <= maxRatioExpected
+                && endRatio >= firstRatio - 0.5f
+                && latchedPowerShiftDmg == 0f
+                && mechLoss < 0.005f
+                && Math.Abs(loco.GetForwardSpeed()) < 0.3f;
+
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0}: {1:F0}/{2:F0} m in {3:F0} s, peak {4:F1} km/h, shifts {5}, lowest ratio {6:F1} (end {7:F1} vs 1st {8:F1}), peak {9:F0}/{10:F0} RPM, power-shift dmg {11:F1}, mech loss {12:P2}, end v {13:F1} km/h, derailed {14}",
+                slope.Name, run, meters, elapsed, peakSpeed, shiftEvents, lowestRatio, endRatio, firstRatio, latchedPeakRpm, rpmLimit, latchedPowerShiftDmg, mechLoss, loco.GetForwardSpeed() * 3.6f, derailed);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2);
+            yield return ClearSpawned(cars);
         }
     }
 }

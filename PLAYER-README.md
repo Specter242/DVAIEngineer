@@ -4,8 +4,8 @@ Give a locomotive an engineer, as in Railroader: send it to a spot on the
 map and it finds the way, sets the switches, and drives there, while you
 run another train. Queue more stops, couplings, and set-outs behind it.
 
-Diesel, electric, and steam locos (DE2, DE6, DH4, BE2, S060, S282, and
-similar modded ones); the DM3's manual gearbox isn't driven yet. On a steam
+Diesel (including diesel-mechanical DM3 and DM1U), electric, and steam locos
+(DE2, DE6, DH4, DM3, DM1U, BE2, S060, S282, and similar modded ones). On a steam
 loco the engineer works the regulator, the cutoff (full gear to start,
 notched up with speed), and the cylinder cocks (open while the cylinders
 are cold or have water in them), and waits for steam before it moves. With Realistic Firing installed, its automatic fireman is put to
@@ -198,7 +198,6 @@ Hover a setting's ? in the mod manager's window for more.
 - **Multiplayer:** only the host gives orders and drives; a client has no
   tablet pages. Every player needs the mod. Not yet tried in a
   multiplayer session.
-- The DM3 isn't driven (its manual gearbox).
 - Orders aren't saved with the game: after loading a save, give your
   engineers their orders again.
 - A job whose cars stand in two lots on one track, with other cars between

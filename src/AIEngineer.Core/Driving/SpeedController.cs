@@ -88,6 +88,9 @@ namespace AIEngineer.Core.Driving
         /// chattering once sand raises adhesion.
         /// </summary>
         public double UnsandedGripShare;
+
+        /// <summary>Whether traction power is currently suppressed by a manual gearbox shift or neutral engagement.</summary>
+        public bool PowerCut;
     }
 
     /// <summary>The train's controls as the engineer finds them.</summary>
@@ -782,6 +785,24 @@ namespace AIEngineer.Core.Driving
                 gradeStart = GradeStart.None;
             }
 
+            // Standing while a manual gearbox is engaging from neutral or shifting (even when
+            // BrakesDragging is false, e.g. a light DM1U on a grade): hold the train on its
+            // independent (and train brake on a grade) while signaling demand so neutral engages 1st.
+            if (input.PowerCut && speed < 0.05 && input.Target > 0.01)
+            {
+                braking = false;
+                var train = caps.HasTrainBrake
+                    ? (slow ? airSet : (Math.Abs(input.Uphill) >= t.GradeStartFrom || holdHard ? 1 : 0))
+                    : 0;
+                return new ControlOutput
+                {
+                    Throttle = Math.Max(throttle, 0.1),
+                    LocoBrake = 1,
+                    TrainBrake = train,
+                    Sand = input.Uphill >= t.GradeStartFrom,
+                };
+            }
+
             // Never let the target fall below a creep while a stop is still ahead,
             // or the train stops short and must start again. Not when ordered to
             // stand, and not with no stop ahead (the target is the target).
@@ -893,10 +914,10 @@ namespace AIEngineer.Core.Driving
                 var ahead = target - (speed + Math.Max(0, acceleration) * t.AccelerationLead);
                 // The integral only builds near the target, so it doesn't wind up on the way;
                 // but a train well under it and not gaining needs more than the proportional part.
-                var stalled = shortfall > 0.2 && acceleration < t.StallAcceleration && (shortfall > t.IntegralBand || Math.Abs(speed) < 0.3);
+                var stalled = !input.PowerCut && shortfall > 0.2 && acceleration < t.StallAcceleration && (shortfall > t.IntegralBand || Math.Abs(speed) < 0.3);
                 if (stalled)
                     integral = Clamp(integral + t.StallRamp * input.Dt, 0, 1);
-                else if (Math.Abs(ahead) < t.IntegralBand)
+                else if (!input.PowerCut && Math.Abs(ahead) < t.IntegralBand)
                     integral = Clamp(integral + t.ThrottleIntegral * ahead * input.Dt, 0, Math.Max(t.IntegralLimit, integral));
                 var wanted = Clamp(t.ThrottleGain * ahead + integral, 0, 1);
                 // Power against a set train brake only for a small correction: needing more, the train
@@ -906,9 +927,13 @@ namespace AIEngineer.Core.Driving
                     airSet = 0;
                     airSetAt = clock;
                 }
-                // Notch up gently; shut off at once.
+                // Notch up gently; shut off at once. While a manual gearbox cuts power to shift,
+                // keep the requested throttle steady instead of winding it up without traction.
                 var throttleWas = throttle;
-                throttle = wanted > throttle ? Math.Min(wanted, throttle + t.ThrottleRate * input.Dt) : wanted;
+                if (input.PowerCut)
+                    throttle = Math.Min(wanted, Math.Max(throttleWas, wanted > 0.05 ? 0.1 : 0));
+                else
+                    throttle = wanted > throttle ? Math.Min(wanted, throttle + t.ThrottleRate * input.Dt) : wanted;
                 if (input.Slipping)
                 {
                     // Once wheelslip is decaying quickly and pull is under the rail limit, the
@@ -1008,7 +1033,7 @@ namespace AIEngineer.Core.Driving
                 // A train that won't move under power: rest the motors rather than burn them.
                 // Not moving forward under power: standing, or rolling back down the grade;
                 // or its wheels only spinning.
-                if (speed < 0.1 && (throttle >= t.StallThrottle || clock < slipUntil))
+                if (!input.PowerCut && speed < 0.1 && (throttle >= t.StallThrottle || clock < slipUntil))
                 {
                     stalledFor += input.Dt;
                     if (stalledFor > t.StallLimit)
@@ -1054,6 +1079,10 @@ namespace AIEngineer.Core.Driving
             throttle = 0;
             integral = 0;
             var brake = Clamp(t.BrakeBase + t.BrakeGain * (-shortfall - brakeOff), 0, 1);
+            // Finishing a stop to 0 km/h (Road 0 / Halt): don't let proportional braking taper
+            // so low that a fluid-coupler loco's idle creep balances it above HoldStopped.
+            if (target <= 0.01 && speed < 2.0)
+                brake = Math.Max(brake, t.FinalTrainBrakeWithCars);
             if (slow)
             {
                 // The loco and dynamic brakes follow the overspeed; the train brake is set,
@@ -1090,7 +1119,7 @@ namespace AIEngineer.Core.Driving
             if (caps.HasDynamicBrake)
                 output.DynamicBrake = Clamp(brake * 1.5, 0, 1);
             if (caps.HasTrainBrake && !caps.PreferIndependent)
-                output.TrainBrake = caps.HasDynamicBrake ? Clamp((brake - 0.3) * 1.4, 0, 1) : brake;
+                output.TrainBrake = caps.HasDynamicBrake && target > 0.01 ? Clamp((brake - 0.3) * 1.4, 0, 1) : brake;
             else
             {
                 output.LocoBrake = brake;
@@ -1144,6 +1173,13 @@ namespace AIEngineer.Core.Driving
                 want = Math.Min(want, Math.Max(t.MotorEaseFloor, 1 - (input.MotorHeat - t.MotorEaseFrom) / t.MotorEaseSpan));
             if (gradeStart == GradeStart.None)
                 gradeStart = GradeStart.Against;
+            if (input.PowerCut)
+            {
+                // Keep both brakes firmly applied until the manual gearbox has engaged and restored traction.
+                // Signal small throttle demand so a neutral gearbox knows to engage 1st gear.
+                TakingUpPower = true;
+                return new ControlOutput { Throttle = Math.Max(throttle, 0.1), LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = true };
+            }
             // Against locked wheels the current climbs fast: taken up as far as the generator allows.
             if (input.AmpsShare > t.AmpsMost || input.Slipping)
                 throttle = Math.Max(0, throttle - t.SlipCut * input.Dt);

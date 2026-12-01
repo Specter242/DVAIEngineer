@@ -22,9 +22,9 @@ namespace AIEngineer.Core.Driving
     /// What steam lets the engineer do, and what it tells a player who has
     /// taken the firing (the "Fire: you" button). The engineer waits rather
     /// than works a regulator with nothing behind it; with the player firing
-    /// it also stops when the water is out of sight, since nobody else is
-    /// watching the glass. Each warning is given once, and again only after
-    /// things have come right.
+    /// it warns on low water, out-of-sight water, low steam, or a dead fire,
+    /// without stopping the train for water (boiler water stays the player's).
+    /// Each warning is given once, and again only after things have come right.
     /// </summary>
     public sealed class SteamWatch
     {
@@ -40,13 +40,13 @@ namespace AIEngineer.Core.Driving
         /// <summary>The water warning comes back once the glass is this far over <see cref="LowGlass"/>.</summary>
         public const double GlassRecovered = 0.1;
 
-        /// <summary>The glass this low counts as out of sight, as Realistic Firing's fireman calls it.</summary>
+        /// <summary>The glass this low counts as out of sight and draws a stronger warning (without stopping the train).</summary>
         public const double OutOfSightGlass = 0.1;
 
-        /// <summary>After stopping for water the train goes on once the glass is back to this.</summary>
+        /// <summary>The out-of-sight warning resets once the glass is back to this.</summary>
         public const double BackInSightGlass = 0.2;
 
-        private bool outOfSight, outOfSightTold, steamTold, waterTold, fireTold;
+        private bool outOfSightTold, steamTold, waterTold, fireTold;
 
         /// <summary>Whether the player does the firing: fire, water, blower, and damper are theirs.</summary>
         public bool PlayerFires { get; set; }
@@ -54,7 +54,7 @@ namespace AIEngineer.Core.Driving
         /// <summary>Forgets what has been said and seen, for a new turn at the loco.</summary>
         public void Reset()
         {
-            outOfSight = outOfSightTold = steamTold = waterTold = fireTold = false;
+            outOfSightTold = steamTold = waterTold = fireTold = false;
         }
 
         /// <summary>
@@ -63,22 +63,8 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public string Hold(BoilerReading r, bool standing, bool lighting)
         {
-            if (PlayerFires)
-            {
-                if (!double.IsNaN(r.Glass))
-                {
-                    if (r.Glass <= OutOfSightGlass)
-                        outOfSight = true;
-                    else if (r.Glass >= BackInSightGlass)
-                        outOfSight = false;
-                }
-                if (outOfSight)
-                    return "Water out of sight: waiting for you to fill the boiler";
-            }
-            else if (lighting && standing)
-            {
+            if (!PlayerFires && lighting && standing)
                 return "Lighting the fire";
-            }
             if (r.Pressure >= NoSteamPressure && (!standing || r.Pressure >= r.StartPressure))
                 return null;
             return PlayerFires
@@ -95,14 +81,17 @@ namespace AIEngineer.Core.Driving
                 fireTold = false;
             if (r.Pressure >= r.StartPressure + SteamRecovered)
                 steamTold = false;
-            if (!double.IsNaN(r.Glass) && r.Glass >= LowGlass + GlassRecovered)
-                waterTold = false;
-            if (!outOfSight)
-                outOfSightTold = false;
-            if (outOfSight && !outOfSightTold)
+            if (!double.IsNaN(r.Glass))
+            {
+                if (r.Glass >= LowGlass + GlassRecovered)
+                    waterTold = false;
+                if (r.Glass >= BackInSightGlass)
+                    outOfSightTold = false;
+            }
+            if (!double.IsNaN(r.Glass) && r.Glass <= OutOfSightGlass && !outOfSightTold)
             {
                 outOfSightTold = waterTold = true;
-                return "the water is out of sight in the glass: the engineer is stopping until you fill the boiler";
+                return "the water is out of sight in the glass";
             }
             if (r.FireLit == false && !fireTold)
             {

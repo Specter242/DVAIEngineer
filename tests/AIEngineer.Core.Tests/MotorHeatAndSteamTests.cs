@@ -151,13 +151,18 @@ public class MotorHeatAndSteamTests
     }
 
     [Fact]
-    public void WaterOutOfSightStopsTheTrainUntilItIsBackInTheGlass()
+    public void LowOrOutOfSightWaterWarnsWithoutStoppingTheTrain()
     {
         var watch = new SteamWatch { PlayerFires = true };
         Assert.Null(watch.Hold(Boiler(glass: 0.15), standing: false, lighting: false));
-        Assert.StartsWith("Water out of sight", watch.Hold(Boiler(glass: 0.1), standing: false, lighting: false));
-        Assert.StartsWith("Water out of sight", watch.Hold(Boiler(glass: 0.15), standing: true, lighting: false));
-        Assert.Null(watch.Hold(Boiler(glass: 0.2), standing: true, lighting: false));
+        Assert.Null(watch.Hold(Boiler(glass: 0.1), standing: false, lighting: false));
+        Assert.Null(watch.Hold(Boiler(glass: 0.0), standing: false, lighting: false));
+        Assert.Null(watch.Hold(Boiler(glass: 0.0), standing: true, lighting: false));
+        Assert.Equal("the water is out of sight in the glass", watch.NextWarning(Boiler(glass: 0.05)));
+        Assert.Null(watch.NextWarning(Boiler(glass: 0.05)));
+        // Back above BackInSightGlass resets the out-of-sight warning.
+        Assert.Null(watch.NextWarning(Boiler(glass: 0.25)));
+        Assert.Equal("the water is out of sight in the glass", watch.NextWarning(Boiler(glass: 0.05)));
     }
 
     [Fact]
@@ -207,8 +212,8 @@ public class MotorHeatAndSteamTests
     public void WaterOutOfSightIsSaidOnceAndTheCrewIsToldNothing()
     {
         var watch = new SteamWatch { PlayerFires = true };
-        watch.Hold(Boiler(glass: 0.05), standing: false, lighting: false);
-        Assert.StartsWith("the water is out of sight", watch.NextWarning(Boiler(glass: 0.05)));
+        Assert.Null(watch.Hold(Boiler(glass: 0.05), standing: false, lighting: false));
+        Assert.Equal("the water is out of sight in the glass", watch.NextWarning(Boiler(glass: 0.05)));
         Assert.Null(watch.NextWarning(Boiler(glass: 0.05)));
         Assert.Null(new SteamWatch().NextWarning(Boiler(1, 0, false)));
     }

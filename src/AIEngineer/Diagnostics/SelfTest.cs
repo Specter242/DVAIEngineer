@@ -378,6 +378,8 @@ namespace AIEngineer.Diagnostics
                 yield return Caught("fire button", FireButtonPart());
             if (only != null && only.Contains("conductor"))
                 yield return Caught("conductor", ConductorPart());
+            if (only != null && only.Contains("dm3"))
+                yield return Caught("dm3", Dm3Part());
 
             Line($"slowest engineer tick {Session.SlowestTickMs:F2} ms; slowest job-run tick {Session.SlowestJobsTickMs:F2} ms");
             Finish();

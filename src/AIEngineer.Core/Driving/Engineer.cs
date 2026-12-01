@@ -97,6 +97,12 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The locos' share of the train's mass, 0 to 1 (1 running light; 0 when unknown).</summary>
         public double LocoMassShare;
+
+        /// <summary>Safe drivetrain speed cap from a manual gearbox's top gear (or neutral engagement limit), m/s; 0 for no cap.</summary>
+        public double DrivetrainMaxSpeed;
+
+        /// <summary>Whether traction power is currently suppressed by a manual gearbox shift or neutral engagement.</summary>
+        public bool PowerCut;
     }
 
     /// <summary>What the engineer needs of the world: the network, the switches, and who stands where.</summary>
@@ -745,7 +751,7 @@ namespace AIEngineer.Core.Driving
             var lastLeg = legIndex == route.Legs.Count - 1;
             var coupling = lastLeg && wp.Action == WaypointAction.Couple;
             var legEnd = lastLeg ? waypointAt : leg.Length;
-            var cap = Settings.MaxSpeed;
+            var cap = train.DrivetrainMaxSpeed > 0 ? Math.Min(Settings.MaxSpeed, train.DrivetrainMaxSpeed) : Settings.MaxSpeed;
             var stopAt = legEnd;
             var reason = lastLeg ? "waypoint" : "reversal";
             var lookahead = Math.Max(300, braking.DistanceToSlow(Math.Max(speed, cap), 0) + 150);
@@ -837,6 +843,7 @@ namespace AIEngineer.Core.Driving
                 GripShare = train.GripShare,
                 FinalDeceleration = IndependentOnly(train) ? braking.Deceleration : 0,
                 UnsandedGripShare = train.UnsandedGripShare,
+                PowerCut = train.PowerCut,
             }, Controls(train));
             if (WaitForAir(train, ref output))
                 return;
@@ -946,6 +953,7 @@ namespace AIEngineer.Core.Driving
                     AmpsShare = train.MotorAmpsShare,
                     GripShare = train.GripShare,
                     UnsandedGripShare = train.UnsandedGripShare,
+                    PowerCut = train.PowerCut,
                 }, Controls(train));
             if (WaitForAir(train, ref output))
             {
@@ -1270,6 +1278,8 @@ namespace AIEngineer.Core.Driving
                 return;
             var braking = Braking(train);
             var cap = Mode == EngineerMode.Road ? RoadSpeed : Math.Min(Settings.YardSpeed, Settings.MaxSpeed);
+            if (train.DrivetrainMaxSpeed > 0)
+                cap = Math.Min(cap, train.DrivetrainMaxSpeed);
             var lookahead = Math.Max(250, braking.DistanceToSlow(Math.Max(speed, cap), 0) + 150);
 
             double progress = 0;
@@ -1341,6 +1351,7 @@ namespace AIEngineer.Core.Driving
                 GripShare = train.GripShare,
                 FinalDeceleration = IndependentOnly(train) ? braking.Deceleration : 0,
                 UnsandedGripShare = train.UnsandedGripShare,
+                PowerCut = train.PowerCut,
             }, Controls(train));
             if (WaitForAir(train, ref output))
                 return;
