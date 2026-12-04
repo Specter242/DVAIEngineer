@@ -2,6 +2,11 @@
   "Releases": [
     {
       "Id": "AIEngineer",
+      "Version": "0.19.0",
+      "DownloadUrl": "https://github.com/Specter242/DVAIEngineer/releases/download/v0.19.0/AIEngineer-0.19.0.zip"
+    },
+    {
+      "Id": "AIEngineer",
       "Version": "0.18.0",
       "DownloadUrl": "https://github.com/Specter242/DVAIEngineer/releases/download/v0.18.0/AIEngineer-0.18.0.zip"
     },
