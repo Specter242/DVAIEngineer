@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using AIEngineer.Core.Driving;
 using AIEngineer.Core.Routing;
 using AIEngineer.Core.Tracks;
+using DV.ECS.Train;
 using DV.MultipleUnit;
 using DV.Simulation.Controllers;
 using DV.ThingTypes;
@@ -21,7 +22,8 @@ namespace AIEngineer.Game
     /// </summary>
     internal sealed class Session
     {
-        private const float StartRetrySeconds = 20f;
+        private const float StartRetrySeconds = 22f;
+        private const float ColdStartCrankSeconds = 18f;
 
         /// <summary>How many times a shut-down loco is started before the engineer gives it up.</summary>
         private const int StartTries = 3;
@@ -32,12 +34,24 @@ namespace AIEngineer.Game
         private readonly World world;
         private float lastTick;
         private float lastStartAttempt = float.NegativeInfinity;
+        private float crankingUntil = float.NegativeInfinity;
         private int startAttempts;
         private bool standing;
         private bool fuseTold;
         private bool easedNoted;
         private bool prepared;
         private bool keeping;
+        private readonly WhistleDirector whistleDirector = new WhistleDirector();
+        private readonly WhistlePlayer whistlePlayer = new WhistlePlayer();
+        private bool hornCommanded;
+
+#if !PUBLIC_RELEASE
+        /// <summary>Driving whistle signals sounded by this session (for the self-test).</summary>
+        internal readonly List<(float Time, DrivingSignal Signal)> WhistleHistoryForTest = new List<(float, DrivingSignal)>();
+
+        /// <summary>Total seconds the AI engineer commanded sand on across all sessions (for the self-test).</summary>
+        internal static double SandSecondsForTest;
+#endif
 
         public Session(TrainCar loco, World world, EngineerSettings settings)
         {
@@ -55,6 +69,7 @@ namespace AIEngineer.Game
             if (Steam != null)
                 Steam.PlayerFires = Main.Settings.PlayerFiresNewEngineers;
             Motors = TractionMotors.For(loco);
+            Thermal = Motors == null && Gearbox == null && Steam == null ? DrivetrainThermal.For(loco) : null;
         }
 
         /// <summary>A steam loco's fire, water, and cylinder cocks; null for any other loco.</summary>
@@ -63,30 +78,123 @@ namespace AIEngineer.Game
         /// <summary>A loco's traction motors; null for one without.</summary>
         public TractionMotors Motors { get; }
 
+        /// <summary>Normalized hydraulic/engine thermal watch for locos without traction motors or manual gearboxes (e.g. DH4); null otherwise.</summary>
+        public DrivetrainThermal Thermal { get; }
+
         /// <summary>A diesel-mechanical loco's manual gearbox(es); null for one without.</summary>
         public ManualGearboxRig Gearbox { get; }
 
-        /// <summary>Working as a helper on a doubleheaded train, from the lead's whistle and levers; null otherwise.</summary>
-        public Helper Helper { get; private set; }
+        /// <summary>Whether this session is currently mid-blast on a driving whistle/horn signal.</summary>
+        public bool WhistleActive => whistlePlayer.Active;
 
         /// <summary>
-        /// Makes this steam loco the helper on the train the player drives
-        /// from <paramref name="lead"/>; returns why it can't, or null.
+        /// Drives the loco's horn/whistle while a driving signal is active, called from
+        /// <see cref="Host"/> only when <see cref="WhistleActive"/> is true (zero per-frame
+        /// cost while quiet). Holds the horn on each frame during a blast so spring-back
+        /// steam cords stay pulled, and releases once on gaps and completion.
+        /// </summary>
+        public void TickWhistle(float now)
+        {
+            if (Loco == null || !Controls.HasHorn || Helper != null || Engineer.Mode == EngineerMode.Off
+                || (Main.Settings != null && !Main.Settings.WhistleSignals))
+            {
+                CancelWhistle();
+                return;
+            }
+            var on = whistlePlayer.Sample(now, out var finished);
+            if (on)
+            {
+                Controls.SetHorn(1f);
+                hornCommanded = true;
+            }
+            else if (hornCommanded || finished)
+            {
+                Controls.SetHorn(0f);
+                hornCommanded = false;
+            }
+        }
+
+        /// <summary>Immediately stops any active driving whistle/horn signal and releases the control.</summary>
+        public void CancelWhistle()
+        {
+            whistlePlayer.Cancel();
+            if (hornCommanded)
+            {
+                hornCommanded = false;
+                if (Loco != null)
+                {
+                    try
+                    {
+                        Controls.SetHorn(0f);
+                    }
+                    catch (Exception e)
+                    {
+                        Main.Warn($"{Name}: couldn't release its horn: {e.GetBaseException().Message}");
+                    }
+                }
+            }
+        }
+
+        /// <summary>Working as a helper on a doubleheaded train, from the lead's whistle/horn and levers; null otherwise.</summary>
+        public Helper Helper { get; private set; }
+
+        private readonly List<TrainCar> helperMuGroup = new List<TrainCar>(4);
+        private readonly Dictionary<TrainCar, (TractionMotors Motors, DrivetrainThermal Thermal)> partnerSensors =
+            new Dictionary<TrainCar, (TractionMotors, DrivetrainThermal)>();
+        private float lastMuStartAttempt = float.NegativeInfinity;
+
+        /// <summary>Whether the UI should offer to make <paramref name="loco"/> a helper to <paramref name="lead"/>.</summary>
+        public static bool CanOfferHelper(TrainCar loco, TrainCar lead)
+        {
+            if (loco == null || lead == null || lead == loco || lead.trainset == null || lead.trainset != loco.trainset)
+                return false;
+            var existing = Host.SessionFor(loco, false);
+            if (existing != null && existing.Unsupported != null)
+                return false;
+            if (MultipleUnitLink.AreLinked(loco, lead))
+                return false;
+            var tx = MultipleUnitLink.WirelessTransmitterOf(loco);
+            if (tx != null && tx != loco)
+                return false;
+            if (Host.MuHelperFor(loco) != null)
+                return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Makes this loco the helper on the train the player drives from
+        /// <paramref name="lead"/>; returns why it can't, or null.
         /// </summary>
         public string SetHelper(TrainCar lead)
         {
-            if (Steam == null)
-                return "only a steam loco helps by the whistle (diesels and electrics work in multiple)";
+            if (Unsupported != null)
+                return $"{Name} {Unsupported}";
+            if (!Controls.Usable)
+                return "its controls can't be worked from here";
             if (lead == null || lead == Loco || lead.trainset == null || lead.trainset != Loco.trainset)
                 return "it must be coupled in the train you drive";
+            if (MultipleUnitLink.AreLinked(Loco, lead))
+                return $"it is already linked in MU with {lead.ID} (disconnect the MU cable or wireless channel first)";
+            var tx = MultipleUnitLink.WirelessTransmitterOf(Loco);
+            if (tx != null && tx != Loco)
+                return $"it is controlled wirelessly by {tx.ID} (make {tx.ID} the helper instead)";
+            var muHelper = Host.MuHelperFor(Loco);
+            if (muHelper != null && muHelper != Loco)
+                return $"{muHelper.ID} is already helping for this MU group";
             var helper = new Helper(this, lead);
-            if (!helper.Usable)
-                return $"{lead.ID} has no whistle or levers it can read";
+            if (!helper.HasLevers)
+                return $"{lead.ID} has no throttle or reverser levers it can read";
+            if (!helper.HasWhistle)
+                return $"{lead.ID} has no whistle or horn it can hear";
             Stop(secure: false);
+            // Release handbrakes on the helper and any MU'd partner locos behind it so they don't drag.
+            MultipleUnitLink.CollectGroup(Loco, helperMuGroup);
+            for (var i = 0; i < helperMuGroup.Count; i++)
+                helperMuGroup[i]?.SimController?.controlsOverrider?.Handbrake?.Set(0f);
             Helper = helper;
             Engineer.SetHelper(helper.Status);
             Main.Notify($"AI engineer: {Name} is your helper on {lead.ID}'s train: two long to go, one short to stop, three short (standing) to back up; it answers two short.");
-            Main.Log($"{Name}: helper to {lead.ID}, {(Vector3.Dot(Loco.transform.forward, lead.transform.forward) > 0 ? "facing the same way" : "facing the other way")}; its whistle heard from {helper.HeardFrom}");
+            Main.Log($"{Name}: helper to {lead.ID}, {(Vector3.Dot(Loco.transform.forward, lead.transform.forward) > 0 ? "facing the same way" : "facing the other way")}; {(helperMuGroup.Count > 1 ? $"MU group of {helperMuGroup.Count}; " : "")}whistle/horn heard from {helper.HeardFrom}");
             return null;
         }
 
@@ -142,12 +250,22 @@ namespace AIEngineer.Game
         public bool Idle => standing && Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count == 0
             && (Jobs == null || Jobs.WaitingOnPlayer) && Sort == null;
 
-        /// <summary>The player at this loco's controls: aboard its train, or holding a remote paired to it.</summary>
+        /// <summary>The player at this loco's controls: aboard its train (or in the helper's own cab while helping), or holding a remote paired to it.</summary>
         private bool PlayerAtControls()
         {
             var car = PlayerManager.Car;
-            if (car != null && car.trainset != null && car.trainset == Loco.trainset)
-                return true;
+            if (car != null)
+            {
+                if (Engineer.Mode == EngineerMode.Helper)
+                {
+                    if (car == Loco)
+                        return true;
+                }
+                else if (car.trainset != null && car.trainset == Loco.trainset)
+                {
+                    return true;
+                }
+            }
             var remote = Loco.SimController != null ? Loco.SimController.remoteController : null;
             return remote != null && remote.IsPaired;
         }
@@ -293,6 +411,7 @@ namespace AIEngineer.Game
             Engineer.SetOff();
             Helper?.Release();
             Helper = null;
+            partnerSensors.Clear();
             try
             {
                 Steam?.Release();
@@ -308,13 +427,16 @@ namespace AIEngineer.Game
                 if (Loco != null && secure && wasOn && Controls.Usable)
                 {
                     if (helping)
-                        Controls.Help(0f, null, 1f, Time.time);
+                        Controls.SecureHelper(Time.time);
                     else
                         Controls.Secure(Time.time);
                 }
             }
             finally
             {
+                CancelWhistle();
+                whistleDirector.Reset();
+                ReleaseStarter();
                 Controls.Release();
                 Keep(false);
                 prepared = false;
@@ -528,6 +650,8 @@ namespace AIEngineer.Game
                 return;
             if (Engineer.Mode == EngineerMode.Off)
             {
+                CancelWhistle();
+                whistleDirector.Reset();
                 Keep(false);
                 prepared = false;
                 return;
@@ -550,6 +674,8 @@ namespace AIEngineer.Game
                 Main.Notify($"AI engineer: {Name}'s controls can't be worked from here.");
                 return;
             }
+            if (Engineer.Mode == EngineerMode.Helper && !CheckHelperCouplingAndMu())
+                return;
             var settled = Controls.WatchCab(now);
             if (settled != null)
                 Main.Log($"{Name}: its cab settled the {settled} (not your hand)");
@@ -591,24 +717,41 @@ namespace AIEngineer.Game
             standing = Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed;
             if (state.CanMove)
             {
+                if (!float.IsNegativeInfinity(crankingUntil))
+                    ReleaseStarter();
                 startAttempts = 0;
             }
-            else if (Main.Settings.AutoStart && now - lastStartAttempt > StartRetrySeconds)
+            else if (Main.Settings.AutoStart)
             {
-                if (startAttempts >= StartTries)
+                if (now < crankingUntil)
                 {
-                    Stop(secure: true);
-                    Main.Notify($"AI engineer: {Name} won't start (out of fuel, or a fuse?); the engineer has let go.");
-                    return;
+                    // Keep holding the starter continuously across cold-start crank windows (e.g. Dynamic Seasons winter).
+                    Loco.SimController?.controlsOverrider?.Starter?.Set(1f);
                 }
-                lastStartAttempt = now;
-                startAttempts++;
-                StartupHelper.Startup(Loco);
+                else
+                {
+                    if (!float.IsNegativeInfinity(crankingUntil))
+                        ReleaseStarter();
+                    if (now - lastStartAttempt > StartRetrySeconds)
+                    {
+                        if (startAttempts >= StartTries)
+                        {
+                            Stop(secure: true);
+                            Main.Notify($"AI engineer: {Name} won't start (out of fuel, or a fuse?); the engineer has let go.");
+                            return;
+                        }
+                        lastStartAttempt = now;
+                        startAttempts++;
+                        BeginStart(now);
+                    }
+                }
             }
 
             if (Engineer.Mode == EngineerMode.Helper)
             {
-                TickHelper(now, state);
+                CancelWhistle();
+                whistleDirector.Reset();
+                TickHelper(now, dt, state);
                 return;
             }
 
@@ -672,7 +815,11 @@ namespace AIEngineer.Game
             WatchForTrouble(state, now);
             WatchForStanding(now);
             if (!output.Active)
+            {
+                CancelWhistle();
+                whistleDirector.Reset();
                 return;
+            }
             if (!prepared)
             {
                 // Once as it takes over: cut in the brake valve, take off the loco's hand brake.
@@ -685,6 +832,11 @@ namespace AIEngineer.Game
             if (output.Toward.HasValue)
                 forward = output.Toward.Value == FrontEnd;
             Controls.Apply(output.Controls, forward, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed, now, state.SpeedTowardA, state.Slipping);
+#if !PUBLIC_RELEASE
+            if (output.Controls.Sand && dt > 0f)
+                SandSecondsForTest += dt;
+#endif
+            TickDrivingWhistle(now, in state, in output);
             if (Steam != null)
             {
                 var stopAhead = Engineer.Route != null ? Math.Max(0, Engineer.StopAt - Engineer.Progress) : double.PositiveInfinity;
@@ -692,6 +844,8 @@ namespace AIEngineer.Game
                 TickSteam(now, (float)output.Controls.Throttle, state.SpeedTowardA, stopAhead, road);
             }
 
+            if (output.SetHandbrakes > 0)
+                SetHandbrakes(output.SetHandbrakes);
             if (output.ReleaseHandbrakes)
                 ReleaseHandbrakes();
             if (output.CoupleAt.HasValue)
@@ -718,6 +872,55 @@ namespace AIEngineer.Game
                 SlowestJobsTickMs = Math.Max(SlowestJobsTickMs, ms);
                 if (ms > SlowTickMs)
                     Main.Warn($"{Name}: sorting yard took {ms:F1} ms this tick ({Sort?.Status})");
+            }
+        }
+
+        /// <summary>
+        /// Starts a shut-down loco. Uses stock <see cref="StartupHelper.Startup"/> for steam,
+        /// and flips fuses + holds the starter continuously for up to <see cref="ColdStartCrankSeconds"/>
+        /// on diesels/electrics so cold-weather mods (e.g. Dynamic Seasons winter) finish cranking
+        /// instead of being cut off at stock StartupHelper's 6 s timeout.
+        /// </summary>
+        private void BeginStart(float now)
+        {
+            if (Loco == null)
+                return;
+            if (CarTypes.IsSteamLocomotive(Loco.carLivery))
+            {
+                StartupHelper.Startup(Loco);
+                return;
+            }
+            var sim = Loco.SimController;
+            var flow = sim?.SimulationFlow;
+            var ov = sim?.controlsOverrider;
+            if (sim == null || flow == null || ov == null)
+            {
+                StartupHelper.Startup(Loco);
+                return;
+            }
+            ov.BrakeCutout?.Set(1f);
+            ov.Handbrake?.Set(0f);
+            ov.IndependentBrake?.Set(1f);
+            if (Loco.brakeSystem != null && Loco.brakeSystem.hasCompressor)
+                Loco.brakeSystem.SetMainReservoirPressure(9f);
+            for (var i = 0; i < flow.AllFuses.Count; i++)
+                flow.AllFuses[i].ChangeState(true);
+            if (ov.Starter != null)
+            {
+                ov.Starter.Set(1f);
+                crankingUntil = now + ColdStartCrankSeconds;
+            }
+        }
+
+        private void ReleaseStarter()
+        {
+            crankingUntil = float.NegativeInfinity;
+            try
+            {
+                Loco?.SimController?.controlsOverrider?.Starter?.Set(0f);
+            }
+            catch (Exception)
+            {
             }
         }
 
@@ -772,17 +975,259 @@ namespace AIEngineer.Game
             return colon > 0 ? status.Substring(0, colon) : status;
         }
 
-        /// <summary>A helper's tick: its levers from the lead's, its fire seen to; let go if the lead is no longer in its train.</summary>
-        private void TickHelper(float now, TrainState state)
+        /// <summary>Evaluates rulebook whistle/horn triggers at the engineer's tick rate (zero allocation).</summary>
+        private void TickDrivingWhistle(float now, in TrainState state, in EngineerOutput output)
+        {
+            if (!Controls.HasHorn || (Main.Settings != null && !Main.Settings.WhistleSignals))
+            {
+                if (whistlePlayer.Active || hornCommanded)
+                    CancelWhistle();
+                whistleDirector.Reset();
+                return;
+            }
+
+            var leg = Engineer.ActiveLeg;
+            var progress = Engineer.Progress;
+            var toStop = leg != null ? Math.Max(0.0, Engineer.StopAt - progress) : 0.0;
+            var absSpeed = Math.Abs(state.SpeedTowardA);
+
+            var starting = !Engineer.HoldingForStart && output.Toward.HasValue && Engineer.TargetSpeed > 0.2
+                && (output.Controls.Throttle > 0.01
+                    || (output.Controls.LocoBrake < 0.05 && output.Controls.TrainBrake < 0.05 && !state.PowerCut));
+
+            var braking = output.Controls.Throttle <= 0.01
+                && (output.Controls.LocoBrake > 0.05 || output.Controls.TrainBrake > 0.05);
+            var stopping = (braking && (Engineer.TargetSpeed <= 0.8 || toStop <= 35.0
+                    || (Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count == 0)
+                    || !output.Toward.HasValue))
+                || (output.Controls.Throttle <= 0.01 && Engineer.TargetSpeed <= 0.1 && toStop <= 10.0);
+
+            var net = world.Network;
+            var trackStations = net?.TrackStations;
+            var curStation = StationOf(trackStations, state.EndA.Track) ?? StationOf(trackStations, state.EndB.Track);
+
+            var ctx = new WhistleContext
+            {
+                Now = now,
+                Speed = state.SpeedTowardA,
+                TargetSpeed = Engineer.TargetSpeed,
+                ToStop = toStop,
+                Active = true,
+                MovingForward = output.Toward.HasValue ? output.Toward.Value == state.LocoFront : (Controls.ReverserForward ?? true),
+                Starting = starting,
+                Stopping = stopping,
+                OnYardTrack = curStation != null,
+                CurrentStation = curStation,
+            };
+
+            if (leg != null && absSpeed >= 1.0)
+            {
+                if (net?.Crossings != null && net.Crossings.TryFindNextCrossing(leg, progress, 250.0, out var cId, out var cDist))
+                {
+                    ctx.HasCrossingAhead = true;
+                    ctx.CrossingId = cId;
+                    ctx.CrossingDistance = cDist;
+                }
+                if (curStation == null && trackStations != null && CrossingIndex.TryFindNextStation(leg, progress, 360.0, trackStations, out var stAhead, out var stDist))
+                {
+                    ctx.HasStationAhead = true;
+                    ctx.StationAhead = stAhead;
+                    ctx.StationDistance = stDist;
+                }
+            }
+
+            var signal = whistleDirector.Update(in ctx);
+            if (!signal.HasValue)
+                return;
+
+            var timing = Main.Settings != null ? Main.Settings.Whistle : WhistleTiming.Default;
+            if (!whistlePlayer.Play(signal.Value, now, timing))
+                return;
+
+#if !PUBLIC_RELEASE
+            WhistleHistoryForTest.Add((now, signal.Value));
+#endif
+            if (Main.Settings == null || Main.Settings.LogWhistle)
+            {
+                var detail = signal.Value == DrivingSignal.Crossing ? $" ({ctx.CrossingDistance:F0} m)"
+                    : signal.Value == DrivingSignal.Station ? $" ({ctx.StationAhead}, {ctx.StationDistance:F0} m)"
+                    : "";
+                Main.Log($"{Name}: whistle {WhistlePlayer.Describe(signal.Value)}{detail}");
+            }
+            TickWhistle(now);
+        }
+
+        private static string StationOf(string[] trackStations, int track) =>
+            trackStations != null && track >= 0 && track < trackStations.Length ? trackStations[track] : null;
+
+        /// <summary>Verifies a helper is still coupled to its lead and hasn't joined MU with the lead or another helper; stands down cleanly if not.</summary>
+        private bool CheckHelperCouplingAndMu()
         {
             if (Helper == null || Helper.Lead == null || Helper.Lead.trainset != Loco.trainset)
             {
                 var lead = Helper?.Lead != null ? Helper.Lead.ID : "the lead";
                 Stop(secure: true);
                 Main.Notify($"AI engineer: {Name} is no longer coupled to {lead}: it has stopped helping, brakes on.");
-                return;
+                return false;
             }
-            var regulator = Helper.Tick(now, standing, state.SpeedTowardA);
+            if (MultipleUnitLink.AreLinked(Loco, Helper.Lead))
+            {
+                var lead = Helper.Lead.ID;
+                Stop(secure: false);
+                Main.Notify($"AI engineer: {Name} is now linked in MU with {lead}: it has stopped helping (MU has its controls).");
+                return false;
+            }
+            var tx = MultipleUnitLink.WirelessTransmitterOf(Loco);
+            if (tx != null && tx != Loco)
+            {
+                Stop(secure: false);
+                Main.Notify($"AI engineer: {Name} is now controlled wirelessly by {tx.ID}: it has stopped helping.");
+                return false;
+            }
+            var otherHelper = Host.MuHelperFor(Loco);
+            if (otherHelper != null && otherHelper != Loco)
+            {
+                Stop(secure: false);
+                Main.Notify($"AI engineer: {Name} is now linked in MU with helper {otherHelper.ID}: {otherHelper.ID} will work both.");
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>A helper's tick: its levers from the lead's and its own (or its MU group's) protection sensors; its fire seen to on steam.</summary>
+        private void TickHelper(float now, float dt, TrainState state)
+        {
+            if (!CheckHelperCouplingAndMu())
+                return;
+
+            MultipleUnitLink.CollectGroup(Loco, helperMuGroup);
+
+            // Auto-start any shut-down partner locomotives in the helper's MU group.
+            if (Main.Settings.AutoStart && helperMuGroup.Count > 1 && now - lastMuStartAttempt > StartRetrySeconds)
+            {
+                var startedAny = false;
+                for (var i = 0; i < helperMuGroup.Count; i++)
+                {
+                    var partner = helperMuGroup[i];
+                    if (partner == null || partner == Loco)
+                        continue;
+                    var reader = partner.SimController?.controlsOverrider?.EngineOnReader;
+                    if (reader != null && !reader.IsOn)
+                    {
+                        StartupHelper.Startup(partner);
+                        startedAny = true;
+                    }
+                }
+                if (startedAny)
+                    lastMuStartAttempt = now;
+            }
+
+            // Watch telemetry strictly on the helper and its own MU group (never the lead).
+            var fuseOff = WatchTheFuse(state);
+            double worstHeat = Motors != null ? Motors.Temperature : (Gearbox?.ThermalHeat ?? Thermal?.Temperature ?? 0);
+            double worstAmps = Motors?.AmpsShare ?? 0;
+            var slipping = false;
+            double slipLevel = 0;
+            double gripShare = 0;
+            double unsandedGripShare = 0;
+            double? sandLevel = null;
+
+            for (var i = 0; i < helperMuGroup.Count; i++)
+            {
+                var car = helperMuGroup[i];
+                if (car == null)
+                    continue;
+                if (car != Loco)
+                {
+                    var partnerSession = Host.SessionFor(car, false);
+                    TractionMotors pMotors;
+                    DrivetrainThermal pThermal;
+                    if (partnerSession != null)
+                    {
+                        pMotors = partnerSession.Motors;
+                        pThermal = partnerSession.Thermal;
+                    }
+                    else
+                    {
+                        if (!partnerSensors.TryGetValue(car, out var cached))
+                        {
+                            var pm = TractionMotors.For(car);
+                            var pt = pm == null ? DrivetrainThermal.For(car) : null;
+                            cached = (pm, pt);
+                            partnerSensors[car] = cached;
+                        }
+                        pMotors = cached.Motors;
+                        pThermal = cached.Thermal;
+                    }
+                    if (pMotors != null)
+                    {
+                        if (pMotors.Temperature > worstHeat)
+                            worstHeat = pMotors.Temperature;
+                        if (pMotors.AmpsShare > worstAmps)
+                            worstAmps = pMotors.AmpsShare;
+                        var pReader = car.SimController?.controlsOverrider?.EngineOnReader;
+                        if ((pReader == null || pReader.IsOn) && pMotors.FuseOff)
+                            fuseOff = true;
+                    }
+                    else if (pThermal != null && pThermal.Temperature > worstHeat)
+                    {
+                        worstHeat = pThermal.Temperature;
+                    }
+                }
+                var slip = car.SimController != null ? car.SimController.wheelslipController : null;
+                if (slip != null)
+                {
+                    if (slip.IsWheelslipping)
+                    {
+                        slipping = true;
+                        if (slip.wheelslip > slipLevel)
+                            slipLevel = slip.wheelslip;
+                    }
+                    if (slip.DrivingForce != null && !slip.IsEngineBraking)
+                    {
+                        var force = Math.Abs(slip.DrivingForce.generatedForce);
+                        var limit = GripLimit(car, slip);
+                        if (limit > 1f)
+                        {
+                            var share = force / limit;
+                            var sandCoef = Math.Max(1f, slip.SandCoef);
+                            if (share > gripShare)
+                                gripShare = share;
+                            var unsanded = share * sandCoef;
+                            if (unsanded > unsandedGripShare)
+                                unsandedGripShare = unsanded;
+                        }
+                    }
+                }
+                var sandBox = car.SimController != null && car.SimController.resourceContainerController != null
+                    ? car.SimController.resourceContainerController.GetResourceContainer(LocoSim.Resources.ResourceContainerType.SAND)
+                    : null;
+                if (sandBox != null)
+                {
+                    var fill = (double)sandBox.normalizedReadOutPort.Value;
+                    if (!sandLevel.HasValue || fill < sandLevel.Value)
+                        sandLevel = fill;
+                }
+            }
+
+            var telemetry = new HelperTelemetry
+            {
+                EngineRunning = state.CanMove,
+                FuseOff = fuseOff,
+                GearboxFaulted = Gearbox != null && Gearbox.Faulted,
+                PowerCut = state.PowerCut,
+                DrivetrainMaxSpeed = state.DrivetrainMaxSpeed,
+                MotorHeat = worstHeat,
+                AmpsShare = worstAmps,
+                Slipping = slipping,
+                SlipLevel = slipLevel,
+                GripShare = gripShare,
+                UnsandedGripShare = unsandedGripShare,
+                RailAdhesion = state.RailAdhesion,
+                SandLevel = sandLevel,
+            };
+
+            var regulator = Helper.Tick(now, dt, standing, Loco.GetForwardSpeed(), telemetry, helperMuGroup);
             if (Steam != null)
                 TickSteam(now, regulator, state.SpeedTowardA, double.PositiveInfinity, road: true);
         }
@@ -827,6 +1272,11 @@ namespace AIEngineer.Game
                     if (car != null && car.massController != null)
                         tonnes += car.massController.TotalMass / 1000f;
             var on = grade >= 0.003 ? $"a {grade * 100:F1} % grade" : "the level";
+            if (cause == CantMove.HoldCharge)
+            {
+                Tell($"can't hold {tonnes:F0} t on {on} while its reservoirs charge (crept {Engineer.Settings.MaxAirWaitCreep:F0} m with every hand brake set). It's holding the train on its brakes; give it another order to try again, perhaps with fewer cars");
+                return;
+            }
             var wet = Weather.Wetness() > 0.3f;
             // Not slipping and no grade to speak of: no loco is beaten by its train on the level,
             // so something holds it (a DE2 and 198 t under Realistic Brakes, 2026-11-19).
@@ -1001,18 +1451,47 @@ namespace AIEngineer.Game
             var mass = 0.0;
             var locoMass = 0.0;
             var power = 0;
+            var hasCars = false;
+            var allLocosInMu = true;
+            foreach (var car in set.cars)
+            {
+                if (car.IsLoco && car != Loco && !AreMuLinked(Loco, car))
+                    allLocosInMu = false;
+            }
+            var minEcsSlideScale = 1.0f;
             foreach (var car in set.cars)
             {
                 length += car.InterCouplerDistance;
-                if (IsPower(car))
+                var isPower = IsPower(car);
+                if (isPower)
                     power++;
+                else
+                    hasCars = true;
                 if (car.derailed)
                     onTrack = false;
                 var m = car.massController != null ? car.massController.TotalMass : 0f;
                 mass += m;
-                if (car.IsLoco)
+                var adh = car.adhesionController;
+                if (adh != null && adh.wheelSlide > 0f)
+                {
+                    state.WheelSliding = true;
+                    if (adh.wheelSlide > state.WheelSlideLevel)
+                        state.WheelSlideLevel = adh.wheelSlide;
+                    if (car.IsLoco)
+                        state.LocoWheelSliding = true;
+                }
+                EcsAdhesionScale(car, out var carSlideScale, out _);
+                if (carSlideScale < minEcsSlideScale)
+                    minEcsSlideScale = carSlideScale;
+                // Tenders and slugs brake with their engine's independent; MU-linked locos brake with this loco's independent.
+                if (car == Loco
+                    || (car.IsLoco && AreMuLinked(Loco, car))
+                    || ((CarTypes.IsTender(car.carLivery) || CarTypes.IsSlug(car.carLivery)) && IsIndependentLinkedTenderOrSlug(car, Loco)))
                 {
                     locoMass += m;
+                }
+                if (car.IsLoco)
+                {
                     var slip = car.SimController != null ? car.SimController.wheelslipController : null;
                     if (slip != null)
                     {
@@ -1038,11 +1517,23 @@ namespace AIEngineer.Game
                             }
                         }
                     }
+                    var sandBox = car.SimController != null && car.SimController.resourceContainerController != null
+                        ? car.SimController.resourceContainerController.GetResourceContainer(LocoSim.Resources.ResourceContainerType.SAND)
+                        : null;
+                    if (sandBox != null)
+                    {
+                        var fill = (double)sandBox.normalizedReadOutPort.Value;
+                        if (!state.SandLevel.HasValue || fill < state.SandLevel.Value)
+                            state.SandLevel = fill;
+                    }
                 }
             }
             state.LocoMassShare = mass > 0 ? locoMass / mass : 0;
+            var wetNow = DV.Globals.G.GameParams.AdhesionInfluencedByWeather ? Weather.WetnessCached() : 0f;
+            var wetMult = wetNow > 0f ? 1f - Mathf.Clamp01(wetNow / 0.5f) * 0.5f : 1f;
+            state.RailAdhesion = Math.Max(0.2, Math.Min(1.0, (double)wetMult * minEcsSlideScale));
             state.RiseTowardA = length > 1 ? (endA.transform.position.y - endB.transform.position.y) / length : 0;
-            state.MotorHeat = Motors != null ? Motors.Temperature : (Gearbox?.ThermalHeat ?? 0);
+            state.MotorHeat = Motors != null ? Motors.Temperature : (Gearbox?.ThermalHeat ?? Thermal?.Temperature ?? 0);
             state.MotorAmpsShare = Motors?.AmpsShare ?? 0;
             state.DrivetrainMaxSpeed = Gearbox != null ? Gearbox.MaxSafeSpeedMs : 0;
             var v = endA.train.GetForwardSpeed();
@@ -1062,17 +1553,83 @@ namespace AIEngineer.Game
             // A fire gone out stops nothing while there is steam, and it is a firing player's to light.
             state.CanMove = Controls.EngineRunning || (Steam != null && Steam.PlayerFires);
             var brakeset = Loco.brakeSystem?.brakeset;
-            // A light engine brakes on its independent; one with no independent has only the train brake.
-            var hasTrainBrake = Controls.HasTrainBrakeControl && brakeset != null && (brakeset.cars.Count > 1 || !Controls.HasLocoBrake);
+            // A light engine (only locos in MU with this loco and their tenders/slugs; any car or caboose is a train)
+            // brakes on the independent alone unless the loco has no independent; the automatic stays a last-resort backup.
+            var lightEngine = !hasCars && allLocosInMu && Controls.HasLocoBrake;
+            var hasTrainBrake = Controls.HasTrainBrakeControl && brakeset != null && !lightEngine;
+            var hasBackupTrainBrake = Controls.HasTrainBrakeControl && brakeset != null && lightEngine;
+            var rbActive = BrakesMod.Active;
+            state.LocoBrakeCylinderShare = rbActive
+                ? Math.Max(0.0, Math.Min(1.0, BrakesMod.CylinderPressure(Loco) / ManualLapIndependent.MaxBar))
+                : -1.0;
             state.Controls = new ControlCapabilities
             {
                 HasTrainBrake = hasTrainBrake,
+                HasBackupTrainBrake = hasBackupTrainBrake,
                 HasDynamicBrake = Controls.HasDynamicBrake,
-                SlowAir = hasTrainBrake && BrakesMod.Active,
+                SlowAir = hasTrainBrake && rbActive,
                 ManualLapLocoBrake = BrakesMod.IsManualLapIndependent(Loco),
+                ContinuousThrottle = Steam != null,
             };
             ReadAir(set, ref state);
             return state;
+        }
+
+        private static readonly List<MultipleUnitModule> MuQueue = new List<MultipleUnitModule>(8);
+        private static readonly HashSet<MultipleUnitModule> MuSeen = new HashSet<MultipleUnitModule>();
+
+        internal static bool AreMuLinked(TrainCar a, TrainCar b)
+        {
+            if (a == null || b == null || a == b)
+                return false;
+            var ma = a.muModule;
+            var mb = b.muModule;
+            if (ma == null || mb == null)
+                return false;
+            MuQueue.Clear();
+            MuSeen.Clear();
+            MuSeen.Add(ma);
+            MuQueue.Add(ma);
+            for (var i = 0; i < MuQueue.Count; i++)
+            {
+                var cur = MuQueue[i];
+                var front = cur.FrontCable?.connectedTo?.muModule;
+                if (front != null && MuSeen.Add(front))
+                {
+                    if (front == mb) return true;
+                    MuQueue.Add(front);
+                }
+                var rear = cur.RearCable?.connectedTo?.muModule;
+                if (rear != null && MuSeen.Add(rear))
+                {
+                    if (rear == mb) return true;
+                    MuQueue.Add(rear);
+                }
+                var ch = cur.RemoteChannel;
+                if (ch?.devices != null)
+                {
+                    foreach (var dev in ch.devices)
+                        if (dev != null && MuSeen.Add(dev))
+                        {
+                            if (dev == mb) return true;
+                            MuQueue.Add(dev);
+                        }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsIndependentLinkedTenderOrSlug(TrainCar car, TrainCar loco)
+        {
+            if (car == null || loco == null)
+                return false;
+            var f = car.frontCoupler?.coupledTo?.train;
+            if (f != null && (f == loco || (f.IsLoco && AreMuLinked(loco, f))))
+                return true;
+            var r = car.rearCoupler?.coupledTo?.train;
+            if (r != null && (r == loco || (r.IsLoco && AreMuLinked(loco, r))))
+                return true;
+            return false;
         }
 
         /// <summary>
@@ -1097,12 +1654,48 @@ namespace AIEngineer.Game
             var wet = DV.Globals.G.GameParams.AdhesionInfluencedByWeather ? Weather.WetnessCached() : 0f;
             if (wet > 0f)
                 mult *= 1f - Mathf.Clamp01(wet / 0.5f) * 0.5f;
+            EcsAdhesionScale(car, out _, out var ecsSlipScale);
+            mult *= ecsSlipScale;
             var pitch = Mathf.Abs(car.transform.eulerAngles.x % 360f);
             if (pitch > 180f)
                 pitch = Mathf.Abs(pitch - 360f);
             mult *= 1f - Mathf.Clamp(5f * Mathf.Clamp01(pitch * Mathf.Deg2Rad / 90f), 0f, 0.9999999f);
             var computed = coef * mult * weightPerAxle * axles;
             return computed > 1f ? computed : live;
+        }
+
+        /// <summary>
+        /// Reads any live per-car ECS adhesion scaling (such as Dynamic Seasons' snowdrift
+        /// or autumn rail-leaf modifiers on <see cref="AdhesionControllerSystem.StaticAdhesionCalculationData"/>)
+        /// relative to the car type's dry baseline, with zero allocation.
+        /// </summary>
+        private static void EcsAdhesionScale(TrainCar car, out float slideScale, out float slipScale)
+        {
+            slideScale = 1f;
+            slipScale = 1f;
+            try
+            {
+                var entity = car?.entity;
+                if (entity == null || !entity.IsConverted)
+                    return;
+                var em = entity.EntityManager;
+                var ecsWorld = em.World;
+                if (ecsWorld == null || !ecsWorld.IsCreated || !em.Exists(entity.Entity))
+                    return;
+                if (!entity.TryGetComponentData<AdhesionControllerSystem.StaticAdhesionCalculationData>().IsSome(out var data))
+                    return;
+                var parent = car.carLivery?.parentType;
+                if (parent == null)
+                    return;
+                if (parent.WheelSlideFrictionCoef > 1e-4f && data.wheelSlideFrictionCoef > 0f)
+                    slideScale = Mathf.Clamp(data.wheelSlideFrictionCoef / parent.WheelSlideFrictionCoef, 0.25f, 1f);
+                if (parent.WheelslipFrictionCoef > 1e-4f && data.wheelslipFrictionCoef > 0f)
+                    slipScale = Mathf.Clamp(data.wheelslipFrictionCoef / parent.WheelslipFrictionCoef, 0.25f, 1f);
+            }
+            catch (Exception)
+            {
+                // Entity may be torn down during despawn/unload; fall back to 1.0.
+            }
         }
 
         /// <summary>
@@ -1117,9 +1710,12 @@ namespace AIEngineer.Game
         private void ReadAir(Trainset set, ref TrainState state)
         {
             var any = false;
+            var anyAux = false;
             var cylinder = 0.0;
             var pipe = double.PositiveInfinity;
+            var aux = double.PositiveInfinity;
             var handbrakes = 0;
+            var handbrakeCars = 0;
             foreach (var car in set.cars)
             {
                 var brakes = car != null ? car.brakeSystem : null;
@@ -1130,23 +1726,75 @@ namespace AIEngineer.Game
                 if (IsPower(car))
                     continue;
                 any = true;
+                if (brakes.hasHandbrake)
+                    handbrakeCars++;
                 cylinder = Math.Max(cylinder, brakes.brakeCylinderPressure - 1.0);
                 pipe = Math.Min(pipe, brakes.brakePipePressure - 1.0);
+                if (!BrakesMod.IsCutOut(car))
+                {
+                    var a = BrakesMod.AuxiliaryPressure(car);
+                    if (!float.IsNaN(a))
+                    {
+                        anyAux = true;
+                        aux = Math.Min(aux, a);
+                    }
+                }
             }
             // Cars not on the loco's air (no hoses to it) can't be released from the cab: only their hand brakes count.
             var onAir = any && state.Controls.HasTrainBrake;
             state.AirKnown = onAir || handbrakes > 0;
             state.CarCylinderMax = onAir ? cylinder : 0;
             state.CarPipeMin = onAir ? pipe : 5;
+            state.AuxKnown = onAir && anyAux;
+            state.CarAuxMin = state.AuxKnown ? aux : state.CarPipeMin;
             state.HandbrakesOn = handbrakes;
+            state.HandbrakeCars = handbrakeCars;
         }
 
-        /// <summary>Takes the hand brakes off the train's own cars, the engineer's to drive now.</summary>
+        // Freight cars whose hand brakes this session set to hold the train while charging on a grade.
+        private readonly HashSet<TrainCar> holdHandbrakes = new HashSet<TrainCar>();
+
+        /// <summary>Sets hand brakes on up to <paramref name="count"/> freight cars nearest the loco so the train can charge safely on a grade.</summary>
+        internal void SetHandbrakes(int count)
+        {
+            var set = Loco != null ? Loco.trainset : null;
+            if (set == null || count <= 0)
+                return;
+            var locoIndex = set.cars.IndexOf(Loco);
+            if (locoIndex < 0)
+                locoIndex = 0;
+            var applied = 0;
+            for (var step = 1; step < set.cars.Count && applied < count; step++)
+            {
+                for (var side = 0; side < 2 && applied < count; side++)
+                {
+                    var idx = side == 0 ? locoIndex + step : locoIndex - step;
+                    if (idx < 0 || idx >= set.cars.Count)
+                        continue;
+                    var car = set.cars[idx];
+                    if (car == null || IsPower(car))
+                        continue;
+                    var brakes = car.brakeSystem;
+                    if (brakes == null || !brakes.hasHandbrake || brakes.handbrakePosition > 0.01f)
+                        continue;
+                    brakes.SetHandbrakePosition(1f);
+                    holdHandbrakes.Add(car);
+                    applied++;
+                }
+            }
+            if (applied > 0)
+                Main.Log($"{Name}: set {applied} hand brake{(applied == 1 ? "" : "s")} to hold the train while charging");
+        }
+
+        /// <summary>Takes the hand brakes off the train's own cars (both those it set to charge and those left on the consist).</summary>
         internal void ReleaseHandbrakes()
         {
             var set = Loco != null ? Loco.trainset : null;
             if (set == null)
+            {
+                holdHandbrakes.Clear();
                 return;
+            }
             var released = 0;
             foreach (var car in set.cars)
             {
@@ -1161,6 +1809,7 @@ namespace AIEngineer.Game
                     brakes.SetHandbrakePosition(0f);
                 released++;
             }
+            holdHandbrakes.Clear();
             if (released > 0)
                 Main.Log($"{Name}: took off {released} hand brake{(released == 1 ? "" : "s")} on its train");
         }

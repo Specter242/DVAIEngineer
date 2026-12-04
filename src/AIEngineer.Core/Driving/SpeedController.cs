@@ -13,6 +13,14 @@ namespace AIEngineer.Core.Driving
         /// <summary>Whether to sand the rails: the wheels are slipping, or just were.</summary>
         public bool Sand;
 
+        /// <summary>
+        /// Under Realistic Brakes, whether to bail off the engine's automatic
+        /// brake application while the train's brakes stay applied (moving on a
+        /// normal service reduction, never in emergency, behind the curve, past
+        /// the mark, standing, or holding).
+        /// </summary>
+        public bool BailOff;
+
         public override string ToString() =>
             $"throttle {Throttle:F2} train {TrainBrake:F2} loco {LocoBrake:F2} dynamic {DynamicBrake:F2}";
     }
@@ -91,13 +99,56 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>Whether traction power is currently suppressed by a manual gearbox shift or neutral engagement.</summary>
         public bool PowerCut;
+
+        /// <summary>Share of the train's mass braked by the engine's independent (loco, tender, MU partners); 0 when unknown.</summary>
+        public double LocoMassShare;
+
+        /// <summary>Engine brake cylinder pressure as a share of full independent (0..1); negative when unknown.</summary>
+        public double LocoBrakeCylinderShare;
+
+        /// <summary>Total cars in the consist (0 when unknown); used to scale slow-air propagation wait.</summary>
+        public int CarCount;
+
+        /// <summary>Whether any car in the train currently has a hand brake set: the controller never takes power with hand brakes on.</summary>
+        public bool HandbrakesOn;
+
+        /// <summary>Whether the engineer is setting hand brakes on a grade before releasing the train brake to charge.</summary>
+        public bool HoldForHandbrakes;
+
+        /// <summary>Whether the brake pipe is too empty to brake (&lt; 1.5 bar) and all available hand brakes are already set: don't vent the pipe trying to reapply.</summary>
+        public bool PipeEmptyForBrake;
+
+        /// <summary>
+        /// Effective rail adhesion factor relative to dry rail, 0.2 to 1.0 (0 treated as 1.0 dry).
+        /// Combines weather wetness (stock rain or Dynamic Seasons winter) and any per-car ECS
+        /// friction reduction (snowdrifts, autumn rail leaves).
+        /// </summary>
+        public double RailAdhesion;
+
+        /// <summary>Whether any car or loco in the consist is currently in wheel slide while braking.</summary>
+        public bool WheelSliding;
+
+        /// <summary>Worst wheel slide severity across the consist (0..1); 0 when not sliding.</summary>
+        public double WheelSlideLevel;
+
+        /// <summary>Whether a locomotive in the consist is currently in wheel slide.</summary>
+        public bool LocoWheelSliding;
+
+        /// <summary>Sandbox fill share (0..1) across the powered locos; null when unknown.</summary>
+        public double? SandLevel;
     }
 
     /// <summary>The train's controls as the engineer finds them.</summary>
     public struct ControlCapabilities
     {
-        /// <summary>Whether cars behind the loco brake on the train brake (false for a light engine).</summary>
+        /// <summary>Whether cars behind the loco brake on the train brake (false for a light engine with an independent brake).</summary>
         public bool HasTrainBrake;
+
+        /// <summary>
+        /// For a light engine (<see cref="HasTrainBrake"/> false) that physically has a train brake handle:
+        /// allows automatic brake strictly as a last-resort safety backup if independent is truly full and still failing to stop.
+        /// </summary>
+        public bool HasBackupTrainBrake;
 
         public bool HasDynamicBrake;
 
@@ -123,6 +174,9 @@ namespace AIEngineer.Core.Driving
         /// builds pressure more slowly than a self-lapping independent.
         /// </summary>
         public bool ManualLapLocoBrake;
+
+        /// <summary>Whether the throttle/regulator is continuous (steam) rather than notched, so next-notch jump projection does not apply.</summary>
+        public bool ContinuousThrottle;
     }
 
     /// <summary>
@@ -216,19 +270,32 @@ namespace AIEngineer.Core.Driving
         public double SlipHoldMost = 16;
         public double SlipRepeatWithin = 15;
         public double SlipRecovery = 0.025;
-        public double SandFor = 5;
-        public double SandRepeatWithin = 8;
-        public double SandMost = 30;
+        public double SandFor = 2;
+        public double SandRepeatWithin = 6;
+        public double SandMost = 8;
 
         /// <summary>
-        /// Proactive sanding on the unsanded grip share (at any speed while
-        /// under power): turns on at <see cref="SandGripOn"/> before a notch
-        /// breaks adhesion and stays on until it falls under
-        /// <see cref="SandGripOff"/>, so sand neither chatters nor quits while
-        /// pulling hard at road speed.
+        /// Non-latching burst sanding on the unsanded grip share: instead of
+        /// holding sand on indefinitely on poor rail, fires a short burst
+        /// (<see cref="SandBurst"/> s) with a cooldown floor (<see cref="SandCooldown"/> s)
+        /// and eases throttle back toward <see cref="SandEaseHold"/> when moving so
+        /// the wheels hold unsanded. Continuous sand engages only when the train
+        /// genuinely stalls against rail grip (<see cref="ContinuousSandWait"/> s
+        /// moving, <see cref="StandStallSandWait"/> s standing unbraked). Below
+        /// <see cref="SandLowShare"/> of a box, sand is rationed to active slip/slide,
+        /// stalled-train recovery, and urgent stops.
         /// </summary>
-        public double SandGripOn = 0.72;
-        public double SandGripOff = 0.55;
+        public double SandGripOn = 0.94;
+        public double SandPoorRailGripOn = 0.91;
+        public double SandEaseHold = 0.86;
+        public double SandEaseMost = 0.94;
+        public double SandBurst = 2.0;
+        public double SandCooldown = 6.0;
+        public double SandLowShare = 1.0 / 3.0;
+        public double PoorRailAdhesion = 0.80;
+        public double ContinuousSandWait = 3.0;
+        public double StandStallSandWait = 5.0;
+        public double ContinuousSandTestEvery = 8.0;
 
         /// <summary>
         /// Traction motors over <see cref="MotorEaseFrom"/>, °C, get less
@@ -298,9 +365,9 @@ namespace AIEngineer.Core.Driving
         public double GradeStartPerGrade = 15;
         public double GradeStartMost = 0.6;
 
-        /// <summary>The sand runs through a grade start until the train has this speed, m/s, or for at most <see cref="GradeStartSandFor"/> s from the release.</summary>
-        public double GradeStartSandBelow = 1.5;
-        public double GradeStartSandFor = 30;
+        /// <summary>On a grade start that needs sand (poor rail or heavy pull), brief post-release sand runs up to this speed, m/s, or for at most <see cref="GradeStartSandFor"/> s.</summary>
+        public double GradeStartSandBelow = 1.0;
+        public double GradeStartSandFor = 2.5;
 
         /// <summary>Under slow air, the most throttle worked against a set train brake: past it, the brake comes off rather than fight the power.</summary>
         public double AirStretchMax = 0.35;
@@ -371,15 +438,12 @@ namespace AIEngineer.Core.Driving
         public double HoldCreep = 0.05;
 
         /// <summary>
-        /// Pulling uphill from this grade under this speed, m/s, with this much
-        /// throttle or more, the sand runs: a crew sands a heavy train up a
-        /// bank. Under that speed with the pull near the rail's grip
-        /// (<see cref="GripEaseFrom"/>) it runs too, whatever the throttle: on
-        /// wet rail the grip runs out long before the throttle is open.
+        /// Fallback low-speed uphill sanding when live grip telemetry is unavailable:
+        /// only while moving under heavy throttle on a real grade.
         /// </summary>
-        public double SandUphillFrom = 0.01;
-        public double SandUphillBelow = 3;
-        public double SandUphillThrottle = 0.5;
+        public double SandUphillFrom = 0.012;
+        public double SandUphillBelow = 2.0;
+        public double SandUphillThrottle = 0.65;
 
         /// <summary>
         /// Trying to move the train for <see cref="GiveUpAfter"/> s (wanting
@@ -447,6 +511,17 @@ namespace AIEngineer.Core.Driving
         public double AirUrgentWait = 3;
 
         /// <summary>
+        /// Downgrades steeper than <see cref="AirGradeFrom"/> under slow air close throttle and set
+        /// the train brake <see cref="AirGradeLead"/> s before gravity would push speed past target,
+        /// scaling the initial reduction by <see cref="AirGradeSetPerSlope"/> up to
+        /// <see cref="AirGradeFirstMax"/> so slow air catches a steep descent near the limit.
+        /// </summary>
+        public double AirGradeFrom = 0.008;
+        public double AirGradeLead = 6.0;
+        public double AirGradeSetPerSlope = 18.0;
+        public double AirGradeFirstMax = 0.70;
+
+        /// <summary>
         /// Under slow air, within this of a stop, m, slower than
         /// <see cref="AirLetGoSpeed"/>, m/s, and under its target (the brake
         /// more than it needs), the train brake comes off and the loco brake
@@ -478,6 +553,49 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The target falling faster than this, m/s per s, with the train over it at all, means the braking curve has begun: the brake goes on then rather than waiting for the overspeed.</summary>
         public double AirFalling = 0.04;
+
+        /// <summary>
+        /// Maximum <see cref="ControlInput.LocoMassShare"/> at which a train on
+        /// slow air bails off the engine's automatic brake during a service
+        /// reduction: above this (a short heavy cut that fell back to air), the
+        /// engine's share of braking is needed to make the stop.
+        /// </summary>
+        public double BailMaxLocoMassShare = 0.35;
+
+        /// <summary>Overspeed past the braking curve, m/s, above which service bail-off is suppressed even while decelerating (steep-grade accelerating overspeed suppresses earlier at 1.0 m/s).</summary>
+        public double BailBehindCurve = 3.5;
+
+        /// <summary>Seconds a self-lapping independent must be truly saturated before automatic backup engages.</summary>
+        public double IndependentBackupWait = 3.0;
+
+        /// <summary>Seconds a manual-lap S-6 independent must sit at full command (when cylinder pressure is unknown) before automatic backup engages.</summary>
+        public double ManualLapBackupWait = 10.0;
+
+        /// <summary>Speed, m/s, at which a departure wait reapplies full brakes (hysteresis clears below 0.05 m/s so static creep jitter doesn't vent the pipe).</summary>
+        public double AirWaitRollReapplySpeed = 0.25;
+
+        // ---- Icy / slippery rails & anti-slide braking ----
+
+        /// <summary>Immediate brake ceiling drop on wheel-slide onset while braking.</summary>
+        public double SlideInitialCut = 0.20;
+
+        /// <summary>Additional brake ceiling drop per second while wheels remain locked in slide.</summary>
+        public double SlideCut = 0.9;
+
+        /// <summary>Lowest brake ceiling during active slide recovery so locked wheels unlock (game drops sliding grip to 20 %).</summary>
+        public double SlideFloor = 0.08;
+
+        /// <summary>Seconds to hold the reduced brake ceiling after wheel slide clears before ramping back up.</summary>
+        public double SlideHold = 1.5;
+
+        /// <summary>Rate per second at which the anti-slide brake ceiling recovers once grip returns.</summary>
+        public double SlideRecovery = 0.12;
+
+        /// <summary>Below this rail adhesion factor, proactively sand during meaningful braking.</summary>
+        public double BrakeSandAdhesion = 0.70;
+
+        /// <summary>Seconds to keep sanding after a wheel slide clears on slippery rail (&lt; <see cref="BrakeSandAdhesion"/>).</summary>
+        public double BrakeSandFor = 5;
     }
 
     /// <summary>
@@ -497,6 +615,14 @@ namespace AIEngineer.Core.Driving
         // The train brake application held under slow air, 0 for none, and when it was last made or stepped.
         private double airSet;
         private double airSetAt = double.NegativeInfinity;
+        // Whether the current (or just-released) slow-air application came from a steep downgrade, so a
+        // brief flat stretch near a stop doesn't dump full service at 11 km/h with drawn-down reservoirs.
+        private bool downhillAirSet;
+        // Once bail-off is suppressed for a steep downgrade or runaway during an active application,
+        // keep the engine's brake in until that application releases or the cars clearly hold the grade
+        // (so tires stay cool on a long held descent without dumping engine brake right before a stop).
+        private bool bailLatchedOff;
+        private double heldDescentFor;
         private double clock;
         // The overspeed last tick and how fast it changes, m/s per s, smoothed over about two seconds.
         private double lastOver = double.NaN;
@@ -518,9 +644,24 @@ namespace AIEngineer.Core.Driving
         private double sandFor;
         private double lastSlipLevel;
         private bool wasSlipping;
-        private bool gripSanding;
+        private bool continuousSand;
+        private bool testingUnsanded;
+        private double continuousSandStartedAt = double.NegativeInfinity;
+        private double continuousSandNextTest = double.NegativeInfinity;
+        private double continuousSandEndedAt = double.NegativeInfinity;
+        private double continuousSandTestWait;
+        private double continuousSandTestSpeed;
+        private double gripStallFor;
+        private double sandBurstUntil = double.NegativeInfinity;
+        private double sandCooldownUntil = double.NegativeInfinity;
         private double slipUntil = double.NegativeInfinity;
         private double sandUntil = double.NegativeInfinity;
+        // Anti-slide braking ceiling (mirrors slipCeiling for throttle) and braking sand hold.
+        private double slideCeiling = 1;
+        private double slideUntil = double.NegativeInfinity;
+        private double brakeSandUntil = double.NegativeInfinity;
+        private bool wasSliding;
+        private double lastSlideLevel;
 
         public SpeedController(ControlTuning tuning = null)
         {
@@ -629,14 +770,34 @@ namespace AIEngineer.Core.Driving
         /// <summary>Set by the last update when it held the train to let the brakes come off before taking power.</summary>
         public bool WaitingForAir { get; private set; }
 
+        /// <summary>Whether a departure air-wait is latched until air is ready and hand brakes are off.</summary>
+        public bool DepartureWaiting => departureWait;
+
+        /// <summary>Set by the last update when the train rolled during a latched departure wait and full brakes were reapplied.</summary>
+        public bool RollingDuringAirWait { get; private set; }
+
+        /// <summary>Distance crept during the current departure air wait, m.</summary>
+        public double AirWaitCreep => waitCreepMeters;
+
         /// <summary>Set by the last update when, starting uphill, it took up power against the brakes still on.</summary>
         public bool TakingUpPower { get; private set; }
+
+        private bool departureWait;
+        private bool rollReapply;
+        private double waitCreepMeters;
 
         public void Reset()
         {
             throttle = 0;
             integral = 0;
             braking = false;
+            downhillAirSet = false;
+            bailLatchedOff = false;
+            heldDescentFor = 0;
+            departureWait = false;
+            rollReapply = false;
+            waitCreepMeters = 0;
+            RollingDuringAirWait = false;
             lastSpeed = double.NaN;
             acceleration = 0;
             lastOver = double.NaN;
@@ -650,7 +811,20 @@ namespace AIEngineer.Core.Driving
             slipHold = 0;
             lastSlipLevel = 0;
             wasSlipping = false;
-            gripSanding = false;
+            continuousSand = false;
+            testingUnsanded = false;
+            continuousSandStartedAt = double.NegativeInfinity;
+            continuousSandNextTest = double.NegativeInfinity;
+            continuousSandEndedAt = double.NegativeInfinity;
+            continuousSandTestWait = 0;
+            continuousSandTestSpeed = 0;
+            gripStallFor = 0;
+            sandBurstUntil = double.NegativeInfinity;
+            sandCooldownUntil = double.NegativeInfinity;
+            slideCeiling = 1;
+            slideUntil = double.NegativeInfinity;
+            wasSliding = false;
+            lastSlideLevel = 0;
             gradeStart = GradeStart.None;
         }
 
@@ -667,8 +841,14 @@ namespace AIEngineer.Core.Driving
             // wheels slide and the train creep, and once sliding no more brake stops it.
             if (Math.Abs(grade) >= Tuning.GradeStartFrom)
                 holdHard = true;
-            if (!caps.HasTrainBrake)
+            if (!caps.HasTrainBrake && !caps.HasBackupTrainBrake)
                 airSet = 0;
+            if (airSet <= 0.01)
+            {
+                bailLatchedOff = false;
+                heldDescentFor = 0;
+                downhillAirSet = false;
+            }
             double train = 0;
             if (caps.HasTrainBrake)
             {
@@ -680,7 +860,7 @@ namespace AIEngineer.Core.Driving
                 else if (caps.SlowAir)
                 {
                     var moving = Math.Abs(speed);
-                    var wanted = moving > Tuning.HoldFullAbove ? 1
+                    var wanted = moving > Tuning.HoldFullAbove || (firm && Math.Abs(grade) >= Tuning.GradeStartFrom) ? 1
                         : firm || moving > Tuning.HoldSetAbove ? Tuning.HoldTrainBrake
                         : 0;
                     if (airSet < wanted)
@@ -698,6 +878,28 @@ namespace AIEngineer.Core.Driving
                     train = holdHard ? 1 : Tuning.HoldTrainBrake;
                 }
             }
+            else if (caps.HasBackupTrainBrake)
+            {
+                // Light engine: hold on independent alone; engage backup automatic only on a fast runaway.
+                var moving = Math.Abs(speed);
+                if (moving > Tuning.HoldFullAbove)
+                {
+                    if (airSet < 1)
+                    {
+                        airSet = 1;
+                        airSetAt = clock;
+                    }
+                    train = airSet;
+                }
+                else if (moving < Tuning.StandingBelow)
+                {
+                    airSet = 0;
+                }
+                else
+                {
+                    train = airSet;
+                }
+            }
             return new ControlOutput { TrainBrake = train, LocoBrake = 1 };
         }
 
@@ -708,15 +910,31 @@ namespace AIEngineer.Core.Driving
             var speed = input.Speed;
             clock += input.Dt;
             WaitingForAir = false;
+            RollingDuringAirWait = false;
             TakingUpPower = false;
             var slow = caps.SlowAir && caps.HasTrainBrake && !caps.PreferIndependent;
-            if (!caps.HasTrainBrake)
+            if (!caps.HasTrainBrake && !caps.HasBackupTrainBrake)
                 airSet = 0;
+            if (airSet <= 0.01)
+            {
+                bailLatchedOff = false;
+                heldDescentFor = 0;
+                if (clock - airSetAt >= 30 || Math.Abs(speed) < t.StandingBelow)
+                    downhillAirSet = false;
+            }
+            else if (input.Uphill < -t.AirGradeFrom)
+            {
+                downhillAirSet = true;
+            }
             // When PreferIndependent is active, stay on the loco brake alone unless the train falls
             // clearly behind a braking curve (independent brake couldn't hold the deceleration); once
             // airSet is engaged for safety, hold it under slow-air rules until stopped/clear.
             if (caps.PreferIndependent && caps.HasTrainBrake && airSet > 0)
                 slow = true;
+            // On a light engine, release any prior backup automatic once standing or clearly under target.
+            if (!caps.HasTrainBrake && caps.HasBackupTrainBrake && airSet > 0
+                && (Math.Abs(speed) < t.StandingBelow || speed < input.Target - 0.5))
+                airSet = 0;
             var overNow = speed - input.Target;
             if (!double.IsNaN(lastOver) && input.Dt > 0)
                 overRate += ((overNow - lastOver) / input.Dt - overRate) * Math.Min(1, input.Dt / 2.0);
@@ -737,18 +955,52 @@ namespace AIEngineer.Core.Driving
             {
                 steadyFor = 0;
             }
+            var adhesion = input.RailAdhesion > 0 ? Clamp(input.RailAdhesion, 0.2, 1.0) : 1.0;
+            var adhesionBrakeCap = adhesion >= 0.99 ? 1.0 : Clamp(0.15 + 0.85 * adhesion, 0.30, 1.0);
+            var slowFirstSet = adhesion < 0.75 ? Math.Max(0.22, t.AirFirstSet * (0.4 + 0.6 * adhesion)) : t.AirFirstSet;
+            var slowMaxSet = adhesion < 0.75 && input.ToStop > 0 ? Math.Max(slowFirstSet, adhesionBrakeCap) : 1.0;
+
             // As a braking curve begins, the brake goes on (or, already set to hold a grade, more goes on):
-            // not when the train is under its target already, with power holding it up.
-            if (slow && curveBegun && !curveWas && overNow > 0)
+            // not when the train is under its target already, with power holding it up, and never stepped
+            // higher while wheels are already sliding.
+            if (slow && curveBegun && !curveWas && overNow > 0 && !input.WheelSliding)
             {
-                airSet = airSet > 0 ? Math.Min(1, airSet + t.AirStep) : t.AirFirstSet;
-                airSetAt = clock;
+                var nextAir = airSet > 0 ? Math.Min(slowMaxSet, airSet + t.AirStep) : slowFirstSet;
+                if (nextAir > airSet)
+                {
+                    airSet = nextAir;
+                    airSetAt = clock;
+                }
             }
             curveWas = curveBegun;
             // Acceleration, smoothed over about a second, to see the target coming.
             if (!double.IsNaN(lastSpeed) && input.Dt > 0)
                 acceleration += ((speed - lastSpeed) / input.Dt - acceleration) * Math.Min(1, input.Dt / 1.0);
             lastSpeed = speed;
+            // On a long steady held descent (well away from the stop, before the stop's braking curve
+            // begins), once the cars' brakes have caught the grade and held/slowed the train under
+            // target + 1 m/s for 5 s, unlatch bail-off so the engine's tires don't overheat.
+            // Also unlatch once the train drops below target while still decelerating (> 20 m out)
+            // so the engine doesn't drag locked cylinder pressure while stretch-braking under power.
+            if (slow && bailLatchedOff && airSet > 0.01 && overNow < -0.3 && acceleration < -0.02 && input.ToStop > 20.0)
+            {
+                bailLatchedOff = false;
+                heldDescentFor = 0;
+            }
+            else if (slow && bailLatchedOff && airSet > 0.01 && overNow <= 1.0 && acceleration <= -0.02
+                && Math.Abs(targetRate) < 0.01 && input.ToStop > 300.0)
+            {
+                heldDescentFor += input.Dt;
+                if (heldDescentFor >= 5.0)
+                {
+                    bailLatchedOff = false;
+                    heldDescentFor = 0;
+                }
+            }
+            else
+            {
+                heldDescentFor = 0;
+            }
 
             // Within 2 m of the stop and standing is there: the engineer counts it arrived too.
             if (input.Hold || (input.ToStop <= t.FinalStopDistance + 0.5 && Math.Abs(speed) < 0.3)
@@ -756,21 +1008,117 @@ namespace AIEngineer.Core.Driving
             {
                 notSlowingFor = 0;
                 independentSaturatedFor = 0;
-                return HoldStopped(caps, speed, input.Uphill);
+                departureWait = false;
+                rollReapply = false;
+                waitCreepMeters = 0;
+                var held = HoldStopped(caps, speed, input.Uphill);
+                var heldLowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
+                if (Math.Abs(speed) > t.StandingBelow
+                    && (input.WheelSliding || (!heldLowSand && adhesion < t.BrakeSandAdhesion)))
+                    held.Sand = true;
+                return held;
             }
 
-            // Standing with brakes still on behind the loco: let them off (the train brake
-            // released, the loco brake holding) and take no power until they are.
-            if (input.BrakesDragging && Math.Abs(speed) < 0.05)
+            // Resting after a stall takes precedence over releasing the train brake to charge:
+            // stay held on both brakes until the rest timer ends.
+            if (Resting)
+            {
+                Watch(input, speed);
+                throttle = 0;
+                integral = 0;
+                output.Throttle = 0;
+                output.LocoBrake = 1;
+                if (Math.Abs(speed) > t.HoldCreep)
+                    holdHard = true;
+                output.TrainBrake = !caps.HasTrainBrake ? 0 : slow ? Math.Max(airSet, holdHard ? 1 : 0) : holdHard ? 1 : t.HoldTrainBrake;
+                if (slow && output.TrainBrake > airSet)
+                {
+                    airSet = output.TrainBrake;
+                    airSetAt = clock;
+                }
+                return output;
+            }
+
+            // Departure wait latch: enters at a standstill when brakes are dragging, or whenever hand
+            // brakes are on / being set, and stays latched until air is ready and hand brakes are off.
+            // Outside this latch, moving service applications (car cylinders > 0.35 bar) proceed normally.
+            if (!input.BrakesDragging && !input.HandbrakesOn && !input.HoldForHandbrakes)
+            {
+                departureWait = false;
+                rollReapply = false;
+                waitCreepMeters = 0;
+            }
+            else if (Math.Abs(speed) < 0.05 || input.HandbrakesOn || input.HoldForHandbrakes)
+            {
+                departureWait = true;
+            }
+
+            if (departureWait)
             {
                 braking = false;
                 WaitingForAir = true;
-                if (caps.HasTrainBrake && input.Uphill >= t.GradeStartFrom)
+                var uphillStart = caps.HasTrainBrake && input.Uphill >= t.GradeStartFrom && !input.HandbrakesOn && !input.HoldForHandbrakes;
+                var validUphillPull = uphillStart && gradeStart != GradeStart.None && speed > 0;
+                if (!validUphillPull && input.Dt > 0)
+                    waitCreepMeters += Math.Abs(speed) * input.Dt;
+                // Hysteresis on rolling during a wait: reapply full brakes once roll exceeds
+                // AirWaitRollReapplySpeed (0.25 m/s) and hold them until stopped (< 0.05 m/s),
+                // unless the brake pipe is empty (< 1.5 bar) with all hand brakes already set
+                // (venting an empty pipe can't brake and only prevents it from ever charging).
+                if (validUphillPull || input.PipeEmptyForBrake || Math.Abs(speed) < 0.05)
+                    rollReapply = false;
+                else if (Math.Abs(speed) >= t.AirWaitRollReapplySpeed)
+                    rollReapply = true;
+
+                if (rollReapply)
+                {
+                    throttle = 0;
+                    integral = 0;
+                    gradeStart = GradeStart.None;
+                    holdHard = true;
+                    if (caps.HasTrainBrake)
+                    {
+                        airSet = 1;
+                        airSetAt = clock;
+                    }
+                    RollingDuringAirWait = true;
+                    return new ControlOutput
+                    {
+                        Throttle = 0,
+                        TrainBrake = caps.HasTrainBrake ? 1 : 0,
+                        LocoBrake = 1,
+                    };
+                }
+                if (input.HoldForHandbrakes)
+                {
+                    // Setting hand brakes on a grade before releasing the train brake to charge:
+                    // keep the train brake applied until the hand brakes are on.
+                    throttle = 0;
+                    integral = 0;
+                    gradeStart = GradeStart.None;
+                    if (caps.HasTrainBrake && airSet < t.HoldTrainBrake)
+                    {
+                        airSet = t.HoldTrainBrake;
+                        airSetAt = clock;
+                    }
+                    return new ControlOutput
+                    {
+                        Throttle = 0,
+                        TrainBrake = caps.HasTrainBrake ? (slow ? airSet : holdHard ? 1 : t.HoldTrainBrake) : 0,
+                        LocoBrake = 1,
+                    };
+                }
+                if (uphillStart)
                 {
                     // No speed asked for yet (an order's first tick): the brakes stay on, never let off unpowered.
                     if (input.Target <= 0.01)
+                    {
+                        throttle = 0;
+                        integral = 0;
+                        gradeStart = GradeStart.None;
                         return new ControlOutput { LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake };
-                    return TakeUpPower(input, slow);
+                    }
+                    return TakeUpPower(input, slow, caps.ContinuousThrottle);
                 }
                 throttle = 0;
                 integral = 0;
@@ -782,6 +1130,11 @@ namespace AIEngineer.Core.Driving
             {
                 // The cars are free: the power taken up carries on from where it stands.
                 integral = Math.Max(integral, throttle);
+                var startUnsanded = Math.Max(input.GripShare, input.UnsandedGripShare);
+                var startPoor = adhesion < t.PoorRailAdhesion;
+                var startLowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
+                if (!startLowSand && (input.Slipping || (startPoor && startUnsanded >= 0.70) || startUnsanded >= t.SandGripOn))
+                    gradeSandUntil = clock + t.GradeStartSandFor;
                 gradeStart = GradeStart.None;
             }
 
@@ -799,7 +1152,7 @@ namespace AIEngineer.Core.Driving
                     Throttle = Math.Max(throttle, 0.1),
                     LocoBrake = 1,
                     TrainBrake = train,
-                    Sand = input.Uphill >= t.GradeStartFrom,
+                    Sand = false,
                 };
             }
 
@@ -808,9 +1161,12 @@ namespace AIEngineer.Core.Driving
             // stand, and not with no stop ahead (the target is the target).
             var target = input.Target;
             // Slow near the stop with more brake than it needs: let the train brake go before it stalls the train short.
-            if (slow && airSet > 0 && speed > 0.05
+            // Never release near a stop on a downgrade (< -GradeStartFrom); on a heavy/full-service set coming off
+            // a steep downgrade (where direct-release reservoirs are drawn down) wait until <= 2.2 m/s.
+            var farLetGoSpeed = downhillAirSet && airSet >= 0.80 ? 2.2 : 3.0;
+            if (slow && airSet > 0 && speed > 0.05 && input.Uphill >= -t.GradeStartFrom
                 && ((input.ToStop < t.AirLetGoDistance && speed < t.AirLetGoSpeed && speed < input.Target - 0.2)
-                    || (input.ToStop < t.AirLetGoFar && speed < 3 && speed < input.Target - t.AirLetGoUnder)))
+                    || (input.ToStop < t.AirLetGoFar && speed < farLetGoSpeed && speed < input.Target - t.AirLetGoUnder)))
             {
                 airSet = 0;
                 airSetAt = clock;
@@ -834,41 +1190,72 @@ namespace AIEngineer.Core.Driving
                 throttle = 0;
                 integral = 0;
                 braking = true;
-                gripSanding = false;
+                continuousSand = false;
+                testingUnsanded = false;
+                gripStallFor = 0;
+                sandBurstUntil = double.NegativeInfinity;
+                var rawFinal = slow ? (caps.HasTrainBrake ? t.LocoBrakeWithCars : 1.0)
+                    : caps.HasTrainBrake && !caps.PreferIndependent ? (behindTheCurve ? 1.0 : t.FinalTrainBrakeWithCars) : 1.0;
+                UpdateSlideLimit(input, rawFinal, adhesion, Math.Abs(speed));
+                var urgentBrake = input.ToStop <= 0 || speed - input.Target > 3.0;
+                var rollingCap = Math.Abs(speed) >= t.StandingBelow
+                    ? Math.Min(slideCeiling, urgentBrake && !input.WheelSliding ? Math.Min(1.0, adhesionBrakeCap + 0.20) : adhesionBrakeCap)
+                    : 1.0;
                 if (slow)
                 {
                     // Slow air: the last meters are the loco brake's; a train application now would
                     // bite after the stop, and only have to come off again before it can start.
                     // Unless the loco brake isn't enough: the train well behind its curve (a stop
                     // that turned up inside the braking distance), past the mark and still
-                    // moving, or not slowing at all (a grade). Then all the brake there is.
+                    // moving, or not slowing at all (a grade). Never step higher while wheels slide.
                     notSlowingFor = speed > 0.3 && acceleration > -0.01 ? notSlowingFor + input.Dt : 0;
-                    if (airSet < 1 && speed > 0.3 && (behindTheCurve || input.ToStop <= 0 || notSlowingFor > t.AirFinalPatience))
+                    if (!input.WheelSliding && airSet < slowMaxSet && speed > 0.3 && (behindTheCurve || input.ToStop <= 0 || notSlowingFor > t.AirFinalPatience))
                     {
-                        airSet = 1;
+                        airSet = Math.Max(airSet, slowMaxSet);
                         airSetAt = clock;
                     }
                     // With cars the loco brake is light: slowing less than it takes to stop at the mark,
                     // the train brake is stepped up (or set), a step at a time.
-                    else if (caps.HasTrainBrake && airSet < 1 && speed > 0.3 && clock - airSetAt > t.AirFinalStepWait
+                    else if (!input.WheelSliding && caps.HasTrainBrake && airSet < slowMaxSet && speed > 0.3 && clock - airSetAt > t.AirFinalStepWait
                         && -acceleration < speed * speed / (2 * Math.Max(0.5, input.ToStop - t.FinalStopDistance)))
                     {
-                        airSet = airSet > 0 ? Math.Min(1, airSet + t.AirStep) : t.AirFirstSet;
+                        airSet = airSet > 0 ? Math.Min(slowMaxSet, airSet + t.AirStep) : slowFirstSet;
                         airSetAt = clock;
                     }
                 }
-                output.TrainBrake = slow ? airSet : caps.HasTrainBrake && !caps.PreferIndependent ? (behindTheCurve ? 1 : t.FinalTrainBrakeWithCars) : 0;
-                // Under PreferIndependent, give the independent brake a moment to bite; if it stays
-                // saturated without slowing enough to stop at the mark (or we already passed it),
-                // bring in the train brake automatically before overshooting the track.
-                if (caps.PreferIndependent && caps.HasTrainBrake && !slow)
+                output.TrainBrake = slow ? airSet
+                    : caps.HasTrainBrake && !caps.PreferIndependent ? Math.Min(behindTheCurve ? 1 : t.FinalTrainBrakeWithCars, rollingCap) : airSet;
+                // Independent-only safety backup:
+                // - Short cut with cars behind (PreferIndependent && HasTrainBrake): engage automatic if full independent can't meet neededDecel.
+                // - Light engine (!HasTrainBrake && HasBackupTrainBrake): every axle is already on the independent, so automatic is strictly a
+                //   last-resort emergency backup (far past the mark while still moving fast, or independent truly failing to decelerate at all).
+                if (!slow && caps.PreferIndependent && caps.HasTrainBrake)
                 {
-                    independentSaturatedFor += input.Dt;
+                    var cylReady = !caps.ManualLapLocoBrake || input.LocoBrakeCylinderShare < 0 || input.LocoBrakeCylinderShare >= 0.85;
+                    var satWait = caps.ManualLapLocoBrake && input.LocoBrakeCylinderShare < 0 ? t.ManualLapBackupWait : t.IndependentBackupWait;
+                    if (cylReady && !input.WheelSliding)
+                        independentSaturatedFor += input.Dt;
                     var neededDecel = speed > 0 ? speed * speed / (2 * Math.Max(1.0, input.ToStop - t.FinalStopDistance)) : 0;
-                    if (speed > 0.5 && (input.ToStop <= 0
-                        || (independentSaturatedFor >= 1.5 && (-acceleration < neededDecel || behindTheCurve))))
+                    var emergencyPast = input.ToStop <= 0 && speed > 1.0;
+                    var failingToStop = independentSaturatedFor >= satWait && speed > 0.8 && (-acceleration < neededDecel || behindTheCurve);
+                    if (!input.WheelSliding && (emergencyPast || failingToStop))
                     {
-                        airSet = Math.Max(airSet, behindTheCurve || input.ToStop <= 0 ? 1 : t.AirFirstSet);
+                        airSet = Math.Max(airSet, behindTheCurve || input.ToStop <= 0 ? slowMaxSet : slowFirstSet);
+                        airSetAt = clock;
+                        output.TrainBrake = airSet;
+                    }
+                }
+                else if (!slow && !caps.HasTrainBrake && caps.HasBackupTrainBrake)
+                {
+                    var cylReady = !caps.ManualLapLocoBrake || input.LocoBrakeCylinderShare < 0 || input.LocoBrakeCylinderShare >= 0.85;
+                    var satWait = caps.ManualLapLocoBrake && input.LocoBrakeCylinderShare < 0 ? t.ManualLapBackupWait : t.IndependentBackupWait;
+                    if (cylReady && !input.WheelSliding && rollingCap >= 0.99)
+                        independentSaturatedFor += input.Dt;
+                    var emergencyPast = input.ToStop <= -5.0 && speed > 2.0;
+                    var brakeFailed = independentSaturatedFor >= satWait && speed > 2.0 && -acceleration < 0.10;
+                    if (!input.WheelSliding && (emergencyPast || brakeFailed))
+                    {
+                        airSet = 1;
                         airSetAt = clock;
                         output.TrainBrake = airSet;
                     }
@@ -876,13 +1263,71 @@ namespace AIEngineer.Core.Driving
                 // With cars, the train brake stops the train and the loco brake holds it once it stands;
                 // a stop the train brake isn't making in time (behind the curve, past the mark, not
                 // slowing) gets all the brake there is.
-                // (Stock air: the train brake's full service comes on at once, so only past the mark or
-                // well behind the curve; in game a train came into the last meters a little behind it
-                // at every stop, and the loco brake went full for 7 s.)
                 var short_ = slow
                     ? behindTheCurve || input.ToStop <= 0 || notSlowingFor > t.AirFinalPatience
                     : input.ToStop <= 0 || speed - input.Target > t.AllBrakeBehind;
-                output.LocoBrake = caps.HasTrainBrake && !caps.PreferIndependent && Math.Abs(speed) >= t.StandingBelow && !short_ ? t.LocoBrakeWithCars : 1;
+                var gainingOverFinal = input.Uphill < -t.GradeStartFrom && speed - input.Target > 1.0 && acceleration > 0.02 && airSet >= t.AirFirstSet;
+                if (slow && airSet > 0.01 && gainingOverFinal)
+                    bailLatchedOff = true;
+                if (slow && caps.HasTrainBrake && !caps.PreferIndependent)
+                {
+                    var airWait = AirBuildWait(input.CarCount);
+                    var urgentFinal = bailLatchedOff
+                        || input.ToStop <= 0
+                        || speed - input.Target > t.BailBehindCurve
+                        || gainingOverFinal
+                        || (input.ToStop <= 20.0 && notSlowingFor > airWait);
+                    var standingFinal = Math.Abs(speed) < 0.35 || input.Hold;
+                    if (urgentFinal || standingFinal)
+                    {
+                        output.BailOff = false;
+                        output.LocoBrake = 1;
+                    }
+                    else if (input.ToStop > 20.0)
+                    {
+                        // Road braking run: keep engine bailed off while the cars' brakes slow the train.
+                        var bailRun = airSet > 0.01 && input.LocoMassShare <= t.BailMaxLocoMassShare;
+                        output.BailOff = bailRun;
+                        output.LocoBrake = bailRun ? 0 : t.LocoBrakeWithCars;
+                    }
+                    else
+                    {
+                        // Final 20 m spot: graduate the independent smoothly as needed to stop near the mark
+                        // without slamming full (1.00), capped at 0.58 so 7-notch levers stay <= 4/7 (~2.1 bar).
+                        var neededDecel = v > 0.2 ? v * v / (2 * Math.Max(1.0, input.ToStop - t.FinalStopDistance)) : 0;
+                        var shortDecel = neededDecel - Math.Max(0, -acceleration);
+                        if (airSet <= 0.01)
+                        {
+                            output.BailOff = false;
+                            output.LocoBrake = Clamp(0.20 + neededDecel * 2.0 + Math.Max(0, shortDecel) * 2.5, 0.20, 0.58);
+                        }
+                        else if (shortDecel > 0.01)
+                        {
+                            // Keep BailOff enabled so self-lapping engines bail any full-service automatic
+                            // part that would otherwise override the graduated independent spotting level.
+                            output.BailOff = input.LocoMassShare <= t.BailMaxLocoMassShare;
+                            output.LocoBrake = Clamp(0.25 + shortDecel * 3.5, 0.25, 0.58);
+                        }
+                        else
+                        {
+                            var bailSpot = input.LocoMassShare <= t.BailMaxLocoMassShare;
+                            output.BailOff = bailSpot;
+                            output.LocoBrake = bailSpot ? 0 : t.LocoBrakeWithCars;
+                        }
+                    }
+                }
+                else
+                {
+                    output.BailOff = false;
+                    output.LocoBrake = caps.HasTrainBrake && !caps.PreferIndependent && Math.Abs(speed) >= t.StandingBelow && !short_ ? t.LocoBrakeWithCars : 1;
+                }
+                if (Math.Abs(speed) >= t.StandingBelow)
+                {
+                    output.LocoBrake = Math.Min(output.LocoBrake, rollingCap);
+                    if (input.LocoWheelSliding)
+                        output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);
+                }
+                output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
                 return output;
             }
             notSlowingFor = 0;
@@ -890,11 +1335,22 @@ namespace AIEngineer.Core.Driving
             var shortfall = target - speed;
             var brakeOn = input.Tight ? t.TightBrakeOnOverspeed : t.BrakeOnOverspeed;
             var brakeOff = input.Tight ? t.TightBrakeOffOverspeed : t.BrakeOffOverspeed;
+            var steepDown = slow && input.Uphill < -t.AirGradeFrom && target > 0.01;
+            var gradeFirstSet = steepDown
+                ? Math.Min(slowMaxSet, Clamp(t.AirFirstSet + (-input.Uphill - t.AirGradeFrom) * t.AirGradeSetPerSlope, t.AirFirstSet, t.AirGradeFirstMax))
+                : slowFirstSet;
+            var gradeLeadAcc = steepDown ? Math.Max(acceleration, airSet <= 0 ? -input.Uphill * 9.81 * 0.85 : 0) : 0;
+            var gradeAhead = steepDown && (airSet <= 0 || acceleration > 0.02) && speed + gradeLeadAcc * t.AirGradeLead >= target;
             if (braking ? -shortfall < brakeOff : -shortfall < brakeOn)
             {
                 braking = false;
                 independentSaturatedFor = 0;
+                wasSliding = false;
+                lastSlideLevel = 0;
+                if (slideCeiling < 1 && clock >= slideUntil)
+                    slideCeiling = Math.Min(1, slideCeiling + t.SlideRecovery * input.Dt);
                 Watch(input, speed);
+                var clear = t.AirReleaseClear + t.AirRechargeRun * Math.Max(0, speed);
                 if (slow && airSet > 0)
                 {
                     // The application stays on until the train is well under its target with no
@@ -902,10 +1358,26 @@ namespace AIEngineer.Core.Driving
                     // and easing a European one takes most of a minute). Until then, when the
                     // brake is more than the curve wants, power makes up the difference
                     // (stretch braking): the throttle is the fine control the brake can't be.
-                    var clear = t.AirReleaseClear + t.AirRechargeRun * Math.Max(0, speed);
-                    if (speed < target - t.AirReleaseUnder && input.ToStop > clear)
+                    // Never dump a downgrade application just for drifting 1 m/s under the limit:
+                    // keep the air set and stretch-brake on steep grades instead of cycling direct-release air.
+                    var releaseUnder = steepDown ? Math.Max(t.AirReleaseUnder, 3.0) : t.AirReleaseUnder;
+                    var holdingDownhill = steepDown && (acceleration > -0.02 || clock - airSetAt < t.AirStepWait);
+                    if (!holdingDownhill && speed < target - releaseUnder && input.ToStop > clear)
                     {
                         airSet = 0;
+                        airSetAt = clock;
+                    }
+                }
+                if (gradeAhead && !input.WheelSliding)
+                {
+                    if (airSet <= 0 && (acceleration > 0.04 || speed >= target - 0.5))
+                    {
+                        airSet = gradeFirstSet;
+                        airSetAt = clock;
+                    }
+                    else if (airSet > 0 && airSet < slowMaxSet && acceleration > 0.04 && clock - airSetAt > t.AirUrgentWait)
+                    {
+                        airSet = Math.Min(slowMaxSet, airSet + t.AirStep);
                         airSetAt = clock;
                     }
                 }
@@ -915,18 +1387,33 @@ namespace AIEngineer.Core.Driving
                 // The integral only builds near the target, so it doesn't wind up on the way;
                 // but a train well under it and not gaining needs more than the proportional part.
                 var stalled = !input.PowerCut && shortfall > 0.2 && acceleration < t.StallAcceleration && (shortfall > t.IntegralBand || Math.Abs(speed) < 0.3);
-                if (stalled)
+                if (gradeAhead)
+                    integral = 0;
+                else if (stalled)
                     integral = Clamp(integral + t.StallRamp * input.Dt, 0, 1);
                 else if (!input.PowerCut && Math.Abs(ahead) < t.IntegralBand)
                     integral = Clamp(integral + t.ThrottleIntegral * ahead * input.Dt, 0, Math.Max(t.IntegralLimit, integral));
-                var wanted = Clamp(t.ThrottleGain * ahead + integral, 0, 1);
+                var wanted = gradeAhead ? 0 : Clamp(t.ThrottleGain * ahead + integral, 0, 1);
                 // Power against a set train brake only for a small correction: needing more, the train
                 // is over-braked, and the brake comes off rather than fight it (the motors heat).
+                // Inside a stop's recharge zone while still at speed (>= 3 m/s, or >= 2.2 m/s on a heavy set,
+                // or at any speed on a downgrade), keep the air set and cap stretch power rather than dumping air.
                 if (slow && airSet > 0 && wanted > t.AirStretchMax)
                 {
-                    airSet = 0;
-                    airSetAt = clock;
+                    if (input.ToStop > clear || (speed < farLetGoSpeed && input.Uphill >= -t.GradeStartFrom))
+                    {
+                        airSet = 0;
+                        airSetAt = clock;
+                    }
+                    else
+                    {
+                        wanted = t.AirStretchMax;
+                    }
                 }
+                // After letting go of a steep-downgrade set inside AirLetGoFar of a stop, glide in rather
+                // than opening heavy throttle back up while car cylinders release and reservoirs are low.
+                if (slow && downhillAirSet && airSet <= 0 && input.ToStop < t.AirLetGoFar && clock - airSetAt < 30 && speed > 2.2)
+                    wanted = 0;
                 // Notch up gently; shut off at once. While a manual gearbox cuts power to shift,
                 // keep the requested throttle steady instead of winding it up without traction.
                 var throttleWas = throttle;
@@ -965,8 +1452,16 @@ namespace AIEngineer.Core.Driving
                 }
                 else if (slipCeiling < 1)
                 {
-                    if (clock >= slipUntil)
+                    if (adhesion >= t.PoorRailAdhesion && continuousSand && clock >= continuousSandStartedAt + 0.6 && input.GripShare > 0 && input.GripShare < t.GripEaseFrom * 0.85)
+                    {
+                        // On dry rail, sand has restored grip well below the ease band: clear any stale unsanded slip hold.
+                        slipUntil = Math.Min(slipUntil, clock);
+                        slipCeiling = 1;
+                    }
+                    else if (clock >= slipUntil)
+                    {
                         slipCeiling = Math.Min(1, slipCeiling + t.SlipRecovery * input.Dt);
+                    }
                     throttle = Math.Min(throttle, slipCeiling);
                     integral = Math.Min(integral, slipCeiling);
                 }
@@ -985,12 +1480,35 @@ namespace AIEngineer.Core.Driving
                 // Near the rail's grip (when not already cutting for active slip): no more
                 // (including when the next notch would overshoot GripNextMost once moving),
                 // and past GripMost, ease back and hold so a notched lever doesn't bounce back.
+                // When unsanded and moving slowly on a grade, allow feeling up to SandEaseHold
+                // so the unsanded rail carries climbs instead of stalling at GripEaseFrom and
+                // demanding continuous sand; while not in forced continuous sand, also hold/ease
+                // against unsanded grip when moving so a sand burst doesn't latch throttle high.
+                var unsandedGrip = Math.Max(input.GripShare, input.UnsandedGripShare);
+                var poorRail = adhesion < t.PoorRailAdhesion;
+                var lowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
+                var unbraked = !input.BrakesDragging && !input.PowerCut && (!slow || airSet <= 0.01) && speed >= -0.2;
+                var moving = Math.Abs(speed) >= 0.05;
+                var gripNearNow = false;
                 if (!input.Slipping)
                 {
-                    var nextGrip = speed >= 0.25 && throttleWas >= 0.15 && input.GripShare > 0
+                    var unsandedNow = unsandedGrip <= input.GripShare * 1.05;
+                    var easeLimit = unsandedNow && input.Uphill >= t.GradeStartFrom && shortfall > 0.5 && acceleration < 0.025 ? t.SandEaseHold : t.GripEaseFrom;
+                    var nextGripActive = !caps.ContinuousThrottle && input.GripShare > 0
+                        && (poorRail ? throttleWas >= 0.08 : throttleWas >= 0.15)
+                        && (speed >= 0.25 || input.GripShare > 0.55);
+                    var nextGrip = nextGripActive
                         ? input.GripShare * (throttleWas + t.GripStep) / throttleWas
                         : input.GripShare;
-                    var gripNear = input.GripShare > t.GripEaseFrom || nextGrip > t.GripNextMost;
+                    var nextGripLimit = speed >= 0.25 ? t.GripNextMost : 1.05;
+                    var unsandedNextHold = poorRail && !caps.ContinuousThrottle && moving && (!continuousSand || testingUnsanded) && throttleWas >= 0.08 && throttleWas <= 0.25
+                        && unsandedGrip > input.GripShare * 1.05
+                        && unsandedGrip * (throttleWas + t.GripStep) / throttleWas > t.GripNextMost;
+                    var unsandedConserveHold = moving && (!continuousSand || testingUnsanded) && (unsandedGrip > t.SandEaseHold || unsandedNextHold)
+                        && (poorRail || lowSand || unsandedGrip > input.GripShare * 1.05);
+                    var primingSand = continuousSand && clock < continuousSandStartedAt + 0.6;
+                    var gripNear = input.GripShare > easeLimit || nextGrip > nextGripLimit || unsandedConserveHold || primingSand;
+                    gripNearNow = gripNear;
                     if (gripNear && throttle > throttleWas)
                         throttle = throttleWas;
                     // Back only toward what the rail will take, never all the way off: shut off, a train
@@ -1003,7 +1521,21 @@ namespace AIEngineer.Core.Driving
                         if (slipUntil < clock + t.GripHold)
                             slipUntil = clock + t.GripHold;
                     }
-                    if (gripNear)
+                    // Ease throttle back into unsanded grip BEFORE shutting off continuous sand,
+                    // or when moving well enough and accelerating above what the unsanded rail holds.
+                    else if (testingUnsanded && unsandedGrip > t.SandEaseHold)
+                    {
+                        var backed = Math.Max(throttleWas * (t.SandEaseHold * 0.96) / unsandedGrip, Math.Min(throttle, throttleWas) - t.GripCut * 1.5 * input.Dt);
+                        throttle = Math.Min(throttle, backed);
+                    }
+                    else if (moving && !continuousSand && unsandedGrip > t.SandEaseMost && acceleration >= 0.005
+                        && !(!poorRail && input.Uphill >= t.GradeStartFrom && speed < 1.0)
+                        && (poorRail || lowSand || unsandedGrip > input.GripShare * 1.05))
+                    {
+                        var backed = Math.Max(throttleWas * t.SandEaseHold / unsandedGrip, Math.Min(throttle, throttleWas) - t.GripCut * input.Dt);
+                        throttle = Math.Min(throttle, backed);
+                    }
+                    if (gripNear || testingUnsanded)
                         integral = Math.Min(integral, throttle);
                 }
                 // Near the generator's limit: no more, and over it, less.
@@ -1015,19 +1547,97 @@ namespace AIEngineer.Core.Driving
                     integral = Math.Min(integral, throttle);
                 if (clock < slipUntil)
                     integral = Math.Min(integral, throttle);
-                var unsandedGrip = Math.Max(input.GripShare, input.UnsandedGripShare);
-                var unsandedNext = throttle >= t.GripStep && unsandedGrip > 0 && wanted > throttle + 0.01
+                var sandOn = poorRail ? t.SandPoorRailGripOn : t.SandGripOn;
+                var unsandedNext = poorRail && throttle >= t.GripStep && unsandedGrip > 0 && wanted > throttle + 0.01
                     ? unsandedGrip * (throttle + t.GripStep) / throttle
                     : unsandedGrip;
-                if (throttle <= 0.01)
-                    gripSanding = false;
-                else if (unsandedGrip >= t.SandGripOn || unsandedNext >= t.GripMost)
-                    gripSanding = true;
-                else if (unsandedGrip < t.SandGripOff && unsandedNext < t.SandGripOn)
-                    gripSanding = false;
-                output.Sand = clock < sandUntil || (clock < gradeSandUntil && speed < t.GradeStartSandBelow)
-                    || (input.Uphill >= t.SandUphillFrom && speed < t.SandUphillBelow && throttle >= t.SandUphillThrottle)
-                    || gripSanding;
+                // Continuous sand is reserved for trains that genuinely cannot move or are bogging down
+                // toward a stall on unsanded rail (never re-triggering just because a fast train settles
+                // toward its natural unsanded climb speed).
+                var drySlipHeld = !poorRail && (clock < slipUntil || (slipCeiling < 0.99 && throttle >= slipCeiling - 0.01))
+                    && (moving || throttle <= 0.20);
+                var gripHeldBack = gripNearNow || unsandedGrip >= (moving || poorRail ? t.GripEaseFrom : t.SandEaseHold)
+                    || (clock < slipUntil && poorRail) || drySlipHeld;
+                var rollingBackUphill = speed < -0.05 && input.Uphill >= t.GradeStartFrom && unsandedGrip >= 0.50;
+                var stallAccelCap = speed >= 0.5 ? -0.001 : 0.005;
+                var lowEnoughToStall = speed < 2.5;
+                if (unbraked && throttle > 0.01 && shortfall > 0.5 && lowEnoughToStall && acceleration < stallAccelCap && gripHeldBack)
+                    gripStallFor += input.Dt;
+                else if (!unbraked || throttle <= 0.01 || !lowEnoughToStall || (acceleration >= 0.02 && !drySlipHeld) || (!gripNearNow && !drySlipHeld && unsandedGrip < t.GripEaseFrom * 0.9))
+                    gripStallFor = 0;
+                var stallWait = moving ? t.ContinuousSandWait : t.StandStallSandWait;
+                if (!unbraked || throttle <= 0.01)
+                {
+                    continuousSand = false;
+                    testingUnsanded = false;
+                }
+                else if (!continuousSand && (rollingBackUphill || gripStallFor >= stallWait))
+                {
+                    continuousSand = true;
+                    testingUnsanded = false;
+                    continuousSandStartedAt = clock;
+                    var baseTest = !poorRail ? 4.0 : lowSand ? 6.0 : t.ContinuousSandTestEvery;
+                    var baseSpeed = !poorRail ? 1.0 : lowSand ? 1.2 : 2.25;
+                    if (clock - continuousSandEndedAt < 18.0)
+                    {
+                        // Previous unsanded test couldn't hold (e.g. a notched diesel in its low-speed gap):
+                        // climb higher before testing unsanded again instead of oscillating at the same speed.
+                        continuousSandTestWait = Math.Min(16.0, Math.Max(baseTest, continuousSandTestWait + 4.0));
+                        continuousSandTestSpeed = Math.Min(5.0, Math.Max(baseSpeed, Math.Max(continuousSandTestSpeed, speed) + 1.5));
+                    }
+                    else
+                    {
+                        continuousSandTestWait = baseTest;
+                        continuousSandTestSpeed = baseSpeed;
+                    }
+                    continuousSandNextTest = clock + continuousSandTestWait;
+                }
+                else if (continuousSand)
+                {
+                    var testSpeed = lowSand ? Math.Min(continuousSandTestSpeed, 2.5) : continuousSandTestSpeed;
+                    var safeUnsandedMoving = !poorRail && unsandedGrip > 0 && unsandedGrip <= t.GripEaseFrom
+                        && speed >= 0.8 && clock >= continuousSandStartedAt + 4.0 && acceleration >= -0.005;
+                    if (unsandedGrip > 0 && unsandedGrip <= t.SandEaseHold)
+                    {
+                        if (testingUnsanded || safeUnsandedMoving || (speed >= testSpeed && clock >= continuousSandNextTest))
+                        {
+                            continuousSand = false;
+                            testingUnsanded = false;
+                            continuousSandEndedAt = clock;
+                            gripStallFor = 0;
+                            sandCooldownUntil = Math.Max(sandCooldownUntil, clock + t.SandCooldown);
+                        }
+                    }
+                    else if (!testingUnsanded && speed >= testSpeed && clock >= continuousSandNextTest && acceleration >= 0.01)
+                    {
+                        // Ease throttle back into unsanded grip first, then stop sanding and test if wheels hold.
+                        testingUnsanded = true;
+                    }
+                }
+                // Short non-latching proactive burst with a floor time between bursts (suppressed when low on sand).
+                if (!unbraked || throttle <= 0.01 || lowSand)
+                    sandBurstUntil = double.NegativeInfinity;
+                else if (moving && !continuousSand && clock >= sandCooldownUntil
+                    && (unsandedGrip >= sandOn || (poorRail && unsandedNext >= 0.98 && acceleration < 0.005)))
+                {
+                    sandBurstUntil = clock + t.SandBurst;
+                    sandCooldownUntil = sandBurstUntil + t.SandCooldown;
+                }
+                if (speed >= t.GradeStartSandBelow)
+                    gradeSandUntil = double.NegativeInfinity;
+                var burstActive = !lowSand && clock < sandBurstUntil && moving;
+                var gradeStartActive = !lowSand && clock < gradeSandUntil && speed < t.GradeStartSandBelow && moving;
+                var postSlipActive = clock < sandUntil && (moving || poorRail) && (throttle > 0.01 || wanted > 0.05);
+                var fallbackUphillSand = !lowSand && unsandedGrip <= 0 && moving
+                    && input.Uphill >= t.SandUphillFrom && speed < t.SandUphillBelow && throttle >= t.SandUphillThrottle;
+                output.Sand = input.Slipping
+                    || (unbraked && (
+                        postSlipActive
+                        || (throttle > 0.01 && (
+                            continuousSand
+                            || burstActive
+                            || gradeStartActive
+                            || fallbackUphillSand))));
                 if (!Resting)
                     holdHard = false;
                 // A train that won't move under power: rest the motors rather than burn them.
@@ -1053,7 +1663,12 @@ namespace AIEngineer.Core.Driving
                     // Resting on a grade, held on the brakes: on the loco brake alone a heavy train rolls back.
                     throttle = 0;
                     integral = 0;
+                    continuousSand = false;
+                    testingUnsanded = false;
+                    gripStallFor = 0;
+                    sandBurstUntil = double.NegativeInfinity;
                     output.Throttle = 0;
+                    output.Sand = false;
                     output.LocoBrake = 1;
                     if (Math.Abs(speed) > t.HoldCreep)
                         holdHard = true;
@@ -1067,15 +1682,28 @@ namespace AIEngineer.Core.Driving
                 }
                 output.Throttle = throttle;
                 if (slow)
+                {
                     output.TrainBrake = airSet;
+                    if (airSet <= 0.01)
+                        bailLatchedOff = false;
+                    if (airSet > 0.01 && !bailLatchedOff && !input.Hold && !input.Tight && input.ToStop > 0
+                        && Math.Abs(speed) >= t.StandingBelow && input.LocoMassShare <= t.BailMaxLocoMassShare)
+                        output.BailOff = true;
+                }
                 // Rolling back against the way it should go: hold it on the loco brake until power takes it.
                 if (speed < -0.2)
+                {
                     output.LocoBrake = 1;
+                    output.BailOff = false;
+                }
                 return output;
             }
 
             braking = true;
-            gripSanding = false;
+            continuousSand = false;
+            testingUnsanded = false;
+            gripStallFor = 0;
+            sandBurstUntil = double.NegativeInfinity;
             throttle = 0;
             integral = 0;
             var brake = Clamp(t.BrakeBase + t.BrakeGain * (-shortfall - brakeOff), 0, 1);
@@ -1083,59 +1711,105 @@ namespace AIEngineer.Core.Driving
             // so low that a fluid-coupler loco's idle creep balances it above HoldStopped.
             if (target <= 0.01 && speed < 2.0)
                 brake = Math.Max(brake, t.FinalTrainBrakeWithCars);
+            UpdateSlideLimit(input, brake, adhesion, Math.Abs(speed));
+            var urgentProp = input.ToStop <= 0 || speed - input.Target > 3.0;
+            var brakeCap = Math.Abs(speed) >= t.StandingBelow
+                ? Math.Min(slideCeiling, urgentProp && !input.WheelSliding ? Math.Min(1.0, adhesionBrakeCap + 0.20) : adhesionBrakeCap)
+                : 1.0;
+            brake = Math.Min(brake, brakeCap);
             if (slow)
             {
                 // The loco and dynamic brakes follow the overspeed; the train brake is set,
-                // then stepped up while the train still isn't slowing enough, never eased.
+                // then stepped up while the train still isn't slowing enough, never eased,
+                // and never stepped up while wheels are sliding.
                 var over = -shortfall;
-                if (airSet <= 0)
+                if (!input.WheelSliding)
                 {
-                    if (over > (input.Tight ? t.TightAirApplyOverspeed : caps.HasTrainBrake ? t.AirApplyOverspeedWithCars : t.AirApplyOverspeed))
+                    if (airSet <= 0)
                     {
-                        airSet = t.AirFirstSet;
-                        airSetAt = clock;
+                        if (over > (input.Tight ? t.TightAirApplyOverspeed : caps.HasTrainBrake ? t.AirApplyOverspeedWithCars : t.AirApplyOverspeed))
+                        {
+                            airSet = gradeFirstSet;
+                            airSetAt = clock;
+                        }
                     }
-                }
-                else
-                {
-                    // Not slowing as fast as it must (the target's fall, and the overspeed closed
-                    // over a while), once the last step has had time to show: more air.
-                    var needed = Math.Max(0, -targetRate) + over / t.AirCloseOver;
-                    var slowing = -acceleration;
-                    var due = clock - airSetAt > t.AirStepWait
-                        || (over > t.AirUrgentOverspeed && overRate > 0 && clock - airSetAt > t.AirUrgentWait);
-                    if (due && over > t.AirStepOverspeed && slowing < needed)
+                    else
                     {
-                        airSet = Math.Min(1, airSet + t.AirStep);
-                        airSetAt = clock;
+                        // Not slowing as fast as it must (the target's fall, and the overspeed closed
+                        // over a while), once the last step has had time to show: more air.
+                        var needed = Math.Max(0, -targetRate) + over / t.AirCloseOver;
+                        var slowing = -acceleration;
+                        var steepGaining = input.Uphill < -t.GradeStartFrom && acceleration > 0.02 && over > t.AirStepOverspeed;
+                        var due = clock - airSetAt > t.AirStepWait
+                            || (((over > t.AirUrgentOverspeed && overRate > 0) || steepGaining) && clock - airSetAt > t.AirUrgentWait);
+                        if (due && over > t.AirStepOverspeed && slowing < needed && airSet < slowMaxSet)
+                        {
+                            airSet = Math.Min(slowMaxSet, airSet + t.AirStep);
+                            airSetAt = clock;
+                        }
                     }
                 }
                 output.TrainBrake = airSet;
-                output.LocoBrake = caps.HasTrainBrake ? Math.Min(brake, t.LocoBrakeWithCars) : brake;
+                var farBehind = speed - input.Target > t.BailBehindCurve;
+                var gainingMargin = airSet >= 0.99 ? 0.3 : 1.0;
+                var gainingOver = input.Uphill < -t.GradeStartFrom && speed - input.Target > gainingMargin && acceleration > 0.02 && airSet >= t.AirFirstSet;
+                var urgentLocoHelp = farBehind || gainingOver;
+                if (airSet > 0.01 && gainingOver)
+                    bailLatchedOff = true;
+                var bailService = airSet > 0.01 && !bailLatchedOff && !urgentLocoHelp && !input.Tight && input.ToStop > 0 && !input.Hold
+                    && Math.Abs(speed) >= t.StandingBelow && input.LocoMassShare <= t.BailMaxLocoMassShare;
+                output.BailOff = bailService;
+                var fullAirGaining = airSet >= 0.99 && (gainingOver || (bailLatchedOff && acceleration > 0.01 && over > 0.5));
+                output.LocoBrake = bailService ? 0
+                    : fullAirGaining ? 1
+                    : (urgentLocoHelp || bailLatchedOff) ? brake
+                    : (caps.HasTrainBrake ? Math.Min(brake, t.LocoBrakeWithCars) : brake);
                 if (caps.HasDynamicBrake)
-                    output.DynamicBrake = Clamp(brake * 1.5, 0, 1);
+                    output.DynamicBrake = Math.Min(Clamp(brake * 1.5, 0, 1), brakeCap);
+                if (input.LocoWheelSliding && Math.Abs(speed) >= t.StandingBelow)
+                {
+                    output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);
+                    output.DynamicBrake = Math.Min(output.DynamicBrake, slideCeiling);
+                }
+                output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
                 return output;
             }
             if (caps.HasDynamicBrake)
-                output.DynamicBrake = Clamp(brake * 1.5, 0, 1);
+                output.DynamicBrake = Math.Min(Clamp(brake * 1.5, 0, 1), brakeCap);
             if (caps.HasTrainBrake && !caps.PreferIndependent)
-                output.TrainBrake = caps.HasDynamicBrake && target > 0.01 ? Clamp((brake - 0.3) * 1.4, 0, 1) : brake;
+                output.TrainBrake = caps.HasDynamicBrake && target > 0.01 ? Math.Min(Clamp((brake - 0.3) * 1.4, 0, 1), brakeCap) : brake;
             else
             {
                 output.LocoBrake = brake;
-                // Safety fallback: if the independent brake stays maxed out without matching the
-                // braking curve approaching a stop, engage the train brake early enough to stop on mark.
-                if (caps.PreferIndependent && caps.HasTrainBrake && brake >= 0.99)
+                output.TrainBrake = airSet;
+                // Safety fallback:
+                // - Short cut with cars behind (PreferIndependent && HasTrainBrake): engage automatic if full independent can't hold the curve.
+                // - Light engine (!HasTrainBrake && HasBackupTrainBrake): automatic is strictly a last-resort backup if independent fails to decelerate at all.
+                var cylReady = !caps.ManualLapLocoBrake || input.LocoBrakeCylinderShare < 0 || input.LocoBrakeCylinderShare >= 0.85;
+                var satWait = caps.ManualLapLocoBrake && input.LocoBrakeCylinderShare < 0 ? t.ManualLapBackupWait : t.IndependentBackupWait;
+                if (caps.PreferIndependent && caps.HasTrainBrake && brake >= brakeCap - 0.01 && cylReady && !input.WheelSliding)
                 {
                     independentSaturatedFor += input.Dt;
                     var neededDecel = !double.IsPositiveInfinity(input.ToStop) && speed > 0
                         ? speed * speed / (2 * Math.Max(2.0, input.ToStop - t.FinalStopDistance))
                         : 0;
-                    var curveShort = -shortfall > 1.0 && -acceleration < Math.Max(finalDecel * 0.85, neededDecel);
-                    var stopShort = !double.IsPositiveInfinity(input.ToStop) && input.ToStop < 150 && -acceleration < neededDecel;
-                    if (independentSaturatedFor >= 1.5 && speed > 1.2 && (curveShort || stopShort))
+                    var curveShort = -shortfall > 1.5 && -acceleration < Math.Max(finalDecel * 0.75, neededDecel);
+                    var stopShort = !double.IsPositiveInfinity(input.ToStop) && input.ToStop < 120 && -acceleration < neededDecel;
+                    if (independentSaturatedFor >= satWait && speed > 1.2 && (curveShort || stopShort))
                     {
-                        airSet = Math.Max(airSet, -shortfall > 2.0 ? 1 : t.AirFirstSet);
+                        airSet = Math.Max(airSet, -shortfall > 2.5 ? slowMaxSet : slowFirstSet);
+                        airSetAt = clock;
+                        output.TrainBrake = airSet;
+                    }
+                }
+                else if (!caps.HasTrainBrake && caps.HasBackupTrainBrake && brake >= 0.99 && cylReady && !input.WheelSliding && brakeCap >= 0.99)
+                {
+                    independentSaturatedFor += input.Dt;
+                    var brakeFailed = independentSaturatedFor >= satWait && speed > 2.0 && -acceleration < 0.10;
+                    var emergencyPast = input.ToStop <= -5.0 && speed > 2.0;
+                    if (brakeFailed || emergencyPast)
+                    {
+                        airSet = 1;
                         airSetAt = clock;
                         output.TrainBrake = airSet;
                     }
@@ -1145,7 +1819,57 @@ namespace AIEngineer.Core.Driving
                     independentSaturatedFor = 0;
                 }
             }
+            if (input.LocoWheelSliding && Math.Abs(speed) >= t.StandingBelow)
+            {
+                output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);
+                output.DynamicBrake = Math.Min(output.DynamicBrake, slideCeiling);
+            }
+            output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
             return output;
+        }
+
+        private void UpdateSlideLimit(ControlInput input, double currentBrake, double adhesion, double absSpeed)
+        {
+            var t = Tuning;
+            if (absSpeed < t.StandingBelow)
+            {
+                wasSliding = false;
+                lastSlideLevel = 0;
+                return;
+            }
+            if (input.WheelSliding)
+            {
+                var unlocking = wasSliding && input.WheelSlideLevel > 0 && lastSlideLevel > 0
+                    && input.WheelSlideLevel < lastSlideLevel * 0.80;
+                if (!unlocking)
+                {
+                    var cut = t.SlideCut * input.Dt + (wasSliding ? 0 : t.SlideInitialCut);
+                    slideCeiling = Math.Max(t.SlideFloor, Math.Min(slideCeiling, currentBrake) - cut);
+                }
+                slideUntil = clock + t.SlideHold;
+                var slideSandFor = adhesion < t.BrakeSandAdhesion ? t.BrakeSandFor : t.SandFor;
+                brakeSandUntil = Math.Max(brakeSandUntil, clock + slideSandFor);
+            }
+            else if (slideCeiling < 1 && clock >= slideUntil)
+            {
+                slideCeiling = Math.Min(1, slideCeiling + t.SlideRecovery * input.Dt);
+            }
+            wasSliding = input.WheelSliding;
+            lastSlideLevel = input.WheelSliding ? input.WheelSlideLevel : 0;
+        }
+
+        private bool BrakingSand(ControlInput input, ControlOutput output, double adhesion, double absSpeed)
+        {
+            var t = Tuning;
+            if (absSpeed < t.StandingBelow)
+                return false;
+            if (input.WheelSliding || clock < brakeSandUntil)
+                return true;
+            var lowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
+            if (lowSand && !(input.ToStop <= 0 || input.Speed - input.Target > 2.5))
+                return false;
+            return adhesion < t.BrakeSandAdhesion
+                && (output.LocoBrake > 0.20 || output.DynamicBrake > 0.20 || output.TrainBrake > 0.30);
         }
 
         private enum GradeStart
@@ -1162,9 +1886,11 @@ namespace AIEngineer.Core.Driving
         /// <summary>
         /// A start uphill with the brakes still on: power up against them
         /// (train brake as set, loco brake full), then the train brake off
-        /// with the loco brake and the power holding, the sand running.
+        /// with the loco brake and the power holding. Sand stays off while
+        /// standing on locked brakes and only primes on release if the start
+        /// is slipping, on poor rail, or right at the grip limit.
         /// </summary>
-        private ControlOutput TakeUpPower(ControlInput input, bool slow)
+        private ControlOutput TakeUpPower(ControlInput input, bool slow, bool continuousThrottle)
         {
             var t = Tuning;
             Watch(input, input.Speed);
@@ -1176,26 +1902,33 @@ namespace AIEngineer.Core.Driving
             if (input.PowerCut)
             {
                 // Keep both brakes firmly applied until the manual gearbox has engaged and restored traction.
-                // Signal small throttle demand so a neutral gearbox knows to engage 1st gear.
+                // Signal small throttle demand so a neutral gearbox knows to engage 1st gear; no sand while standing unpowered.
                 TakingUpPower = true;
-                return new ControlOutput { Throttle = Math.Max(throttle, 0.1), LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = true };
+                return new ControlOutput { Throttle = Math.Max(throttle, 0.1), LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = false };
             }
-            // Against locked wheels the current climbs fast: taken up as far as the generator allows.
+            // Against locked wheels the current climbs fast: taken up as far as the generator and rail grip allow
+            // (including next-notch projection on notched locos on poor rail so snow starts don't jump straight into wheel slip).
+            var poorRail = (input.RailAdhesion > 0 ? Clamp(input.RailAdhesion, 0.2, 1.0) : 1.0) < t.PoorRailAdhesion;
+            var nextTakeUpGrip = !continuousThrottle && poorRail && throttle >= 0.08 && throttle <= 0.20 && input.GripShare > 0.55
+                ? input.GripShare * (throttle + t.GripStep) / throttle
+                : input.GripShare;
             if (input.AmpsShare > t.AmpsMost || input.Slipping)
                 throttle = Math.Max(0, throttle - t.SlipCut * input.Dt);
-            else if (input.AmpsShare <= t.AmpsEaseFrom && input.GripShare <= t.GripTakeUp)
+            else if (input.AmpsShare <= t.AmpsEaseFrom && input.GripShare <= t.GripTakeUp && nextTakeUpGrip <= 1.05 && input.Speed < 0.05)
                 throttle = Math.Min(want, throttle + t.ThrottleRate * input.Dt);
             integral = throttle;
-            gradeSandUntil = clock + t.GradeStartSandFor;
-            if (gradeStart == GradeStart.Against && (throttle >= want - 1e-9 || input.AmpsShare > t.AmpsEaseFrom || input.GripShare > t.GripTakeUp))
+            // Once power is up, current/grip is at its take-up limit, or the train is already pulling
+            // forward uphill against the brakes, release the train brake so the line can charge.
+            if (gradeStart == GradeStart.Against && (throttle >= want - 1e-9 || input.AmpsShare > t.AmpsEaseFrom || input.GripShare > t.GripTakeUp || nextTakeUpGrip > 1.05 || input.Speed >= 0.05))
                 gradeStart = GradeStart.Releasing;
             if (gradeStart == GradeStart.Against)
             {
                 TakingUpPower = true;
-                return new ControlOutput { Throttle = throttle, LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = true };
+                return new ControlOutput { Throttle = throttle, LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = input.Slipping };
             }
             airSet = 0;
-            return new ControlOutput { Throttle = throttle, LocoBrake = 1, Sand = true };
+            // Do not sand while standing on the loco brake unless actually slipping.
+            return new ControlOutput { Throttle = throttle, LocoBrake = 1, Sand = input.Slipping };
         }
 
         private ControlOutput HoldStopped(ControlCapabilities caps, double speed, double grade)
@@ -1203,9 +1936,19 @@ namespace AIEngineer.Core.Driving
             throttle = 0;
             integral = 0;
             braking = true;
-            gripSanding = false;
+            continuousSand = false;
+            testingUnsanded = false;
+            gripStallFor = 0;
+            sandBurstUntil = double.NegativeInfinity;
             return Held(caps, speed: speed, grade: grade);
         }
+
+        /// <summary>
+        /// Estimated slow-air propagation/build wait, s, scaled by consist length
+        /// (base valve/lead fill plus ~0.35 s per car; defaults to 10 cars when unknown).
+        /// </summary>
+        public static double AirBuildWait(int carCount) =>
+            Clamp(2.0 + 0.35 * (carCount > 0 ? carCount : 10), 2.0, 12.0);
 
         private static double Clamp(double v, double lo, double hi) => v < lo ? lo : v > hi ? hi : v;
     }
@@ -1220,5 +1963,7 @@ namespace AIEngineer.Core.Driving
         Power,
         /// <summary>Neither: something else holds it (a hand brake, a brake that won't come off).</summary>
         Unknown,
+        /// <summary>Crept past the air-wait hold limit on a grade with every hand brake set while trying to charge.</summary>
+        HoldCharge,
     }
 }

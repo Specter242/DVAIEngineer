@@ -81,17 +81,22 @@ public class MotorHeatAndSteamTests
         var c = new SpeedController();
         Step(c, seconds: 2);
         Assert.True(Step(c, slipping: true).Sand);
-        Assert.True(Step(c, seconds: 4.6).Sand);
+        Assert.True(Step(c, seconds: 1.6).Sand);
         Assert.False(Step(c, seconds: 0.6).Sand);
-        // Again within seconds of the sand ending: twice as long.
+        // Again within seconds of the sand ending: twice as long (4 s).
         Step(c, seconds: 2);
         Step(c, slipping: true);
-        Assert.True(Step(c, seconds: 9.6).Sand);
+        Assert.True(Step(c, seconds: 3.6).Sand);
         Assert.False(Step(c, seconds: 0.6).Sand);
-        // A long while with no slip: back to a short run.
+        // Another repeat doubles again up to SandMost (8 s).
+        Step(c, seconds: 2);
+        Step(c, slipping: true);
+        Assert.True(Step(c, seconds: 7.6).Sand);
+        Assert.False(Step(c, seconds: 0.6).Sand);
+        // A long while with no slip: back to a short run (2 s).
         Step(c, seconds: 30);
         Step(c, slipping: true);
-        Assert.False(Step(c, seconds: 5.2).Sand);
+        Assert.False(Step(c, seconds: 2.2).Sand);
     }
 
     private static void WithCulture(CultureInfo culture, Action body)
@@ -373,7 +378,7 @@ public class GradeStartTests
         var input = new ControlInput { Speed = 0, Target = 5, ToStop = 500, Dt = 0.2, BrakesDragging = true, Uphill = 0.01 };
         var first = controller.Update(input, Freight);
         Assert.True(controller.TakingUpPower);
-        Assert.True(first.TrainBrake > 0.4 && first.LocoBrake == 1 && first.Sand);
+        Assert.True(first.TrainBrake > 0.4 && first.LocoBrake == 1 && !first.Sand);
         ControlOutput output = first;
         for (var i = 0; i < 100 && controller.TakingUpPower; i++)
             output = controller.Update(input, Freight);
@@ -547,22 +552,29 @@ public class GradeStartTests
     {
         var controller = new SpeedController();
         ControlOutput output = default;
-        // Steady road speed (5 m/s = 18 km/h) on dry rail: light pull, no sand.
-        for (var i = 0; i < 15; i++)
-            output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.4, UnsandedGripShare = 0.4 }, Freight);
-        Assert.False(output.Sand);
-        // Pulling hard near unsanded grip at 18 km/h: sand turns on proactively.
+        // Steady road speed (5 m/s = 18 km/h) on dry rail: ramp to road throttle, then heavy dry pull (0.75) still does not waste sand.
+        for (var i = 0; i < 40; i++)
+            output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.40, UnsandedGripShare = 0.40 }, Freight);
         output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.75, UnsandedGripShare = 0.75 }, Freight);
-        Assert.True(output.Sand);
-        // Once sand raises adhesion, GripShare drops to 0.35 while UnsandedGripShare stays 0.75: sand stays on (no chatter).
-        output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.35, UnsandedGripShare = 0.75 }, Freight);
-        Assert.True(output.Sand);
-        // Still between SandGripOff (0.55) and SandGripOn (0.72): stays on.
-        output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.30, UnsandedGripShare = 0.62 }, Freight);
-        Assert.True(output.Sand);
-        // Once demand eases under SandGripOff: sand turns off cleanly.
-        output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.25, UnsandedGripShare = 0.50 }, Freight);
         Assert.False(output.Sand);
+        // Right at the dry adhesion limit (>= SandGripOn = 0.94): fires a short non-latching burst (2.0 s).
+        output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.95, UnsandedGripShare = 0.95 }, Freight);
+        Assert.True(output.Sand);
+        // Still inside the 2.0 s burst: holds on even after sand lowers GripShare.
+        for (var i = 0; i < 8; i++)
+            output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.60, UnsandedGripShare = 0.95 }, Freight);
+        Assert.True(output.Sand);
+        // Once the 2.0 s burst finishes: stops to test whether the wheels hold (does NOT latch!), and honors the 6.0 s cooldown floor.
+        for (var i = 0; i < 4; i++)
+            output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.60, UnsandedGripShare = 0.95 }, Freight);
+        Assert.False(output.Sand);
+
+        // On poor rail (adhesion 0.50), proactive burst engages at SandPoorRailGripOn (0.91) once cooldown has elapsed.
+        for (var i = 0; i < 30; i++)
+            output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, RailAdhesion = 0.50, GripShare = 0.70, UnsandedGripShare = 0.70 }, Freight);
+        Assert.False(output.Sand);
+        output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, RailAdhesion = 0.50, GripShare = 0.92, UnsandedGripShare = 0.92 }, Freight);
+        Assert.True(output.Sand);
     }
 
     [Fact]

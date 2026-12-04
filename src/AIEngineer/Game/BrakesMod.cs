@@ -11,6 +11,7 @@ namespace AIEngineer.Game
         private static Func<TrainCar, string> equipment;
         private static Func<TrainCar, string, float> pressure;
         private static Func<TrainCar, float> bailOff;
+        private static Func<TrainCar, bool?> cutOut;
 
         private static bool lookedForHandle;
         private static Type handleType;
@@ -84,6 +85,9 @@ namespace AIEngineer.Game
                         var bail = api?.GetMethod("BailOff", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(TrainCar) }, null);
                         if (bail != null && bail.ReturnType == typeof(float))
                             bailOff = (Func<TrainCar, float>)Delegate.CreateDelegate(typeof(Func<TrainCar, float>), bail);
+                        var co = api?.GetMethod("CutOut", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(TrainCar) }, null);
+                        if (co != null && co.ReturnType == typeof(bool?))
+                            cutOut = (Func<TrainCar, bool?>)Delegate.CreateDelegate(typeof(Func<TrainCar, bool?>), co);
                         Main.Log(active != null ? "Realistic Brakes found: trains with cars drive on slow air while it runs" : "Realistic Brakes not loaded");
                     }
                     catch (Exception e)
@@ -103,6 +107,49 @@ namespace AIEngineer.Game
         }
 
         /// <summary>
+        /// Equipment standard Realistic Brakes runs on <paramref name="car"/>
+        /// (<c>"American"</c>, <c>"European"</c>, or <c>"Vacuum"</c>); null when inactive.
+        /// </summary>
+        public static string Equipment(TrainCar car)
+        {
+            if (!Active || car == null || equipment == null)
+                return null;
+            try
+            {
+                return equipment(car);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="loco"/>'s train has direct-release air brakes
+        /// (American equipment on the engine or on any car in its consist): moving
+        /// a manual-lap train brake valve to release/running kicks off the whole
+        /// train instead of graduating down.
+        /// </summary>
+        public static bool IsDirectRelease(TrainCar loco)
+        {
+            if (!Active || loco == null || equipment == null)
+                return false;
+            if (Equipment(loco) == "American")
+                return true;
+            var set = loco.trainset;
+            if (set != null)
+            {
+                for (var i = 0; i < set.cars.Count; i++)
+                {
+                    var car = set.cars[i];
+                    if (car != null && !car.IsLoco && Equipment(car) == "American")
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Whether <paramref name="car"/>'s independent brake is Realistic Brakes'
         /// American E-T S-6 manual-lap valve (same condition as its <c>IndependentHandle.IsS6</c>).
         /// </summary>
@@ -113,14 +160,7 @@ namespace AIEngineer.Game
             var bs = car.brakeSystem;
             if (!bs.hasTrainBrake || bs.selfLappingController || !bs.hasIndependentBrake)
                 return false;
-            try
-            {
-                return equipment(car) == "American";
-            }
-            catch (Exception)
-            {
-                return false;
-            }
+            return Equipment(car) == "American";
         }
 
         /// <summary>The engine's brake cylinder pressure, gauge bar (0 when released).</summary>
@@ -141,6 +181,37 @@ namespace AIEngineer.Game
                 }
             }
             return UnityEngine.Mathf.Max(0f, car.brakeSystem.brakeCylinderPressure - 1f);
+        }
+
+        /// <summary>A car's auxiliary reservoir pressure, gauge bar; NaN when Realistic Brakes is inactive or running vacuum.</summary>
+        public static float AuxiliaryPressure(TrainCar car)
+        {
+            if (!Active || car == null || car.brakeSystem == null || pressure == null)
+                return float.NaN;
+            try
+            {
+                var p = pressure(car, "AuxiliaryReservoir");
+                return float.IsNaN(p) ? float.NaN : UnityEngine.Mathf.Max(0f, p);
+            }
+            catch (Exception)
+            {
+                return float.NaN;
+            }
+        }
+
+        /// <summary>Whether <paramref name="car"/>'s distributor is cut out under Realistic Brakes.</summary>
+        public static bool IsCutOut(TrainCar car)
+        {
+            if (!Active || car == null || cutOut == null)
+                return false;
+            try
+            {
+                return cutOut(car) == true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         /// <summary>

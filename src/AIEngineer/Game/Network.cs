@@ -30,6 +30,12 @@ namespace AIEngineer.Game
 
         public RailTrack[] Tracks { get; private set; }
 
+        /// <summary>Station/yard ID for each track (e.g. "MF", "HB"), or null for main-line tracks.</summary>
+        public string[] TrackStations { get; private set; }
+
+        /// <summary>Road level crossings indexed onto tracks as scenes stream in.</summary>
+        public CrossingIndex Crossings { get; private set; }
+
         public Junction[] Junctions { get; private set; }
 
         /// <summary>Per track: map points (x, z) and their offsets, every few meters.</summary>
@@ -156,6 +162,10 @@ namespace AIEngineer.Game
             network.Graph = builder.Build();
             network.Router = new Router(network.Graph);
             network.Tracks = usable.ToArray();
+            network.TrackStations = new string[usable.Count];
+            for (var t = 0; t < usable.Count; t++)
+                network.TrackStations[t] = StationId(usable[t]);
+            PropagateYardSwitchStations(network.Graph, network.TrackStations);
             network.Junctions = usableJunctions.ToArray();
             network.Polylines = polylines.ToArray();
             network.PolylineOffsets = polyOffsets.ToArray();
@@ -165,7 +175,9 @@ namespace AIEngineer.Game
                 foreach (var v in network.Polylines[t])
                     network.AddToGrid(v, t);
             }
-            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables left out, built in {watch.ElapsedMilliseconds} ms");
+            network.Crossings = new CrossingIndex(network);
+            network.Crossings.ScanLoadedScenes();
+            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables left out, {network.Crossings.CrossingCount} crossings indexed, built in {watch.ElapsedMilliseconds} ms");
             return network;
         }
 
@@ -227,6 +239,84 @@ namespace AIEngineer.Game
 
         /// <summary>Yard tracks by the game's naming: "[Y]_[station]_[...]".</summary>
         private static bool IsYardTrack(RailTrack track) => track.name != null && track.name.StartsWith("[Y]", StringComparison.Ordinal);
+
+        /// <summary>
+        /// The station/yard code for a yard track, or null for main line. Prefers
+        /// <see cref="RailTrack.LogicTrack"/> so Mapify maps work, and falls back
+        /// to Derail Valley's "[Y]_[STATION]_[...]" naming for yard throat tracks
+        /// whose logic track is generic.
+        /// </summary>
+        private static string StationId(RailTrack track)
+        {
+            if (track == null)
+                return null;
+            try
+            {
+                var logic = track.LogicTrack();
+                if (logic != null && logic.ID != null && !logic.ID.IsGeneric() && !string.IsNullOrEmpty(logic.ID.yardId))
+                    return logic.ID.yardId;
+            }
+            catch (Exception)
+            {
+                // Mapify maps and odd tracks may have no logic track.
+            }
+            var name = track.name;
+            if (name != null && name.StartsWith("[Y]_[", StringComparison.Ordinal))
+            {
+                var end = name.IndexOf(']', 5);
+                if (end > 5)
+                    return name.Substring(5, end - 5);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Marks short interior yard switch tracks ("[track through]" / "[track diverging]")
+        /// whose both ends connect to the same station so shunting across yard switches
+        /// stays classified as inside that yard.
+        /// </summary>
+        private static void PropagateYardSwitchStations(TrackGraph graph, string[] trackStations)
+        {
+            const double MaxSwitchLength = 45.0;
+            bool changed;
+            do
+            {
+                changed = false;
+                for (var t = 0; t < trackStations.Length; t++)
+                {
+                    if (trackStations[t] != null || graph.Length(t) > MaxSwitchLength)
+                        continue;
+                    var station = CommonStation(graph.Links(t, TrackEnd.Start), graph.Links(t, TrackEnd.End), trackStations);
+                    if (station != null)
+                    {
+                        trackStations[t] = station;
+                        changed = true;
+                    }
+                }
+            }
+            while (changed);
+        }
+
+        private static string CommonStation(IReadOnlyList<TrackLink> startLinks, IReadOnlyList<TrackLink> endLinks, string[] trackStations)
+        {
+            string match = null;
+            for (var i = 0; i < startLinks.Count; i++)
+            {
+                var s = trackStations[startLinks[i].Track];
+                if (s == null)
+                    continue;
+                for (var j = 0; j < endLinks.Count; j++)
+                {
+                    if (string.Equals(s, trackStations[endLinks[j].Track], StringComparison.Ordinal))
+                    {
+                        if (match != null && !string.Equals(match, s, StringComparison.Ordinal))
+                            return null;
+                        match = s;
+                    }
+                }
+            }
+            return match;
+        }
 
         private static long Cell(double x, double z) =>
             ((long)Math.Floor(x / GridCell) << 32) ^ (uint)(int)Math.Floor(z / GridCell);
@@ -296,6 +386,56 @@ namespace AIEngineer.Game
                 return false;
             position = new TrackPosition(best, Math.Max(0, Math.Min(Graph.Length(best), bestOffset)));
             return true;
+        }
+
+        /// <summary>
+        /// Appends every track within <paramref name="maxDistance"/> meters of
+        /// <paramref name="mapPoint"/> together with the nearest offset on that track
+        /// (used to project road crossings across single and double tracks alike).
+        /// </summary>
+        public void FindTracksNear(Vector2 mapPoint, float maxDistance, List<(int Track, double Offset)> results)
+        {
+            var reach = (int)Math.Ceiling(maxDistance / GridCell);
+            var cx = (long)Math.Floor(mapPoint.x / GridCell);
+            var cz = (long)Math.Floor(mapPoint.y / GridCell);
+            var seen = nearestSeen;
+            seen.Clear();
+            var maxSq = maxDistance * maxDistance;
+            for (var dx = -reach; dx <= reach; dx++)
+            {
+                for (var dz = -reach; dz <= reach; dz++)
+                {
+                    var key = ((cx + dx) << 32) ^ (uint)(int)(cz + dz);
+                    if (!grid.TryGetValue(key, out var list))
+                        continue;
+                    foreach (var t in list)
+                    {
+                        if (!seen.Add(t))
+                            continue;
+                        var line = Polylines[t];
+                        var offs = PolylineOffsets[t];
+                        var bestSq = float.MaxValue;
+                        var bestOffset = 0.0;
+                        for (var i = 0; i + 1 < line.Length; i++)
+                        {
+                            var a = line[i];
+                            var b = line[i + 1];
+                            var ab = b - a;
+                            var len2 = ab.sqrMagnitude;
+                            var u = len2 > 1e-6f ? Mathf.Clamp01(Vector2.Dot(mapPoint - a, ab) / len2) : 0f;
+                            var diff = a + ab * u - mapPoint;
+                            var dSq = diff.sqrMagnitude;
+                            if (dSq < bestSq)
+                            {
+                                bestSq = dSq;
+                                bestOffset = offs[i] + (offs[i + 1] - offs[i]) * u;
+                            }
+                        }
+                        if (bestSq <= maxSq)
+                            results.Add((t, Math.Max(0, Math.Min(Graph.Length(t), bestOffset))));
+                    }
+                }
+            }
         }
 
         /// <summary>A map point for a track position, from the polyline.</summary>

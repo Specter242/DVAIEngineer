@@ -86,26 +86,35 @@ train, and carries on by itself once you've put that right.
     app instead, on the Comms Tablet's home screen, and the engineer's
     tablet is not given, sold, or put in front of you by F9; one you saved
     loads as a Comms Tablet. In multiplayer only the host has the app.
-- **A helper, by the whistle (doubleheading).** A steam loco coupled in
-  the train you drive can be your helper: press **Helper** on its card on
-  the Engineers page (it shows when you are in the lead loco or its
-  tender), or **Be my helper** on it on the map. Then from your cab:
+- **A helper, by the whistle or horn (doubleheading).** Any locomotive the
+  engineer can drive (steam, diesel-electric, diesel-hydraulic,
+  diesel-mechanical, electric, or modded) coupled in the train you drive — and
+  not already linked in MU with your lead — can be your helper: press **Helper**
+  on its card on the Engineers page (it shows when you are in the lead loco or
+  its tender), or **Be my helper** on it on the map. A group of MU-linked
+  diesels behind a steam lead can also help as one from a single helper. Then
+  from your cab:
   - **Two long:** it releases its brake and works the way your reverser is
-    set, matching your regulator and cutoff, and shuts off when you do.
+    set, matching your throttle/regulator (and cutoff for steam behind steam;
+    a steam helper behind a diesel chooses its own cutoff from speed; a manual
+    gearbox shifts its own gears; diesel/electric helpers notch up smoothly and
+    protect their own motors, transmission oil, amps, fuses, and wheels), and
+    shuts off when you do or when you apply dynamic/hydraulic brake.
   - **One short:** it shuts off and applies its brake.
   - **Three short, standing:** it sets back and works the other way. Your
     reverser must be set that way too, or it stays shut off.
-  - It listens to your whistle's **sound**, so you can quill it and you
-    needn't let the cord go between blasts: ease it until the whistle
-    drops to well under half (a sigh is fine) and pull again. A dip shorter
-    than a quarter second, or shallower, is the same blast.
+  - It listens to your whistle or horn's **sound**, so you can quill a steam
+    whistle and you needn't let the cord go between blasts: ease it until the
+    sound drops to well under half (a sigh is fine) and pull again. A dip
+    shorter than a quarter second, or shallower, is the same blast.
   - A **long** is a pull of a second and a half or more; anything
     shorter is a **short**; a blip under 0.4 s isn't counted, nor is the
     cord springing back after you let it go. The signal ends 2 s after
     your last blast.
-  - It answers each signal it takes with two short. Your brake handle
-    works the whole train; its own brake valve is cut out while it helps.
-    **Helping** on its card (or uncoupling it) stops it, brake on.
+  - It answers each signal it takes with two short on its own whistle or horn.
+    Your brake handle works the whole train; its automatic brake valve (and any
+    MU-linked partners') is cut out while it helps. **Helping** on its card,
+    uncoupling it, or connecting MU between it and your lead stops it cleanly.
 - **Comms Radio, AI ENGINEER mode** (also in VR). Point at a loco and click
   to take it. Then point at track; the radio's arrow buttons choose the
   order (GO HERE, ADD STOP, GO COUPLE, ADD COUPLE, ADD LEAVE 1/2/3/5, HAND
@@ -126,7 +135,11 @@ a train through a switchback when that's the way in. It opens the throttle
 about a notch at a time and sands before its wheels would slip. If they
 slip it eases off, sands, and feels its way back up. It eases the throttle as the traction motors get hot,
 and if their fuse is off it shuts off, holds the train, and tells you: reset
-the fuse in the cab and it carries on.
+the fuse in the cab and it carries on. While driving on its own it sounds
+the rulebook's whistle or horn signals: two long before starting forward,
+three short before backing up, long–long–short–long approaching a road
+crossing, one long approaching a station or yard from the main line, and one
+short on stopping (a setting turns these off).
 
 **Stopping it.** **Stop** (Engineers page) and **Stop here** (a loco's
 orders on the map) end whatever it is doing, a job run included, and hold
@@ -172,8 +185,9 @@ when it is installed:
 
 - **Driving:** top speed on runs, speed for yard moves, the speed cap on
   yard tracks (read when a save loads), how far short of standing cars it
-  stops, whether it starts a shut-down loco, and whether new engineers on
-  steam locos leave the firing to you.
+  stops, whether it starts a shut-down loco, whether new engineers on
+  steam locos leave the firing to you, and whether driving engineers sound
+  whistle and horn signals.
 - **Braking:** how hard it plans to brake with cars, running light, and
   with cars on Realistic Brakes.
 - **Display:** notifications.

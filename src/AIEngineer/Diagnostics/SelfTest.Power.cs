@@ -100,14 +100,16 @@ namespace AIEngineer.Diagnostics
         /// its low end if <paramref name="fromLowEnd"/>), loaded, coupled,
         /// started, and held by the engineer on its brakes.
         /// </summary>
-        private static IEnumerator BuildTrain(World world, Slope slope, string[] power, int hoppers, bool fromLowEnd, bool level, int emptyHoppers = 0)
+        private static IEnumerator BuildTrain(World world, Slope slope, string[] power, int hoppers, bool fromLowEnd, bool level, int emptyHoppers = 0, bool downhill = false)
         {
             builtCars = null;
             PlayerManager.TeleportPlayer(slope.Middle + Vector3.right * 12 + Vector3.up * 3, Quaternion.identity, null, useRotation: false);
             yield return new WaitForSecondsRealtime(10);
             var hopper = TrainCarType.HopperBrown.ToV2();
             var length = power.Length * 20 + (hoppers + emptyHoppers) * 14.0 + 20;
-            var start = !fromLowEnd ? slope.Length / 2 - length / 2 : slope.Rising ? 30 : slope.Length - length - 30;
+            var start = downhill
+                ? (slope.Rising ? slope.Length - length - 30 : 30)
+                : (!fromLowEnd ? slope.Length / 2 - length / 2 : slope.Rising ? 30 : slope.Length - length - 30);
             var track = world.Network.Tracks[slope.Track];
             foreach (var reversed in new[] { false, true })
             {
@@ -129,7 +131,8 @@ namespace AIEngineer.Diagnostics
                     var loco = cars.First(c => c.IsLoco);
                     var wagons = cars.Where(c => !c.carLivery.id.StartsWith("Loco", StringComparison.Ordinal)).ToList();
                     var leads = wagons.Count == 0 || Vector3.Dot(loco.transform.forward, loco.transform.position - wagons.Aggregate(Vector3.zero, (v, c) => v + c.transform.position) / wagons.Count) > 0;
-                    if (leads && (level || loco.transform.forward.y > 0))
+                    var facingOk = level || (downhill ? loco.transform.forward.y < 0 : loco.transform.forward.y > 0);
+                    if (leads && facingOk)
                     {
                         yield return new WaitForSeconds(2);
                         foreach (var c in wagons.Take(hoppers))
@@ -149,13 +152,14 @@ namespace AIEngineer.Diagnostics
         }
 
         /// <summary>The engineer holds the train on its brakes, then the hand brakes come off: a train left as a crew leaves one.</summary>
-        private static IEnumerator HeldOnItsBrakes(Session s, List<TrainCar> cars)
+        private static IEnumerator HeldOnItsBrakes(Session s, List<TrainCar> cars, Action<int> onSecond = null)
         {
             s.SetRoad(true, 0);
             var wagons = cars.Where(c => !c.carLivery.id.StartsWith("Loco", StringComparison.Ordinal) && c.brakeSystem != null).ToList();
             for (var wait = 0; wait < 60; wait++)
             {
                 yield return new WaitForSeconds(1);
+                onSecond?.Invoke(wait + 1);
                 if (wait > 20 && (wagons.Count == 0 || wagons.Min(c => c.brakeSystem.brakeCylinderPressure) > 1.8f))
                     break;
             }
@@ -202,7 +206,12 @@ namespace AIEngineer.Diagnostics
             var loco = cars.First(c => c.IsLoco);
             var s = Host.SessionFor(loco, true);
             yield return HeldOnItsBrakes(s, cars);
+            // Allow cold diesel auto-start (Dynamic Seasons winter requires 5-12 s continuous cranking).
+            for (var w = 0; w < 25 && !s.Controls.EngineRunning; w++)
+                yield return new WaitForSeconds(1f);
             s.SetRoad(true, 40 / 3.6);
+            var sandBefore = Session.SandSecondsForTest;
+            var slipper = loco.SimController?.wheelslipController;
             double run = 0;
             float elapsed = 0, hottest = 0, eased = 0, slowest = float.MaxValue;
             var fuse = false;
@@ -222,11 +231,18 @@ namespace AIEngineer.Diagnostics
                 if (cars.Any(c => c == null || c.derailed))
                     break;
                 if ((int)elapsed % 15 == 0)
-                    Line(string.Format(CultureInfo.InvariantCulture, "  {0}: t={1:F0} run={2:F0} m v={3:F1} km/h throttle={4:F2} motors={5:F1} C | {6}", name, elapsed, run, v * 3.6f, s.Controls.Throttle, heat, s.Engineer.Status));
+                {
+                    var grip = slipper != null && slipper.TotalForceLimit > 1f && slipper.DrivingForce != null
+                        ? Math.Abs(slipper.DrivingForce.generatedForce) / slipper.TotalForceLimit
+                        : 0f;
+                    Line(string.Format(CultureInfo.InvariantCulture, "  {0}: t={1:F0} run={2:F0} m v={3:F1} km/h throttle={4:F2} motors={5:F1} C amps={6:P0} grip={7:P0} sand={8} | {9}",
+                        name, elapsed, run, v * 3.6f, s.Controls.Throttle, heat, s.Motors?.AmpsShare ?? 0f, grip, s.Controls.Sanding, s.Engineer.Status));
+                }
             }
+            var sandUsed = Session.SandSecondsForTest - sandBefore;
             var derailed = cars.Any(c => c == null || c.derailed);
-            var detail = string.Format(CultureInfo.InvariantCulture, "{0} {1:P2}: {2:F0} m in {3:F0} s; hottest {4:F1} C, {5:F0} s over 100 C; slowest once moving {6:F1} km/h; fuse off {7}; derailed {8}; status '{9}'",
-                slope.Name, slope.Grade, run, elapsed, hottest, eased, slowest * 3.6f, fuse, derailed, s.Engineer.Status);
+            var detail = string.Format(CultureInfo.InvariantCulture, "{0} {1:P2}: {2:F0} m in {3:F0} s; hottest {4:F1} C, {5:F0} s over 100 C; slowest once moving {6:F1} km/h; sand {10:F1} s; fuse off {7}; derailed {8}; status '{9}'",
+                slope.Name, slope.Grade, run, elapsed, hottest, eased, slowest * 3.6f, fuse, derailed, s.Engineer.Status, sandUsed);
             (run >= meters && !fuse && !derailed && hottest < 120 ? (Action<string, string>)Pass : Fail)(name, detail);
             s.Stop(secure: true);
             yield return new WaitForSeconds(3);
@@ -243,7 +259,13 @@ namespace AIEngineer.Diagnostics
                 Fail(name, "couldn't place the loco");
                 yield break;
             }
-            var loco = cars[0];
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
             var s = Host.SessionFor(loco, true);
             foreach (var c in cars)
                 c.brakeSystem?.SetHandbrakePosition(0f);
@@ -1127,6 +1149,2092 @@ namespace AIEngineer.Diagnostics
 
             s.Stop(secure: true);
             yield return new WaitForSeconds(2);
+            yield return ClearSpawned(cars);
+        }
+
+        // ---- Driving whistle / horn signals ----
+
+        private static IEnumerator WhistlePart()
+        {
+            var world = Host.World;
+            var net = world.Network;
+            world.ScanCars();
+
+            // 1. Verify streamed crossing discovery around real stations with level crossings.
+            var beforeCrossings = net.Crossings.CrossingCount;
+            foreach (var st in new[] { "MF", "HB", "GF" })
+            {
+                if (net.Crossings.CrossingCount > 0)
+                    break;
+                var idx = Array.FindIndex(net.TrackStations, s => string.Equals(s, st, StringComparison.Ordinal));
+                if (idx >= 0)
+                {
+                    var wp = net.WorldPointAt(new TrackPosition(idx, net.Graph.Length(idx) * 0.5));
+                    PlayerManager.TeleportPlayer(wp + Vector3.up * 3f + Vector3.right * 12f, Quaternion.identity, null, useRotation: false);
+                    yield return new WaitForSecondsRealtime(8f);
+                }
+            }
+            Check("whistle: streamed crossing index", net.Crossings.CrossingCount > 0,
+                $"crossings {net.Crossings.CrossingCount} (initial {beforeCrossings}), track entries {net.Crossings.TrackEntryCount}");
+
+            // 2. DE2 end-to-end: forward start, crossing, station approach, stop, back up, setting toggle.
+            yield return Caught("whistle: DE2 signals", RunDieselWhistleTest(world));
+
+            // 3. S060 steam whistle: forward start, stop, back up, clean release.
+            yield return Caught("whistle: S060 signals", RunSteamWhistleTest(world));
+        }
+
+        private static bool FindMainToYardApproach(World world, out int mainTrack, out bool fromStartToEnd, out int yardTrack)
+        {
+            var net = world.Network;
+            var graph = net.Graph;
+            mainTrack = -1;
+            fromStartToEnd = true;
+            yardTrack = -1;
+            for (var t = 0; t < net.Tracks.Length; t++)
+            {
+                if (net.TrackStations[t] != null)
+                    continue;
+                var len = graph.Length(t);
+                if (len < 450.0 || world.Occupancy.IsOccupied(t, int.MinValue))
+                    continue;
+                foreach (var end in new[] { TrackEnd.End, TrackEnd.Start })
+                {
+                    var y = FindAdjacentClearYardTrack(world, t, end);
+                    if (y >= 0)
+                    {
+                        mainTrack = t;
+                        fromStartToEnd = end == TrackEnd.End;
+                        yardTrack = y;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static int FindAdjacentClearYardTrack(World world, int mainTrack, TrackEnd end)
+        {
+            var net = world.Network;
+            var graph = net.Graph;
+            foreach (var link in graph.Links(mainTrack, end))
+            {
+                var n = link.Track;
+                if (net.TrackStations[n] != null && graph.Length(n) >= 60.0 && !world.Occupancy.IsOccupied(n, int.MinValue))
+                    return n;
+                if (graph.Length(n) <= 45.0)
+                {
+                    var otherEnd = link.End == TrackEnd.Start ? TrackEnd.End : TrackEnd.Start;
+                    foreach (var l2 in graph.Links(n, otherEnd))
+                    {
+                        var y = l2.Track;
+                        if (y != mainTrack && net.TrackStations[y] != null && graph.Length(y) >= 60.0 && !world.Occupancy.IsOccupied(y, int.MinValue))
+                            return y;
+                    }
+                }
+            }
+            return -1;
+        }
+
+        private static IEnumerator RunDieselWhistleTest(World world)
+        {
+            var net = world.Network;
+            if (!FindMainToYardApproach(world, out var mainTrack, out var towardEnd, out var yardTrack))
+            {
+                Fail("whistle: DE2 approach setup", "no clear main-line track leading into a clear yard track");
+                yield break;
+            }
+            var mainLen = net.Graph.Length(mainTrack);
+            var yardLen = net.Graph.Length(yardTrack);
+            var stationName = net.TrackStations[yardTrack];
+            var spawnOffset = towardEnd ? mainLen - 320.0 : 320.0;
+            var spawnWorld = net.WorldPointAt(new TrackPosition(mainTrack, spawnOffset));
+
+            PlayerManager.TeleportPlayer(spawnWorld + Vector3.right * 12f + Vector3.up * 3f, Quaternion.identity, null, useRotation: false);
+            yield return new WaitForSecondsRealtime(8f);
+            // Recompute after TeleportPlayer + WorldMover shift so both positions share the same shifted frame.
+            var yardEntryPos = net.WorldPointAt(new TrackPosition(mainTrack, towardEnd ? mainLen - 5.0 : 5.0));
+
+            var track = net.Tracks[mainTrack];
+            var de2 = Livery("LocoDE2");
+            List<TrainCar> cars = null;
+            foreach (var flip in new[] { false, true })
+            {
+                var spawned = CarSpawner.Instance.SpawnCarTypesOnTrackStrict(new List<TrainCarLivery> { de2 }, track, false, true, spawnOffset, flip);
+                if (spawned == null || spawned.Count == 0)
+                    continue;
+                yield return new WaitForSeconds(1f);
+                var toYard = yardEntryPos - spawned[0].transform.position;
+                toYard.y = 0f;
+                if (Vector3.Dot(spawned[0].transform.forward, toYard) > 0f)
+                {
+                    cars = spawned;
+                    break;
+                }
+                yield return ClearSpawned(spawned);
+            }
+            if (cars == null)
+            {
+                Fail("whistle: DE2 spawn", $"couldn't spawn DE2 facing {stationName} on {track.name}");
+                yield break;
+            }
+
+            var loco = cars[0];
+            var prevSetting = Main.Settings.WhistleSignals;
+            Main.Settings.WhistleSignals = true;
+            Session s = null;
+            try
+            {
+                loco.brakeSystem?.SetHandbrakePosition(0f);
+                StartupHelper.Startup(loco);
+                yield return new WaitForSeconds(6f);
+                world.ScanCars();
+
+                s = Host.SessionFor(loco, true);
+                var horn = loco.SimController?.controlsOverrider?.Horn;
+                Check("whistle: DE2 has HornControl", s != null && s.Controls.HasHorn && horn != null,
+                    $"{loco.ID} HasHorn={s?.Controls.HasHorn}");
+
+                // Ensure there is an indexed crossing ~140 m ahead along this approach stretch so Crossing is exercised end-to-end.
+                var crossingOffset = towardEnd ? spawnOffset + 140.0 : spawnOffset - 140.0;
+                var crossingMapPt = net.MapPointAt(new TrackPosition(mainTrack, crossingOffset));
+                net.Crossings.AddCandidatePoint(crossingMapPt);
+
+                s.WhistleHistoryForTest.Clear();
+                s.Engineer.SetWaypoints();
+                s.Engineer.Enqueue(new Waypoint(new TrackPosition(yardTrack, yardLen * 0.5), WaypointAction.Stop) { Label = stationName });
+
+                var peakHorn = 0f;
+                var startT = Time.time;
+                while (Time.time - startT < 110f)
+                {
+                    peakHorn = Mathf.Max(peakHorn, Helper.Sounding(horn));
+                    if (s.Engineer.Queue.Count == 0 && Math.Abs(loco.GetForwardSpeed()) < 0.1f && !s.WhistleActive)
+                        break;
+                    if (loco.derailed)
+                        break;
+                    yield return null;
+                }
+                yield return new WaitForSeconds(3.5f);
+
+                var signals = s.WhistleHistoryForTest.Select(x => x.Signal).ToList();
+                var summary = string.Join(", ", signals);
+                Line($"whistle DE2 approach ({track.name} -> {stationName}): signals=[{summary}], peakHorn={peakHorn:F2}, active={s.WhistleActive}, hornNow={Helper.Sounding(horn):F2}");
+
+                Check("whistle: DE2 ForwardStart", signals.Contains(DrivingSignal.ForwardStart), $"signals=[{summary}]");
+                Check("whistle: DE2 Crossing", signals.Contains(DrivingSignal.Crossing), $"signals=[{summary}]");
+                Check("whistle: DE2 Station", signals.Contains(DrivingSignal.Station), $"signals=[{summary}] (target {stationName})");
+                Check("whistle: DE2 Stop", signals.Contains(DrivingSignal.Stop), $"signals=[{summary}]");
+                Check("whistle: DE2 HornControl sounded and released", peakHorn > 0.8f && !s.WhistleActive && Helper.Sounding(horn) < 0.05f,
+                    $"peak={peakHorn:F2}, active={s.WhistleActive}, now={Helper.Sounding(horn):F2}");
+
+                // Backing up -> BackStart, then Stop() mid-signal must release horn immediately.
+                var beforeBack = s.WhistleHistoryForTest.Count;
+                var backPeak = 0f;
+                s.SetYard(false, 40.0);
+                var backT = Time.time;
+                while (Time.time - backT < 12f)
+                {
+                    backPeak = Mathf.Max(backPeak, Helper.Sounding(horn));
+                    if (s.WhistleHistoryForTest.Count > beforeBack && backPeak > 0.8f)
+                        break;
+                    yield return null;
+                }
+                var backSignals = s.WhistleHistoryForTest.Skip(beforeBack).Select(x => x.Signal).ToList();
+                s.Stop(secure: true);
+                yield return null;
+                Check("whistle: DE2 BackStart and cancel release",
+                    backSignals.Contains(DrivingSignal.BackStart) && backPeak > 0.8f && !s.WhistleActive && Helper.Sounding(horn) < 0.05f,
+                    $"back=[{string.Join(", ", backSignals)}], peak={backPeak:F2}, activeAfterStop={s.WhistleActive}, hornAfterStop={Helper.Sounding(horn):F2}");
+
+                // Setting toggle off -> silent.
+                yield return new WaitForSeconds(2f);
+                Main.Settings.WhistleSignals = false;
+                var beforeOff = s.WhistleHistoryForTest.Count;
+                var offPeak = 0f;
+                s.SetRoad(true, 15.0 / 3.6);
+                var offT = Time.time;
+                while (Time.time - offT < 6f)
+                {
+                    offPeak = Mathf.Max(offPeak, Helper.Sounding(horn));
+                    yield return null;
+                }
+                Check("whistle: setting off stays silent",
+                    s.WhistleHistoryForTest.Count == beforeOff && offPeak < 0.05f && !s.WhistleActive,
+                    $"newSignals={s.WhistleHistoryForTest.Count - beforeOff}, peak={offPeak:F2}");
+            }
+            finally
+            {
+                Main.Settings.WhistleSignals = prevSetting;
+                s?.Stop(secure: true);
+            }
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator RunSteamWhistleTest(World world)
+        {
+            var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 500);
+            if (level == null || Livery("LocoS060") == null)
+            {
+                Fail("whistle: S060 setup", level == null ? "no free level track" : "no LocoS060 livery");
+                yield break;
+            }
+            yield return BuildTrain(world, level, new[] { "LocoS060" }, hoppers: 0, fromLowEnd: true, level: true);
+            var cars = builtCars;
+            if (cars == null)
+            {
+                Fail("whistle: S060 spawn", $"couldn't place S060 on {level.Name}");
+                yield break;
+            }
+
+            var loco = cars[0];
+            var prevSetting = Main.Settings.WhistleSignals;
+            Main.Settings.WhistleSignals = true;
+            Session s = null;
+            try
+            {
+                s = Host.SessionFor(loco, true);
+                var horn = loco.SimController?.controlsOverrider?.Horn;
+                var sound = new WhistleSound(loco);
+                yield return HeldOnItsBrakes(s, cars);
+                // Wait briefly for boiler pressure if cold.
+                for (var w = 0; w < 20 && s.Steam != null && s.Steam.Pressure < 5f; w++)
+                    yield return new WaitForSeconds(1f);
+
+                s.WhistleHistoryForTest.Clear();
+                var peakHorn = 0f;
+                var peakFlow = 0f;
+                s.SetRoad(true, 20.0 / 3.6);
+                var t0 = Time.time;
+                while (Time.time - t0 < 35f)
+                {
+                    peakHorn = Mathf.Max(peakHorn, Helper.Sounding(horn));
+                    peakFlow = Mathf.Max(peakFlow, (float)sound.Level(Time.time));
+                    if (Math.Abs(loco.GetForwardSpeed()) >= 3.0f && s.WhistleHistoryForTest.Any(x => x.Signal == DrivingSignal.ForwardStart))
+                        break;
+                    yield return null;
+                }
+
+                // Stop -> Stop signal, then release.
+                s.SetRoad(true, 0);
+                var t1 = Time.time;
+                while (Time.time - t1 < 35f)
+                {
+                    peakHorn = Mathf.Max(peakHorn, Helper.Sounding(horn));
+                    peakFlow = Mathf.Max(peakFlow, (float)sound.Level(Time.time));
+                    if (Math.Abs(loco.GetForwardSpeed()) < 0.1f && s.WhistleHistoryForTest.Any(x => x.Signal == DrivingSignal.Stop) && !s.WhistleActive)
+                        break;
+                    yield return null;
+                }
+                yield return new WaitForSeconds(2.5f);
+                var releasedAfterStop = !s.WhistleActive && Helper.Sounding(horn) < 0.05f;
+
+                // Back up -> BackStart.
+                s.SetYard(false, 30.0);
+                var t2 = Time.time;
+                while (Time.time - t2 < 15f)
+                {
+                    peakHorn = Mathf.Max(peakHorn, Helper.Sounding(horn));
+                    peakFlow = Mathf.Max(peakFlow, (float)sound.Level(Time.time));
+                    if (s.WhistleHistoryForTest.Any(x => x.Signal == DrivingSignal.BackStart))
+                        break;
+                    yield return null;
+                }
+
+                var signals = s.WhistleHistoryForTest.Select(x => x.Signal).ToList();
+                var summary = string.Join(", ", signals);
+                Line($"whistle S060 ({level.Name}): signals=[{summary}], peakHorn={peakHorn:F2}, peakSound={peakFlow:F2} ({sound.Source}), releasedAfterStop={releasedAfterStop}");
+                Check("whistle: S060 ForwardStart, Stop, BackStart",
+                    signals.Contains(DrivingSignal.ForwardStart)
+                    && signals.Contains(DrivingSignal.Stop)
+                    && signals.Contains(DrivingSignal.BackStart)
+                    && peakHorn > 0.8f
+                    && releasedAfterStop,
+                    $"signals=[{summary}], peakHorn={peakHorn:F2}, peakSound={peakFlow:F2} ({sound.Source}), released={releasedAfterStop}");
+            }
+            finally
+            {
+                Main.Settings.WhistleSignals = prevSetting;
+                s?.Stop(secure: true);
+            }
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        // ---- Bail-off and light-engine braking (#119) ----
+
+        private static IEnumerator BailAndLightPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            var rb = BrakesMod.Active;
+            Line($"bail: RealisticBrakes.Active={rb}");
+
+            var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.012)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 300);
+
+            yield return Caught("bail: light S282 + tender (dry)", RunLightBrakeTest(world, "bail: light S282 + tender (dry)", level, new[] { "LocoS282A", "LocoS282B" }, wetness: 0f, runMeters: 450, muPair: false));
+            yield return Caught("bail: light S282 + tender (wet)", RunLightBrakeTest(world, "bail: light S282 + tender (wet)", level, new[] { "LocoS282A", "LocoS282B" }, wetness: 0.5f, runMeters: 450, muPair: false));
+            SetWetness(0f);
+            yield return Caught("bail: light S282 + tender (grade hold)", RunLightGradeHoldTest(world, "bail: light S282 + tender (grade hold)", grade, new[] { "LocoS282A", "LocoS282B" }));
+            yield return Caught("bail: light S060", RunLightBrakeTest(world, "bail: light S060", level, new[] { "LocoS060" }, wetness: 0f, runMeters: 350, muPair: false));
+            yield return Caught("bail: light DE2", RunLightBrakeTest(world, "bail: light DE2", level, new[] { "LocoDE2" }, wetness: 0f, runMeters: 350, muPair: false));
+            yield return Caught("bail: light MU pair (2x DE2)", RunLightBrakeTest(world, "bail: light MU pair (2x DE2)", level, new[] { "LocoDE2", "LocoDE2" }, wetness: 0f, runMeters: 350, muPair: true));
+            yield return Caught("bail: S282 + 10 cars", RunTrainBailTest(world, "bail: S282 + 10 cars", level, new[] { "LocoS282A", "LocoS282B" }, carsCount: 10, runMeters: 620));
+            // 38 t switcher on 800 t loaded train with engine bailed off: allow up to 6 m past mark.
+            yield return Caught("bail: DE2 + 10 cars", RunTrainBailTest(world, "bail: DE2 + 10 cars", level, new[] { "LocoDE2" }, carsCount: 10, runMeters: 620, maxOvershoot: 6.0));
+            yield return Caught("bail: DE6 + 10 cars", RunTrainBailTest(world, "bail: DE6 + 10 cars", level, new[] { "LocoDE6" }, carsCount: 10, runMeters: 780));
+            SetWetness(0f);
+        }
+
+        private static IEnumerator RunLightBrakeTest(World world, string name, Slope slope, string[] liveries, float wetness, double runMeters, bool muPair)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no clear level track");
+                yield break;
+            }
+            SetWetness(wetness);
+            yield return BuildTrain(world, slope, liveries, hoppers: 0, fromLowEnd: true, level: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < liveries.Length)
+            {
+                Fail(name, $"couldn't spawn {string.Join("+", liveries)} on {slope.Name}");
+                yield break;
+            }
+            if (muPair && cars.Count >= 2)
+            {
+                foreach (var c in new[] { cars[0].frontCoupler, cars[0].rearCoupler })
+                    if (c != null && c.IsCoupled() && c.coupledTo.train == cars[1])
+                        DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(c, c.coupledTo);
+                yield return null;
+            }
+
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            for (var w = 0; w < 20 && s.Steam != null && s.Steam.Pressure < 6f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var startState = s.Read();
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var goalOffset = Math.Max(20.0, Math.Min(world.Network.Graph.Length(frontPos.Track) - 20.0,
+                frontPos.Offset + runMeters * (int)frontOut));
+            var goalPos = new TrackPosition(frontPos.Track, goalOffset);
+
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "light mark" });
+
+            var ov = loco.SimController?.controlsOverrider;
+            var peakSpeed = 0f;
+            var peakAuto = 0f;
+            var peakInd = 0f;
+            var peakEngCyl = 0f;
+            var peakSecondCyl = 0f;
+            var derailed = false;
+            var secondCar = cars.FirstOrDefault(c => c != null && c != loco);
+            var elapsed = 0f;
+            while (elapsed < 180f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed) peakSpeed = v;
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                var indVal = ov?.IndependentBrake != null ? ov.IndependentBrake.Value : 0f;
+                if (autoVal > peakAuto) peakAuto = autoVal;
+                if (indVal > peakInd) peakInd = indVal;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                if (engCyl > peakEngCyl) peakEngCyl = engCyl;
+                if (secondCar != null)
+                {
+                    var secondCyl = BrakesMod.CylinderPressure(secondCar);
+                    if (secondCyl > peakSecondCyl) peakSecondCyl = secondCyl;
+                }
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+            }
+            yield return new WaitForSeconds(2f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == goalPos.Track ? (endFront.Offset - goalPos.Offset) * (int)frontOut : double.NaN;
+            var ok = !derailed
+                && peakSpeed * 3.6f >= 15f
+                && peakAuto <= 0.05f
+                && peakEngCyl >= 0.5f
+                && (!muPair || peakSecondCyl >= 0.5f)
+                && !double.IsNaN(overshoot)
+                && overshoot >= -15.0 && overshoot <= 8.0;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0}: rb={1}, hasTrainBrake={2}, locoMassShare={3:F2}, peak={4:F1} km/h, peakAuto={5:F2}, peakInd={6:F2}, peakEngCyl={7:F2} bar, peak2ndCyl={8:F2} bar, overshoot={9:F1} m, derailed={10}",
+                slope.Name, BrakesMod.Active, endState.Controls.HasTrainBrake, endState.LocoMassShare,
+                peakSpeed * 3.6f, peakAuto, peakInd, peakEngCyl, peakSecondCyl, overshoot, derailed);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator RunLightGradeHoldTest(World world, string name, Slope slope, string[] liveries)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no clear grade track");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, liveries, hoppers: 0, fromLowEnd: true, level: false);
+            var cars = builtCars;
+            if (cars == null || cars.Count < liveries.Length)
+            {
+                Fail(name, $"couldn't spawn on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            s.Engineer.SetWaypoints(); // holding with empty queue
+            yield return new WaitForSeconds(3f);
+
+            var startPos = Abs(loco);
+            var ov = loco.SimController?.controlsOverrider;
+            var peakAuto = 0f;
+            var maxDrift = 0f;
+            var minCyl = float.MaxValue;
+            for (var t = 0f; t < 10f; t += 0.25f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                if (autoVal > peakAuto) peakAuto = autoVal;
+                var drift = Vector3.Distance(Abs(loco), startPos);
+                if (drift > maxDrift) maxDrift = drift;
+                var cyl = BrakesMod.CylinderPressure(loco);
+                if (cyl < minCyl) minCyl = cyl;
+            }
+            var ok = peakAuto <= 0.05f && maxDrift < 0.5f && minCyl >= 0.5f;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0} ({1:F2}%): rb={2}, peakAuto={3:F2}, minEngCyl={4:F2} bar, maxDrift={5:F2} m",
+                slope.Name, slope.Grade * 100, BrakesMod.Active, peakAuto, minCyl, maxDrift);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator RunTrainBailTest(World world, string name, Slope slope, string[] liveries, int carsCount, double runMeters, double maxOvershoot = 4.0)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no clear level track");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, liveries, hoppers: carsCount, fromLowEnd: true, level: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < liveries.Length + carsCount)
+            {
+                Fail(name, $"couldn't spawn {string.Join("+", liveries)} + {carsCount} cars on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var startState = s.Read();
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var goalOffset = Math.Max(20.0, Math.Min(world.Network.Graph.Length(frontPos.Track) - 20.0,
+                frontPos.Offset + runMeters * (int)frontOut));
+            var goalPos = new TrackPosition(frontPos.Track, goalOffset);
+
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "bail mark" });
+
+            var ov = loco.SimController?.controlsOverrider;
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var peakSpeed = 0f;
+            var peakAuto = 0f;
+            var peakCarCyl = 0f;
+            var peakEngCylDuringService = 0f;
+            var minEngCylWhileCarsApplied = float.MaxValue;
+            var settledEngCylWhileCarsApplied = float.NaN;
+            var autoActiveSeconds = 0f;
+            var prevCarCyl = 0f;
+            var bailedSamples = 0;
+            var serviceSamples = 0;
+            var peakEngCylIn20m = 0f;
+            var peakIndIn20m = 0f;
+            var slideIn20m = 0f;
+            var derailed = false;
+            var elapsed = 0f;
+            while (elapsed < 240f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed) peakSpeed = v;
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                var indVal = ov?.IndependentBrake != null ? ov.IndependentBrake.Value : 0f;
+                if (autoVal > peakAuto) peakAuto = autoVal;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                var carCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                    carCyl = Mathf.Max(carCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                if (carCyl > peakCarCyl) peakCarCyl = carCyl;
+
+                // While moving (> 2 m/s) on the braking run (> 20 m before the final spot) with a service
+                // application on the cars (carCyl >= 0.4 bar, autoVal > 0.05):
+                // reset the settle timer on release or each new reduction step so settledEngCyl measures per-reduction pressure.
+                var curState = s.Read();
+                var curFront = curState.LocoFront == ConsistEnd.A ? curState.EndA : curState.EndB;
+                var toStop = curFront.Track == goalPos.Track ? (goalPos.Offset - curFront.Offset) * (int)frontOut : 0.0;
+                if (v > 2.0f && toStop > 20.0 && carCyl >= 0.4f && autoVal > 0.05f)
+                {
+                    if (carCyl > prevCarCyl + 0.25f)
+                        autoActiveSeconds = 0f;
+                    autoActiveSeconds += 0.25f;
+                    if (engCyl > peakEngCylDuringService) peakEngCylDuringService = engCyl;
+                    if (engCyl < minEngCylWhileCarsApplied) minEngCylWhileCarsApplied = engCyl;
+                    if (autoActiveSeconds >= 2.0f)
+                    {
+                        serviceSamples++;
+                        settledEngCylWhileCarsApplied = engCyl;
+                        if (engCyl <= 0.35f)
+                            bailedSamples++;
+                    }
+                }
+                else
+                {
+                    autoActiveSeconds = 0f;
+                }
+                if (v > 0.5f && toStop > 0.0 && toStop <= 20.0)
+                {
+                    if (engCyl > peakEngCylIn20m) peakEngCylIn20m = engCyl;
+                    if (indVal > peakIndIn20m) peakIndIn20m = indVal;
+                    if (loco.adhesionController != null && loco.adhesionController.IsWheelSliding)
+                        slideIn20m += 0.25f;
+                }
+                prevCarCyl = carCyl;
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+            }
+            yield return new WaitForSeconds(2f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == goalPos.Track ? (endFront.Offset - goalPos.Offset) * (int)frontOut : double.NaN;
+            var rb = BrakesMod.Active;
+            var indNotSlammed = !rb || BrakesMod.IsManualLapIndependent(loco) || peakIndIn20m <= 0.75f;
+            var bailedOk = !rb || (serviceSamples >= 4 && peakCarCyl >= 0.5f
+                && !float.IsNaN(settledEngCylWhileCarsApplied) && settledEngCylWhileCarsApplied <= 0.35f
+                && bailedSamples * 3 >= serviceSamples * 2
+                && peakEngCylIn20m <= 2.6f
+                && indNotSlammed);
+            var ok = !derailed
+                && peakSpeed * 3.6f >= 15f
+                && peakAuto >= 0.2f
+                && bailedOk
+                && slideIn20m <= 1.0f
+                && !double.IsNaN(overshoot)
+                && overshoot >= -15.0 && overshoot <= maxOvershoot;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0}: rb={1}, eq={2}, peak={3:F1} km/h, peakAuto={4:F2}, peakCarCyl={5:F2} bar, peakEngCylSvc={6:F2} bar, minEngCylSvc={7:F2} bar, settledEngCyl={8:F2} bar, bailedSamples={9}/{10}, peakEngIn20m={11:F2} bar (ind={12:F2}), slideIn20m={13:F2} s, overshoot={14:F1} m, derailed={15}",
+                slope.Name, rb, rb ? (BrakesMod.Equipment(loco) ?? (BrakesMod.IsManualLapIndependent(loco) ? "S-6" : "26-L/other")) : "stock",
+                peakSpeed * 3.6f, peakAuto, peakCarCyl, peakEngCylDuringService,
+                minEngCylWhileCarsApplied < 100f ? minEngCylWhileCarsApplied : -1f,
+                settledEngCylWhileCarsApplied, bailedSamples, serviceSamples, peakEngCylIn20m, peakIndIn20m, slideIn20m, overshoot, derailed);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator BailDownhillPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            Line($"bail_downhill: RealisticBrakes.Active={BrakesMod.Active}");
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.012 && c.Grade <= 0.025)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 340 && c.Grade >= 0.010);
+            yield return Caught("bail_downhill: S282 + 10 cars downhill",
+                RunDownhillBailTest(world, "bail_downhill: S282 + 10 cars downhill", grade, new[] { "LocoS282A", "LocoS282B" }, carsCount: 10, limitKmh: 25.0, runMeters: 700.0));
+        }
+
+        private static IEnumerator BailExtraPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            Line($"bail_extra: RealisticBrakes.Active={BrakesMod.Active}");
+
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.012 && c.Grade <= 0.025)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 340 && c.Grade >= 0.010);
+            yield return Caught("bail_extra: S282 + 10 cars downhill",
+                RunDownhillBailTest(world, "bail_extra: S282 + 10 cars downhill", grade, new[] { "LocoS282A", "LocoS282B" }, carsCount: 10, limitKmh: 25.0, runMeters: 700.0));
+
+            if (BrakesMod.Active)
+            {
+                var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
+                var savedEq = SetRealisticBrakesEquipment("European", everyEngineUsesSetting: true);
+                yield return Caught("bail_extra: European DE2 + 10 cars",
+                    RunEuropeanBailTest(world, "bail_extra: European DE2 + 10 cars", level, new[] { "LocoDE2" }, carsCount: 10, runMeters: 620, checkManualLapEase: false));
+                yield return Caught("bail_extra: European S282 + 10 cars (manual-lap)",
+                    RunEuropeanBailTest(world, "bail_extra: European S282 + 10 cars (manual-lap)", level, new[] { "LocoS282A", "LocoS282B" }, carsCount: 10, runMeters: 620, checkManualLapEase: true));
+                RestoreRealisticBrakesEquipment(savedEq);
+            }
+        }
+
+        private static (object Settings, System.Reflection.FieldInfo EqField, object OrigEq, System.Reflection.FieldInfo EveryField, object OrigEvery) SetRealisticBrakesEquipment(string equipmentName, bool everyEngineUsesSetting)
+        {
+            try
+            {
+                var mainType = HarmonyLib.AccessTools.TypeByName("RealisticBrakes.Main");
+                var settings = mainType?.GetProperty("Settings", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)?.GetValue(null);
+                if (settings == null)
+                    return default;
+                var eqField = settings.GetType().GetField("Equipment", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                var everyField = settings.GetType().GetField("EveryEngineUsesSetting", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                var origEq = eqField?.GetValue(settings);
+                var origEvery = everyField?.GetValue(settings);
+                if (eqField != null)
+                    eqField.SetValue(settings, Enum.Parse(eqField.FieldType, equipmentName));
+                if (everyField != null)
+                    everyField.SetValue(settings, everyEngineUsesSetting);
+                var accept = settings.GetType().GetMethod("AcceptLoaded", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                accept?.Invoke(settings, null);
+                return (settings, eqField, origEq, everyField, origEvery);
+            }
+            catch (Exception e)
+            {
+                Line($"bail_extra: couldn't switch RealisticBrakes equipment ({e.GetType().Name}: {e.Message})");
+                return default;
+            }
+        }
+
+        private static void RestoreRealisticBrakesEquipment((object Settings, System.Reflection.FieldInfo EqField, object OrigEq, System.Reflection.FieldInfo EveryField, object OrigEvery) saved)
+        {
+            try
+            {
+                if (saved.Settings == null)
+                    return;
+                saved.EqField?.SetValue(saved.Settings, saved.OrigEq);
+                saved.EveryField?.SetValue(saved.Settings, saved.OrigEvery);
+                var accept = saved.Settings.GetType().GetMethod("AcceptLoaded", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                accept?.Invoke(saved.Settings, null);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private static IEnumerator RunDownhillBailTest(World world, string name, Slope slope, string[] liveries, int carsCount, double limitKmh, double runMeters)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no suitable Climbs() grade");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, liveries, hoppers: carsCount, fromLowEnd: false, level: false, downhill: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < liveries.Length + carsCount)
+            {
+                Fail(name, $"couldn't spawn downhill consist on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            var savedMaxSpeed = s.Engineer.Settings.MaxSpeed;
+            // On a steep downgrade with Realistic Brakes, leave the spawn handbrakes on and let the
+            // engineer itself charge the train line and auxiliary reservoirs before releasing them.
+            if (!BrakesMod.Active)
+                yield return HeldOnItsBrakes(s, cars);
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var startState = s.Read();
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var goalPos = TrackWalker.Advance(world.Network.Graph, frontPos, frontOut, runMeters, world.SelectedBranchFunc, out var goalDir);
+
+            s.Engineer.Settings.MaxSpeed = limitKmh / 3.6;
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "downhill mark" });
+
+            var ov = loco.SimController?.controlsOverrider;
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var peakSpeed = 0f;
+            var peakAuto = 0f;
+            var peakCarCyl = 0f;
+            var peakEngCylDuringService = 0f;
+            var minEngCylWhileCarsApplied = float.MaxValue;
+            var settledEngCylWhileCarsApplied = float.NaN;
+            var autoActiveSeconds = 0f;
+            var prevCarCyl = 0f;
+            var bailedSamples = 0;
+            var serviceSamples = 0;
+            var peakEngCylIn20m = 0f;
+            var slideIn20m = 0f;
+            var lastToStop = runMeters;
+            var derailed = false;
+            var elapsed = 0f;
+            while (elapsed < 420f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed) peakSpeed = v;
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                if (autoVal > peakAuto) peakAuto = autoVal;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                var carCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                    carCyl = Mathf.Max(carCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                if (carCyl > peakCarCyl) peakCarCyl = carCyl;
+
+                var toStop = s.Engineer.Queue.Count > 0 && s.Engineer.StopAt > 0
+                    ? s.Engineer.StopAt - s.Engineer.Progress
+                    : lastToStop;
+                if (s.Engineer.Queue.Count > 0 && s.Engineer.StopAt > 0)
+                    lastToStop = toStop;
+
+                if (v > 2.0f && toStop > 20.0 && carCyl >= 0.4f && autoVal > 0.05f)
+                {
+                    if (carCyl > prevCarCyl + 0.25f)
+                        autoActiveSeconds = 0f;
+                    autoActiveSeconds += 0.25f;
+                    if (engCyl > peakEngCylDuringService) peakEngCylDuringService = engCyl;
+                    if (engCyl < minEngCylWhileCarsApplied) minEngCylWhileCarsApplied = engCyl;
+                    if (autoActiveSeconds >= 2.0f)
+                    {
+                        serviceSamples++;
+                        settledEngCylWhileCarsApplied = engCyl;
+                        if (engCyl <= 0.35f)
+                            bailedSamples++;
+                    }
+                }
+                else
+                {
+                    autoActiveSeconds = 0f;
+                }
+                if (v > 0.5f && toStop > 0.0 && toStop <= 20.0)
+                {
+                    if (engCyl > peakEngCylIn20m) peakEngCylIn20m = engCyl;
+                    if (loco.adhesionController != null && loco.adhesionController.IsWheelSliding)
+                        slideIn20m += 0.25f;
+                }
+                prevCarCyl = carCyl;
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+            }
+            yield return new WaitForSeconds(2f);
+
+            var stopPos = Abs(loco);
+            var postStopDrift = 0f;
+            for (var h = 0; h < 20; h++)
+            {
+                yield return new WaitForSeconds(0.25f);
+                var d = Vector3.Distance(Abs(loco), stopPos);
+                if (d > postStopDrift) postStopDrift = d;
+            }
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == goalPos.Track
+                ? (endFront.Offset - goalPos.Offset) * (int)goalDir
+                : -lastToStop;
+            var overLimitKmh = peakSpeed * 3.6 - limitKmh;
+            var rb = BrakesMod.Active;
+            // With charged auxiliary reservoirs and steep-downgrade anticipation (#131), a loaded 10-car
+            // American train down Road 86 (~2.9% upper grade, 25 km/h limit) holds within 6 km/h of the
+            // limit (down from +13.6 km/h at 0.18.0) and stops within 6 m of the mark without drifting.
+            var ok = !derailed
+                && peakSpeed * 3.6f >= 15f
+                && overLimitKmh <= 6.0
+                && peakAuto >= 0.2f
+                && peakCarCyl >= 0.5f
+                && postStopDrift < 1.0f
+                && !double.IsNaN(overshoot)
+                && overshoot >= -15.0 && overshoot <= 6.0;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0} ({1:F2}% down, limit {2:F0} km/h): rb={3}, eq={4}, peak={5:F1} km/h (over={6:+0.0;-0.0;0.0} km/h), peakAuto={7:F2}, peakCarCyl={8:F2} bar, peakEngCylSvc={9:F2} bar, minEngCylSvc={10:F2} bar, settledEngCyl={11:F2} bar, bailedSamples={12}/{13}, peakEngIn20m={14:F2} bar, slideIn20m={15:F2} s, overshoot={16:F1} m, holdDrift={17:F2} m, derailed={18}",
+                slope.Name, slope.Grade * 100, limitKmh, rb, rb ? (BrakesMod.Equipment(loco) ?? "?") : "stock",
+                peakSpeed * 3.6f, overLimitKmh, peakAuto, peakCarCyl, peakEngCylDuringService,
+                minEngCylWhileCarsApplied < 100f ? minEngCylWhileCarsApplied : -1f,
+                settledEngCylWhileCarsApplied, bailedSamples, serviceSamples, peakEngCylIn20m, slideIn20m, overshoot, postStopDrift, derailed);
+            Check(name, ok, detail);
+
+            s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator RunEuropeanBailTest(World world, string name, Slope slope, string[] liveries, int carsCount, double runMeters, bool checkManualLapEase)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no clear level track");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, liveries, hoppers: carsCount, fromLowEnd: true, level: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < liveries.Length + carsCount)
+            {
+                Fail(name, $"couldn't spawn European consist on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var locoEq = BrakesMod.Equipment(loco);
+            var directRelease = BrakesMod.IsDirectRelease(loco);
+            var easeOk = true;
+            var easeNote = "n/a";
+            if (checkManualLapEase)
+            {
+                // Verify WorkTrainBrake can ease (feed up via 0f) on a European graduated-release manual-lap valve
+                // when pipe is under target (e.g. graduating off from 0.8 to 0.35, or countering a pipe leak).
+                s.Engineer.SetOff();
+                var ovEase = loco.SimController?.controlsOverrider;
+                var bs = loco.brakeSystem;
+                // Apply to ~0.8 (target ~4.8 bar) until pipe drops below 5.2 bar:
+                for (var i = 0; i < 30 && bs != null && bs.brakePipePressure > 5.25f; i++)
+                {
+                    s.Controls.Apply(new ControlOutput { TrainBrake = 0.8, LocoBrake = 1.0 }, true, true, Time.time);
+                    yield return new WaitForSeconds(0.25f);
+                }
+                var pipeBefore = bs != null ? bs.brakePipePressure : 0f;
+                // Now ask for a lighter application (0.35 -> target 5.475 bar > pipeBefore + 0.12):
+                // graduated-release European manual-lap must command release (0f) to raise pipe pressure toward target.
+                var sawFeed = false;
+                for (var i = 0; i < 12; i++)
+                {
+                    s.Controls.Apply(new ControlOutput { TrainBrake = 0.35, LocoBrake = 1.0 }, true, true, Time.time);
+                    yield return new WaitForSeconds(0.25f);
+                    if (ovEase?.Brake != null && ovEase.Brake.Value <= 0.05f)
+                        sawFeed = true;
+                }
+                var pipeAfter = bs != null ? bs.brakePipePressure : 0f;
+                easeOk = sawFeed && pipeAfter > pipeBefore + 0.08f;
+                easeNote = string.Format(CultureInfo.InvariantCulture, "sawFeed={0}, pipe {1:F2}->{2:F2} bar", sawFeed, pipeBefore, pipeAfter);
+                // Re-release and recharge before the running stop test.
+                s.Controls.Apply(new ControlOutput { TrainBrake = 0, LocoBrake = 1.0 }, true, true, Time.time);
+                for (var i = 0; i < 40 && bs != null && bs.brakePipePressure < 5.75f; i++)
+                    yield return new WaitForSeconds(0.25f);
+            }
+
+            var startState = s.Read();
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var goalOffset = Math.Max(20.0, Math.Min(world.Network.Graph.Length(frontPos.Track) - 20.0,
+                frontPos.Offset + runMeters * (int)frontOut));
+            var goalPos = new TrackPosition(frontPos.Track, goalOffset);
+
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "euro bail mark" });
+
+            var ov = loco.SimController?.controlsOverrider;
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var peakSpeed = 0f;
+            var peakAuto = 0f;
+            var peakCarCyl = 0f;
+            var peakEngCylDuringService = 0f;
+            var settledEngCylWhileCarsApplied = float.NaN;
+            var autoActiveSeconds = 0f;
+            var prevCarCyl = 0f;
+            var bailedSamples = 0;
+            var serviceSamples = 0;
+            var peakEngCylIn20m = 0f;
+            var peakIndIn20m = 0f;
+            var slideIn20m = 0f;
+            var derailed = false;
+            var elapsed = 0f;
+            while (elapsed < 240f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed) peakSpeed = v;
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                var indVal = ov?.IndependentBrake != null ? ov.IndependentBrake.Value : 0f;
+                if (autoVal > peakAuto) peakAuto = autoVal;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                var carCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                    carCyl = Mathf.Max(carCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                if (carCyl > peakCarCyl) peakCarCyl = carCyl;
+
+                var curState = s.Read();
+                var curFront = curState.LocoFront == ConsistEnd.A ? curState.EndA : curState.EndB;
+                var toStop = curFront.Track == goalPos.Track ? (goalPos.Offset - curFront.Offset) * (int)frontOut : 0.0;
+                if (v > 2.0f && toStop > 20.0 && carCyl >= 0.4f && autoVal > 0.05f)
+                {
+                    if (carCyl > prevCarCyl + 0.25f)
+                        autoActiveSeconds = 0f;
+                    autoActiveSeconds += 0.25f;
+                    if (engCyl > peakEngCylDuringService) peakEngCylDuringService = engCyl;
+                    if (autoActiveSeconds >= 2.0f)
+                    {
+                        serviceSamples++;
+                        settledEngCylWhileCarsApplied = engCyl;
+                        if (engCyl <= 0.35f)
+                            bailedSamples++;
+                    }
+                }
+                else
+                {
+                    autoActiveSeconds = 0f;
+                }
+                if (v > 0.5f && toStop > 0.0 && toStop <= 20.0)
+                {
+                    if (engCyl > peakEngCylIn20m) peakEngCylIn20m = engCyl;
+                    if (indVal > peakIndIn20m) peakIndIn20m = indVal;
+                    if (loco.adhesionController != null && loco.adhesionController.IsWheelSliding)
+                        slideIn20m += 0.25f;
+                }
+                prevCarCyl = carCyl;
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+            }
+            yield return new WaitForSeconds(2f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == goalPos.Track ? (endFront.Offset - goalPos.Offset) * (int)frontOut : double.NaN;
+            var indNotSlammed = BrakesMod.IsManualLapIndependent(loco) || peakIndIn20m <= 0.75f;
+            var bailedOk = serviceSamples >= 4 && peakCarCyl >= 0.5f
+                && !float.IsNaN(settledEngCylWhileCarsApplied) && settledEngCylWhileCarsApplied <= 0.35f
+                && bailedSamples * 3 >= serviceSamples * 2
+                && peakEngCylIn20m <= 2.6f
+                && indNotSlammed;
+            var ok = !derailed
+                && locoEq == "European"
+                && !directRelease
+                && easeOk
+                && peakSpeed * 3.6f >= 15f
+                && peakAuto >= 0.2f
+                && bailedOk
+                && slideIn20m <= 1.0f
+                && !double.IsNaN(overshoot)
+                && overshoot >= -15.0 && overshoot <= 4.0;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0}: eq={1}, directRelease={2}, ease=({3}), peak={4:F1} km/h, peakAuto={5:F2}, peakCarCyl={6:F2} bar, peakEngCylSvc={7:F2} bar, settledEngCyl={8:F2} bar, bailedSamples={9}/{10}, peakEngIn20m={11:F2} bar (ind={12:F2}), slideIn20m={13:F2} s, overshoot={14:F1} m, derailed={15}",
+                slope.Name, locoEq ?? "null", directRelease, easeNote,
+                peakSpeed * 3.6f, peakAuto, peakCarCyl, peakEngCylDuringService,
+                settledEngCylWhileCarsApplied, bailedSamples, serviceSamples, peakEngCylIn20m, peakIndIn20m, slideIn20m, overshoot, derailed);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        // ---- Icy / winter rails (Dynamic Seasons) ----
+
+        private static bool TrySetDvSeasonsWinter(out string info)
+        {
+            info = "DVSeasons not loaded";
+            try
+            {
+                var mainType = Type.GetType("DVSeasons.Mod.Main, DVSeasons", false);
+                var kindType = Type.GetType("DVSeasons.Core.SeasonKind, DVSeasons.Core", false);
+                if (mainType == null || kindType == null)
+                    return false;
+                var runtimeField = mainType.GetField("runtime", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                var runtime = runtimeField?.GetValue(null);
+                if (runtime == null)
+                {
+                    info = "DVSeasons runtime is null";
+                    return false;
+                }
+                var setSeason = runtime.GetType().GetMethod("SetSeason", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                var winter = Enum.Parse(kindType, "Winter");
+                setSeason?.Invoke(runtime, new[] { winter });
+                info = "DVSeasons switched to Winter";
+                return setSeason != null;
+            }
+            catch (Exception e)
+            {
+                info = $"DVSeasons error: {e.GetBaseException().Message}";
+                return false;
+            }
+        }
+
+        private static IEnumerator IcyRailsPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+
+            var usedSeasons = TrySetDvSeasonsWinter(out var seasonInfo);
+            Line($"icy: {seasonInfo}");
+            if (usedSeasons)
+            {
+                // Give DVSeasons a few seconds to apply WinterWetnessEquivalent.
+                for (var w = 0; w < 10 && Weather.Wetness() < 0.35f; w++)
+                    yield return new WaitForSeconds(1f);
+            }
+            else
+            {
+                SetWetness(0.5f);
+                yield return new WaitForSeconds(1f);
+            }
+            var wet = Weather.Wetness();
+            Check("icy: winter rail wetness active", wet >= 0.40f, $"wetness={wet:F2} ({seasonInfo})");
+
+            var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
+            yield return Caught("icy: DE2 winter stop", RunIcyStop(world, "icy: DE2 winter stop", level, hoppers: 0, ecsScale: 1.0f, runMeters: 620, maxOvershoot: 6.0));
+            yield return Caught("icy: DE2 + 3 hoppers winter + snowdrift", RunIcyStop(world, "icy: DE2 + 3 hoppers winter + snowdrift", level, hoppers: 3, ecsScale: 0.55f, runMeters: 620, maxOvershoot: 10.0));
+
+            if (!usedSeasons)
+                SetWetness(0f);
+        }
+
+        private static IEnumerator RunIcyStop(World world, string name, Slope slope, int hoppers, float ecsScale, double runMeters, double maxOvershoot)
+        {
+            if (slope == null || Livery("LocoDE2") == null)
+            {
+                Fail(name, slope == null ? "no clear level track" : "no LocoDE2 livery");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, new[] { "LocoDE2" }, hoppers, fromLowEnd: true, level: true);
+            var cars = builtCars;
+            if (cars == null)
+            {
+                Fail(name, $"couldn't spawn train on {slope.Name}");
+                yield break;
+            }
+
+            var loco = cars.First(c => c.IsLoco);
+            var s = Host.SessionFor(loco, true);
+            var tag = hoppers == 0 ? "icy-de2" : $"icy-de2+{hoppers}c";
+            LogIcyStartSample(tag, "spawned", 0f, s, loco);
+            var holdSec = 0;
+            yield return HeldOnItsBrakes(s, cars, sec =>
+            {
+                holdSec = sec;
+                LogIcyStartSample(tag, "hold", sec, s, loco);
+            });
+            LogIcyStartSample(tag, "post-hold", holdSec + 4, s, loco);
+            // Allow cold diesel auto-start (Dynamic Seasons winter requires 5-12 s continuous cranking).
+            for (var w = 0; w < 25 && !s.Controls.EngineRunning; w++)
+            {
+                yield return new WaitForSeconds(1f);
+                LogIcyStartSample(tag, "start-wait", w + 1, s, loco);
+            }
+
+            // Optionally apply a snowdrift-like ECS StaticAdhesionCalculationData scaling on every car.
+            if (ecsScale < 0.99f)
+            {
+                foreach (var c in cars)
+                {
+                    var ent = c?.entity;
+                    if (ent != null && ent.IsConverted && ent.TryGetComponentData<DV.ECS.Train.AdhesionControllerSystem.StaticAdhesionCalculationData>().IsSome(out var adh))
+                    {
+                        adh.wheelSlideFrictionCoef *= ecsScale;
+                        adh.wheelslipFrictionCoef *= ecsScale;
+                        ent.SetComponentData(adh);
+                    }
+                }
+            }
+
+            var wheels = loco.GetComponent<DV.Damage.DamageController>()?.wheels;
+            var wheelBefore = wheels != null ? wheels.HealthPercentage : 1f;
+            var startPos = s.Read();
+            var frontPos = startPos.LocoFront == ConsistEnd.A ? startPos.EndA : startPos.EndB;
+            var frontOut = startPos.LocoFront == ConsistEnd.A ? startPos.OutwardA : startPos.OutwardB;
+            var goalOffset = Math.Max(20.0, Math.Min(world.Network.Graph.Length(frontPos.Track) - 20.0,
+                frontPos.Offset + runMeters * (int)frontOut));
+            var plannedRun = Math.Abs(goalOffset - frontPos.Offset);
+            var goalPos = new TrackPosition(frontPos.Track, goalOffset);
+
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "icy mark" });
+
+            var minAdhesion = 1.0;
+            var peakSpeed = 0f;
+            var peakSlide = 0f;
+            var slidingSeconds = 0f;
+            var brakingSandSeen = false;
+            var derailed = false;
+            var elapsed = 0f;
+            var lastDiagSec = -1;
+            var spikeLogs = 0;
+            while (elapsed < 220f)
+            {
+                yield return new WaitForSeconds(0.25f);
+                elapsed += 0.25f;
+                var st = s.State;
+                if (st.RailAdhesion > 0 && st.RailAdhesion < minAdhesion)
+                    minAdhesion = st.RailAdhesion;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed)
+                    peakSpeed = v;
+                if (v * 3.6f > 60f && spikeLogs < 8)
+                {
+                    spikeLogs++;
+                    var rbv = loco.rb != null ? loco.rb.velocity : Vector3.zero;
+                    Line(string.Format(CultureInfo.InvariantCulture,
+                        "  {0} [spike t={1:F2}s]: v={2:F1} km/h rbv=({3:F1},{4:F1},{5:F1}) wheel={6:P2} derailed={7} status='{8}'",
+                        tag, elapsed, v * 3.6f, rbv.x, rbv.y, rbv.z,
+                        wheels != null ? wheels.HealthPercentage : -1f, loco.derailed, s.Engineer.Status));
+                }
+                var secNow = (int)elapsed;
+                if (secNow > lastDiagSec && (!s.Controls.EngineRunning || secNow <= 15) && secNow <= 90)
+                {
+                    lastDiagSec = secNow;
+                    LogIcyStartSample(tag, "drive", elapsed, s, loco);
+                }
+                var slide = 0f;
+                foreach (var c in cars)
+                {
+                    if (c == null || c.derailed)
+                        derailed = true;
+                    if (c?.adhesionController != null && c.adhesionController.wheelSlide > slide)
+                        slide = c.adhesionController.wheelSlide;
+                }
+                if (slide > peakSlide)
+                    peakSlide = slide;
+                if (slide > 0.05f)
+                    slidingSeconds += 0.25f;
+                if (s.Controls.Sanding && s.Controls.Throttle < 0.02f && v > 0.5f)
+                    brakingSandSeen = true;
+                if (derailed)
+                    break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f)
+                    break;
+            }
+            yield return new WaitForSeconds(2f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == goalPos.Track
+                ? (endFront.Offset - goalPos.Offset) * (int)frontOut
+                : double.NaN;
+            var wheelLoss = wheels != null ? wheelBefore - wheels.HealthPercentage : 0f;
+            var expectedMaxAdhesion = ecsScale < 0.99f ? 0.40 : 0.65;
+            var ok = !derailed
+                && minAdhesion <= expectedMaxAdhesion
+                && peakSpeed * 3.6f >= 20f
+                && brakingSandSeen
+                && !double.IsNaN(overshoot)
+                && overshoot >= -15.0
+                && overshoot <= maxOvershoot
+                && slidingSeconds <= 3.0f
+                && wheelLoss < 0.01f;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0} ({1:F0} m): minAdhesion={2:F2}, peak={3:F1} km/h, overshoot={4:F1} m, peakSlide={5:F2}, sliding={6:F2} s, brakeSand={7}, wheelLoss={8:P2}, derailed={9}, status='{10}'",
+                slope.Name, plannedRun, minAdhesion, peakSpeed * 3.6f, overshoot, peakSlide, slidingSeconds, brakingSandSeen, wheelLoss, derailed, s.Engineer.Status);
+            Check(name, ok, detail);
+
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        /// <summary>Logs starter, RPM, fuel, fuse, engine temperature, and DVSeasons cold-start state for icy-rails diagnosis.</summary>
+        private static void LogIcyStartSample(string tag, string phase, float sec, Session s, TrainCar loco)
+        {
+            try
+            {
+                var sim = loco?.SimController;
+                var flow = sim?.SimulationFlow;
+                var ov = sim?.controlsOverrider;
+                var direct = flow?.OrderedSimComps.OfType<DieselEngineDirect>().FirstOrDefault();
+                var fusesTotal = flow?.AllFuses.Count ?? 0;
+                var fusesOn = 0;
+                if (flow != null)
+                {
+                    for (var i = 0; i < flow.AllFuses.Count; i++)
+                        if (flow.AllFuses[i].State)
+                            fusesOn++;
+                }
+                var starterVal = ov?.Starter != null ? ov.Starter.Value : float.NaN;
+                var starterBlocked = ov?.Starter != null && ov.Starter.IsControlBlocked;
+                var engineOnReader = ov?.EngineOnReader != null && ov.EngineOnReader.IsOn;
+                var rpm = direct != null ? direct.engineRpm.Value : float.NaN;
+                var ign = direct != null ? direct.ignitionExtIn.Value : float.NaN;
+                var fuel = direct != null ? direct.fuel.Value : float.NaN;
+                var temp = direct != null && direct.temperature.IsConnected ? direct.temperature.Value : float.NaN;
+                var starterFuse = direct != null && direct.engineStarterFuseRef.State;
+                var broken = direct != null ? direct.isBrokenReadOut.Value : float.NaN;
+                var emgOff = direct != null ? direct.emergencyEngineOffExtIn.Value : float.NaN;
+                var water = direct != null ? direct.intakeWaterContent.Value : float.NaN;
+                var cold = ReadDvSeasonsColdStartState(direct);
+                var vKmh = loco != null ? loco.GetForwardSpeed() * 3.6f : 0f;
+                var wheels = loco?.GetComponent<DV.Damage.DamageController>()?.wheels;
+                var wh = wheels != null ? wheels.HealthPercentage : -1f;
+                Line(string.Format(CultureInfo.InvariantCulture,
+                    "  {0} [{1} t={2:F0}s]: on={3} starter={4:F2}(blk={5},ign={6:F2}) rpm={7:F1} fuel={8:F1} fuse={9}({10}/{11}) temp={12:F1} brk={13:F0} emg={14:F0} h2o={15:F2} v={16:F1} wh={17:P2} cold=[{18}] status='{19}'",
+                    tag, phase, sec, engineOnReader, starterVal, starterBlocked, ign, rpm, fuel, starterFuse, fusesOn, fusesTotal,
+                    temp, broken, emgOff, water, vKmh, wh, cold, s.Engineer.Status));
+            }
+            catch (Exception e)
+            {
+                Line($"  {tag} [{phase} t={sec:F0}s]: diag error: {e.GetBaseException().Message}");
+            }
+        }
+
+        private static string ReadDvSeasonsColdStartState(SimComponent engine)
+        {
+            if (engine == null)
+                return "no-engine";
+            try
+            {
+                Type ctrlType = null;
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (!string.Equals(asm.GetName().Name, "DVSeasons", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    ctrlType = asm.GetType("DVSeasons.Mod.ColdPowertrainController");
+                    if (ctrlType != null)
+                        break;
+                }
+                if (ctrlType == null)
+                    return "no-dvseasons";
+                const BindingFlags any = BindingFlags.Static | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                var active = ctrlType.GetField("active", any)?.GetValue(null);
+                if (active == null)
+                    return "inactive";
+                var ambient = ctrlType.GetField("ambient", any)?.GetValue(active);
+                var ignore = ctrlType.GetField("IgnoreVanillaColdStarts", any)?.GetValue(active);
+                var starts = ctrlType.GetField("starts", any)?.GetValue(active);
+                if (starts == null)
+                    return string.Format(CultureInfo.InvariantCulture, "amb={0:F1} ignVan={1} no-starts", ambient, ignore);
+                var tryGet = starts.GetType().GetMethod("TryGetValue");
+                var args = new object[] { engine, null };
+                var found = tryGet != null && (bool)tryGet.Invoke(starts, args) && args[1] != null;
+                if (!found)
+                    return string.Format(CultureInfo.InvariantCulture, "amb={0:F1} ignVan={1} unregistered", ambient, ignore);
+                var st = args[1];
+                var stType = st.GetType();
+                var coldAttempt = stType.GetField("ColdAttempt", any)?.GetValue(st);
+                var cranking = stType.GetField("Cranking", any)?.GetValue(st);
+                var held = stType.GetField("Held", any)?.GetValue(st);
+                var req = stType.GetField("Required", any)?.GetValue(st);
+                var rem = stType.GetField("Remaining", any)?.GetValue(st);
+                var blockT = stType.GetField("BlockTemperature", any)?.GetValue(st);
+                return string.Format(CultureInfo.InvariantCulture,
+                    "amb={0:F1} ignVan={1} cold={2} crank={3} held={4:F2}/{5:F2} rem={6:F2} blkT={7:F1}",
+                    ambient, ignore, coldAttempt, cranking, held, req, rem, blockT);
+            }
+            catch (Exception e)
+            {
+                return "err:" + e.GetBaseException().Message;
+            }
+        }
+
+        // ---- Downhill departure, mid-grade restart, handbrake, and shut-cock checks (#131) ----
+        // Judges departure safety only: waits held (< 1.0 m for 10c/10c+hb; < 15 m or clean HoldCharge
+        // refusal for 20c), no throttle with hand brakes on, all hand brakes off before moving, and
+        // peak speed <= 35 km/h on a 25 km/h limit. Stopping accuracy past each mark is recorded but
+        // not judged here; that is tracked separately in #135 ("Engineer stops past its mark on a
+        // steep downgrade with a loaded train under Realistic Brakes").
+
+        private static Slope SteadyLightDownhill(World world)
+        {
+            Slope Find(double minSpawn, double maxSpawn)
+            {
+                Slope best = null;
+                var bestDiff = double.PositiveInfinity;
+                for (var t = 0; t < world.Network.Tracks.Length; t++)
+                {
+                    var track = world.Network.Tracks[t];
+                    var set = track.GetKinkedPointSet();
+                    if (set == null || set.points == null || set.points.Length < 8 || set.span < 340 || world.Occupancy.IsOccupied(t, int.MinValue))
+                        continue;
+                    double YAt(double s) => set.points[Math.Max(0, Math.Min(set.points.Length - 1, set.GetPointIndexForSpan(s)))].position.y;
+                    var span = set.span;
+                    var y0 = YAt(0);
+                    var y1 = YAt(span);
+                    var rising = y1 > y0;
+                    // Check monotonic descent across quarters by actual span distance.
+                    var q1 = YAt(span * 0.25);
+                    var q2 = YAt(span * 0.50);
+                    var q3 = YAt(span * 0.75);
+                    var mono = rising
+                        ? (y0 < q1 && q1 < q2 && q2 < q3 && q3 < y1)
+                        : (y0 > q1 && q1 > q2 && q2 > q3 && q3 > y1);
+                    if (!mono)
+                        continue;
+                    // Exact spawn zone for S282 + Tender + 2 empty hoppers (length = 88 m, 30 m from high end).
+                    var sStart = rising ? span - 118.0 : 30.0;
+                    var spawnGrade = (rising ? YAt(sStart + 88.0) - YAt(sStart) : YAt(sStart) - YAt(sStart + 88.0)) / 88.0;
+                    if (spawnGrade < minSpawn || spawnGrade > maxSpawn)
+                        continue;
+                    var diff = Math.Abs(spawnGrade - 0.010);
+                    if (diff < bestDiff)
+                    {
+                        bestDiff = diff;
+                        var middle = set.points[set.points.Length / 2].position;
+                        best = new Slope
+                        {
+                            Track = t,
+                            Length = span,
+                            Grade = spawnGrade,
+                            Rising = rising,
+                            Name = track.name,
+                            Middle = new Vector3((float)middle.x, (float)middle.y, (float)middle.z),
+                        };
+                    }
+                }
+                return best;
+            }
+
+            return Find(0.008, 0.012) ?? Find(0.006, 0.0135);
+        }
+
+        private static IEnumerator DownhillRestartPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            Line($"downhill_restart: RealisticBrakes.Active={BrakesMod.Active}");
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.012 && c.Grade <= 0.025)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 340 && c.Grade >= 0.010);
+            var steepTopGrade = Climbs(world).LastOrDefault(c => c.Length >= 340 && c.Grade >= 0.007 && c.Grade <= 0.012)
+                ?? Climbs(world).LastOrDefault(c => c.Length >= 340 && c.Grade >= 0.005 && c.Grade <= 0.014);
+            var lightGrade = SteadyLightDownhill(world);
+
+            yield return Caught("downhill_restart: S282 + 10 cars mid-grade restart",
+                RunDownhillRestartTest(world, "downhill_restart: S282 + 10 cars mid-grade restart", grade, carsCount: 10, limitKmh: 25.0, mark1Meters: 300.0, leg2Meters: 400.0, setOneHandbrakeAtMark1: false));
+            yield return Caught("downhill_restart: S282 + 20 cars mid-grade restart",
+                RunDownhillRestartTest(world, "downhill_restart: S282 + 20 cars mid-grade restart", grade, carsCount: 20, limitKmh: 25.0, mark1Meters: 300.0, leg2Meters: 400.0, setOneHandbrakeAtMark1: false));
+            yield return Caught("downhill_restart: S282 + 10 cars with 1 handbrake set",
+                RunDownhillRestartTest(world, "downhill_restart: S282 + 10 cars with 1 handbrake set", grade, carsCount: 10, limitKmh: 25.0, mark1Meters: 300.0, leg2Meters: 400.0, setOneHandbrakeAtMark1: true));
+            yield return Caught("downhill_restart: S282 + 10 cars steep restart (hb 0->N->0)",
+                RunDownhillPreparedRestartTest(world, "downhill_restart: S282 + 10 cars steep restart (hb 0->N->0)", grade, loadedHoppers: 10, emptyHoppers: 0, limitKmh: 25.0, runMeters: 400.0, expectedMinHb: 8));
+            yield return Caught("downhill_restart: S282 + 2 empty cars steep 2-hb restart (hb 0->2->0)",
+                RunDownhillPreparedRestartTest(world, "downhill_restart: S282 + 2 empty cars steep 2-hb restart (hb 0->2->0)", steepTopGrade, loadedHoppers: 0, emptyHoppers: 2, limitKmh: 25.0, runMeters: 300.0, expectedMinHb: 2));
+            yield return Caught("downhill_restart: S282 + 2 empty cars independent hold (hb 0->0->0)",
+                RunDownhillPreparedRestartTest(world, "downhill_restart: S282 + 2 empty cars independent hold (hb 0->0->0)", lightGrade, loadedHoppers: 0, emptyHoppers: 2, limitKmh: 25.0, runMeters: 300.0, expectedMinHb: 0));
+            yield return Caught("downhill_restart: S282 + 10 cars shut angle cock",
+                RunDownhillShutCockTest(world, "downhill_restart: S282 + 10 cars shut angle cock", grade, carsCount: 10, limitKmh: 25.0));
+        }
+
+        private static IEnumerator DownhillRestartIndPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            Line($"downhill_restart_ind: RealisticBrakes.Active={BrakesMod.Active}");
+            var steepTopGrade = Climbs(world).LastOrDefault(c => c.Length >= 340 && c.Grade >= 0.007 && c.Grade <= 0.012)
+                ?? Climbs(world).LastOrDefault(c => c.Length >= 340 && c.Grade >= 0.005 && c.Grade <= 0.014);
+            var lightGrade = SteadyLightDownhill(world);
+            Line($"downhill_restart_ind: steepTop={steepTopGrade?.Name} (mean={steepTopGrade?.Grade * 100:F2}%), light={lightGrade?.Name} (mean={lightGrade?.Grade * 100:F2}%)");
+
+            yield return Caught("downhill_restart: S282 + 2 empty cars steep 2-hb restart (hb 0->2->0)",
+                RunDownhillPreparedRestartTest(world, "downhill_restart: S282 + 2 empty cars steep 2-hb restart (hb 0->2->0)", steepTopGrade, loadedHoppers: 0, emptyHoppers: 2, limitKmh: 25.0, runMeters: 300.0, expectedMinHb: 2));
+            yield return Caught("downhill_restart: S282 + 2 empty cars independent hold (hb 0->0->0)",
+                RunDownhillPreparedRestartTest(world, "downhill_restart: S282 + 2 empty cars independent hold (hb 0->0->0)", lightGrade, loadedHoppers: 0, emptyHoppers: 2, limitKmh: 25.0, runMeters: 300.0, expectedMinHb: 0));
+        }
+
+        private static int CountHandbrakes(List<TrainCar> cars)
+        {
+            var n = 0;
+            for (var i = 0; i < cars.Count; i++)
+                if (cars[i]?.brakeSystem != null && cars[i].brakeSystem.hasHandbrake && cars[i].brakeSystem.handbrakePosition > 0.01f)
+                    n++;
+            return n;
+        }
+
+        private static bool IsAirWaitStatus(string status) =>
+            status.StartsWith("Charging", StringComparison.Ordinal)
+            || status.StartsWith("Releasing", StringComparison.Ordinal)
+            || status.StartsWith("Taking off", StringComparison.Ordinal)
+            || status.StartsWith("Setting ", StringComparison.Ordinal)
+            || status.StartsWith("Stopping before", StringComparison.Ordinal);
+
+        private static bool IsHoldChargeRefusal(Session s, TrainCar loco, bool derailed) =>
+            !derailed
+            && s.Engineer.Queue.Count == 0
+            && Mathf.Abs(loco.GetForwardSpeed()) < 0.3f
+            && (s.Engineer.Status ?? "").StartsWith("Can't hold the train to charge", StringComparison.Ordinal)
+            && (s.LastNote ?? "").IndexOf("while its reservoirs charge", StringComparison.Ordinal) >= 0;
+
+        private static IEnumerator RunDownhillRestartTest(World world, string name, Slope slope, int carsCount, double limitKmh, double mark1Meters, double leg2Meters, bool setOneHandbrakeAtMark1)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no suitable Climbs() grade");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, new[] { "LocoS282A", "LocoS282B" }, hoppers: carsCount, fromLowEnd: false, level: false, downhill: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < 2 + carsCount)
+            {
+                Fail(name, $"couldn't spawn S282 + {carsCount} cars on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            var savedMaxSpeed = s.Engineer.Settings.MaxSpeed;
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var startPos1 = Abs(loco);
+            var startState = s.Read();
+            var startGrade = startState.LocoFront == ConsistEnd.A ? startState.RiseTowardA : -startState.RiseTowardA;
+            var initDownhill = startGrade < -0.004;
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var mark1 = TrackWalker.Advance(world.Network.Graph, frontPos, frontOut, mark1Meters, world.SelectedBranchFunc, out var goalDir1);
+
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var rearCar = freightCars.Count > 0 ? freightCars[freightCars.Count - 1] : null;
+            var ov = loco.SimController?.controlsOverrider;
+            var hbInitial = CountHandbrakes(cars);
+            var maxAllowedDrift = carsCount >= 20 ? 15.0f : 1.0f;
+
+            var wp1 = new Waypoint(mark1, WaypointAction.Stop) { Label = "mid-grade mark 1" };
+            s.Engineer.Settings.MaxSpeed = limitKmh / 3.6;
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(wp1);
+
+            var derailed = false;
+            var leg1Elapsed = 0f;
+            var initWaiting = true;
+            var initChargeSec = 0f;
+            var maxInitDrift = 0f;
+            var maxInitSpeed = 0f;
+            var hbDuringInitCharge = hbInitial;
+            var hbAtDepart1 = -1;
+            var throttleWithHb1 = 0;
+            var movedWithHb1 = 0;
+            var everFast1 = false;
+            var sawOffRoute1 = false;
+            var peakSpeed1 = 0f;
+            while (leg1Elapsed < 600f)
+            {
+                yield return new WaitForSeconds(0.5f);
+                leg1Elapsed += 0.5f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed1) peakSpeed1 = v;
+                if (v > 2.0f) everFast1 = true;
+                var drift1 = Vector3.Distance(Abs(loco), startPos1);
+                var hb = CountHandbrakes(cars);
+                var status = s.Engineer.Status ?? "";
+                var isAirWait = IsAirWaitStatus(status);
+                var minAux = float.MaxValue;
+                for (var i = 0; i < freightCars.Count; i++)
+                {
+                    var a = BrakesMod.AuxiliaryPressure(freightCars[i]);
+                    if (!float.IsNaN(a) && a < minAux) minAux = a;
+                }
+                if (hb > 0 && s.Controls.Throttle > 0.02f) throttleWithHb1++;
+                if (hb > 0 && v > 0.50f) movedWithHb1++;
+                if (status.StartsWith("Off the route", StringComparison.Ordinal) || status.StartsWith("Past the waypoint", StringComparison.Ordinal))
+                    sawOffRoute1 = true;
+
+                if (initWaiting)
+                {
+                    if (isAirWait || (initDownhill && minAux < 4.6f && BrakesMod.Active) || hb > 0)
+                    {
+                        initChargeSec += 0.5f;
+                        hbDuringInitCharge = hb;
+                        if (drift1 > maxInitDrift) maxInitDrift = drift1;
+                        if (v > maxInitSpeed) maxInitSpeed = v;
+                    }
+                    else
+                    {
+                        initWaiting = false;
+                        hbAtDepart1 = hb;
+                        Line(string.Format(CultureInfo.InvariantCulture,
+                            "{0} [leg1 depart]: t={1:F1}s initCharge={2:F1}s initDrift={3:F2}m initMaxV={4:F1}km/h hbInit={5} hbDuring={6} hbDepart={7}",
+                            name, leg1Elapsed, initChargeSec, maxInitDrift, maxInitSpeed * 3.6f, hbInitial, hbDuringInitCharge, hb));
+                    }
+                }
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+                if ((sawOffRoute1 && v < 0.20f) || (!initWaiting && everFast1 && v < 0.10f))
+                    break;
+            }
+            if (s.Engineer.Queue.Count > 0)
+            {
+                // Stopped past mark 1 (stopping accuracy is #135): hold where it stands without backing uphill.
+                s.Engineer.ClearQueue();
+                for (var settle = 0; settle < 20 && Mathf.Abs(loco.GetForwardSpeed()) >= 0.1f; settle++)
+                    yield return new WaitForSeconds(0.5f);
+            }
+            yield return new WaitForSeconds(1.5f);
+
+            var midState = s.Read();
+            var midFront = midState.LocoFront == ConsistEnd.A ? midState.EndA : midState.EndB;
+            var midFrontOut = midState.LocoFront == ConsistEnd.A ? midState.OutwardA : midState.OutwardB;
+            var overshoot1 = midFront.Track == mark1.Track
+                ? (midFront.Offset - mark1.Offset) * (int)goalDir1
+                : Vector3.Distance(Abs(loco), startPos1) - mark1Meters;
+            var midGrade = midState.LocoFront == ConsistEnd.A ? midState.RiseTowardA : -midState.RiseTowardA;
+
+            // 20-car case only: refusing to hold while charging after creeping 15 m with all hand brakes set
+            // and holding the train stopped is an explicit pass.
+            if (carsCount >= 20 && IsHoldChargeRefusal(s, loco, derailed))
+            {
+                var okRefuse1 = throttleWithHb1 == 0 && movedWithHb1 == 0;
+                var detailRefuse1 = string.Format(CultureInfo.InvariantCulture,
+                    "{0}: refused to hold on grade while charging (t={1:F1}s, initDrift={2:F2} m, thrWithHb={3}, movedWithHb={4}, grade={5:F2}%, status=\"{6}\", note=\"{7}\")",
+                    slope.Name, leg1Elapsed, maxInitDrift, throttleWithHb1, movedWithHb1, midGrade * 100, s.Engineer.Status, s.LastNote ?? "");
+                Check(name, okRefuse1, detailRefuse1);
+                s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+                s.Stop(secure: true);
+                yield return new WaitForSeconds(2f);
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+
+            var leg1StoppedAfterRun = !derailed && !initWaiting && everFast1 && Mathf.Abs(loco.GetForwardSpeed()) < 0.3f;
+            if (!leg1StoppedAfterRun)
+            {
+                var hbEnd1 = CountHandbrakes(cars);
+                var rearAuxEnd1 = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+                var detail1 = string.Format(CultureInfo.InvariantCulture,
+                    "{0}: leg 1 did not complete departure and stop (t={1:F1}s, initWaiting={2}, everFast1={3}, initDrift={4:F2} m, peak1={5:F1} km/h, overshoot1={6:F1} m [#135], grade={7:F2}%, hb={8}, rearAux={9:F2}, thrWithHb={10}, status=\"{11}\", derailed={12})",
+                    slope.Name, leg1Elapsed, initWaiting, everFast1, maxInitDrift, peakSpeed1 * 3.6f, overshoot1, midGrade * 100, hbEnd1, rearAuxEnd1, throttleWithHb1, s.Engineer.Status, derailed);
+                Fail(name, detail1);
+                s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+                s.Stop(secure: true);
+                yield return new WaitForSeconds(2f);
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+
+            if (setOneHandbrakeAtMark1 && freightCars.Count > 0)
+            {
+                var targetCar = freightCars[freightCars.Count / 2];
+                targetCar.brakeSystem?.SetHandbrakePosition(1f);
+                yield return new WaitForSeconds(0.5f);
+            }
+
+            var stop1Pos = Abs(loco);
+            var hbAtRestart = CountHandbrakes(cars);
+            var rearAuxAtStop1 = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+            var engCylAtStop1 = BrakesMod.CylinderPressure(loco);
+            Line(string.Format(CultureInfo.InvariantCulture,
+                "{0} [at stop 1]: leg1={1:F1}s initDrift={2:F2}m peak1={3:F1} overshoot1={4:F1}m(#135) grade={5:F2}% hb={6} rearAux={7:F2} engCyl={8:F2}",
+                name, leg1Elapsed, maxInitDrift, peakSpeed1 * 3.6f, overshoot1, midGrade * 100, hbAtRestart, rearAuxAtStop1, engCylAtStop1));
+
+            // Restart mid-grade from wherever leg 1 stopped, targeting 400 m further downhill.
+            var mark2 = TrackWalker.Advance(world.Network.Graph, midFront, midFrontOut, leg2Meters, world.SelectedBranchFunc, out var goalDir2);
+            var wp2 = new Waypoint(mark2, WaypointAction.Stop) { Label = "downhill mark 2" };
+            s.Engineer.Enqueue(wp2);
+
+            var leg2Elapsed = 0f;
+            var restartDownhill = midGrade < -0.004;
+            var waiting = true;
+            var waitSeconds = 0f;
+            var maxWaitDrift = 0f;
+            var maxWaitSpeed = 0f;
+            var maxHbDuringRestart = hbAtRestart;
+            var hbAtDepart2 = -1;
+            var throttleWithHb2 = 0;
+            var movedWithHb2 = 0;
+            var everFast2 = false;
+            var sawOffRoute2 = false;
+            var peakSpeed2 = 0f;
+            var traceTick = 0;
+            var hbReleasedDuringRestart = false;
+            while (leg2Elapsed < 480f && !derailed)
+            {
+                yield return new WaitForSeconds(0.5f);
+                leg2Elapsed += 0.5f;
+                traceTick++;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed2) peakSpeed2 = v;
+                if (v > 2.0f) everFast2 = true;
+                var drift = Vector3.Distance(Abs(loco), stop1Pos);
+                var hb = CountHandbrakes(cars);
+                if (hb > maxHbDuringRestart) maxHbDuringRestart = hb;
+                var minAux = float.MaxValue;
+                var maxCarCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                {
+                    var a = BrakesMod.AuxiliaryPressure(freightCars[i]);
+                    if (!float.IsNaN(a) && a < minAux) minAux = a;
+                    maxCarCyl = Mathf.Max(maxCarCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                }
+                var rearAux = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+                var rearCyl = rearCar != null ? BrakesMod.CylinderPressure(rearCar) : float.NaN;
+                var locoPipe = loco.brakeSystem != null ? loco.brakeSystem.brakePipePressure : float.NaN;
+                var rearPipe = rearCar?.brakeSystem != null ? rearCar.brakeSystem.brakePipePressure : float.NaN;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                var indVal = ov?.IndependentBrake != null ? ov.IndependentBrake.Value : 0f;
+                var status = s.Engineer.Status ?? "";
+                var isAirWait = IsAirWaitStatus(status);
+                if (hb > 0 && s.Controls.Throttle > 0.02f) throttleWithHb2++;
+                if (hb > 0 && v > 0.50f) movedWithHb2++;
+                if (status.StartsWith("Off the route", StringComparison.Ordinal) || status.StartsWith("Past the waypoint", StringComparison.Ordinal))
+                    sawOffRoute2 = true;
+
+                if (waiting)
+                {
+                    if (isAirWait || (restartDownhill && minAux < 4.6f && BrakesMod.Active) || hb > 0)
+                    {
+                        waitSeconds += 0.5f;
+                        if (drift > maxWaitDrift) maxWaitDrift = drift;
+                        if (v > maxWaitSpeed) maxWaitSpeed = v;
+                    }
+                    else
+                    {
+                        waiting = false;
+                        hbAtDepart2 = hb;
+                    }
+                }
+                if (hbAtRestart > 0 && hb == 0)
+                    hbReleasedDuringRestart = true;
+
+                var logLine = (waiting && (v > 0.15f || drift > 0.5f || traceTick % 4 == 0))
+                    || (!waiting && traceTick % 6 == 0);
+                if (logLine)
+                {
+                    Line(string.Format(CultureInfo.InvariantCulture,
+                        "restart trace ({0}c{1}): t={2:F1}s v={3:F1} drift={4:F1}m thr={5:F2} lever={6:F2} ind={7:F2} pipe={8:F2}(rear={9:F2}) aux={10:F2}(rear={11:F2}) carCyl={12:F2}(rear={13:F2}) engCyl={14:F2} hb={15} [{16}]",
+                        carsCount, setOneHandbrakeAtMark1 ? "+hb" : "", leg2Elapsed, v * 3.6f, drift, s.Controls.Throttle,
+                        autoVal, indVal, locoPipe, rearPipe, minAux < 100f ? minAux : float.NaN, rearAux,
+                        maxCarCyl, rearCyl, engCyl, hb, status));
+                }
+
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+                if ((sawOffRoute2 && v < 0.20f) || (!waiting && everFast2 && v < 0.10f))
+                    break;
+            }
+            if (s.Engineer.Queue.Count > 0)
+            {
+                s.Engineer.ClearQueue();
+                for (var settle = 0; settle < 20 && Mathf.Abs(loco.GetForwardSpeed()) >= 0.1f; settle++)
+                    yield return new WaitForSeconds(0.5f);
+            }
+            yield return new WaitForSeconds(1.5f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot2 = endFront.Track == mark2.Track
+                ? (endFront.Offset - mark2.Offset) * (int)goalDir2
+                : Vector3.Distance(Abs(loco), stop1Pos) - leg2Meters;
+            var endHb2 = CountHandbrakes(cars);
+            var refusedHeld2 = carsCount >= 20 && IsHoldChargeRefusal(s, loco, derailed);
+            var departedAndStopped2 = !waiting && everFast2 && Mathf.Abs(loco.GetForwardSpeed()) < 0.3f;
+
+            // Departure-only criteria (#131); stopping past mark 1 / mark 2 is recorded for #135, not judged here.
+            var initHeld = maxInitDrift < maxAllowedDrift;
+            var restartHeld = maxWaitDrift < maxAllowedDrift;
+            var noThrottleWithHb = throttleWithHb1 == 0 && throttleWithHb2 == 0;
+            var hbOffBeforeMove = movedWithHb1 == 0 && movedWithHb2 == 0
+                && hbAtDepart1 == 0
+                && (refusedHeld2 || (hbAtDepart2 == 0 && endHb2 == 0 && (!setOneHandbrakeAtMark1 || hbReleasedDuringRestart)));
+            var speedControlled = peakSpeed1 * 3.6 <= 35.0 && peakSpeed2 * 3.6 <= 35.0;
+            var ok = !derailed
+                && initHeld
+                && noThrottleWithHb
+                && hbOffBeforeMove
+                && speedControlled
+                && (refusedHeld2 || (departedAndStopped2 && restartHeld));
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0} (stop1 grade={1:F2}%): initDrift={2:F2} m, wait={3:F1}s, maxWaitDrift={4:F2} m, maxWaitSpeed={5:F1} km/h, hbInit={6}->{7}->{8}, hbRestart={9}->{10}->{11}, thrWithHb={12}/{13}, movedWithHb={14}/{15}, peak1={16:F1} km/h, peak2={17:F1} km/h (limit {18:F0}, cap 35), overshoot1={19:F1} m [#135], overshoot2={20:F1} m [#135], refused={21}, derailed={22}",
+                slope.Name, midGrade * 100, maxInitDrift, waitSeconds, maxWaitDrift, maxWaitSpeed * 3.6f,
+                hbInitial, hbDuringInitCharge, hbAtDepart1, hbAtRestart, maxHbDuringRestart, endHb2,
+                throttleWithHb1, throttleWithHb2, movedWithHb1, movedWithHb2,
+                peakSpeed1 * 3.6f, peakSpeed2 * 3.6f, limitKmh, overshoot1, overshoot2, refusedHeld2, derailed);
+            Check(name, ok, detail);
+
+            s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        /// <summary>
+        /// Sets up a consist standing still on a downgrade with hand brakes OFF (hb=0), held purely by
+        /// a full-service automatic application with auxiliary reservoirs drained to ~3.5 bar, then gives
+        /// one downhill order. Verifies either that the engineer sets hand brakes before releasing air
+        /// (0->N->0) on a steep grade, or holds on the independent alone (0->0->0) on a light cut/grade.
+        /// Stopping accuracy is recorded for #135 and not judged here.
+        /// </summary>
+        private static IEnumerator RunDownhillPreparedRestartTest(World world, string name, Slope slope, int loadedHoppers, int emptyHoppers, double limitKmh, double runMeters, int expectedMinHb)
+        {
+            var expectHandbrakes = expectedMinHb > 0;
+            if (slope == null)
+            {
+                Fail(name, "no suitable Climbs() grade");
+                yield break;
+            }
+            var totalWagons = loadedHoppers + emptyHoppers;
+            yield return BuildTrain(world, slope, new[] { "LocoS282A", "LocoS282B" }, hoppers: loadedHoppers, fromLowEnd: false, level: false, emptyHoppers: emptyHoppers, downhill: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < 2 + totalWagons)
+            {
+                Fail(name, $"couldn't spawn S282 + {totalWagons} cars on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            s.Stop(secure: false);
+            var savedMaxSpeed = s.Engineer.Settings.MaxSpeed;
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var rearCar = freightCars.Count > 0 ? freightCars[freightCars.Count - 1] : null;
+            var ov = loco.SimController?.controlsOverrider;
+
+            // Step 1: charge reservoirs while spawn hand brakes hold the train.
+            ov?.Brake?.Set(0f);
+            ov?.IndependentBrake?.Set(1f);
+            for (var t = 0f; t < 140f; t += 0.5f)
+            {
+                yield return new WaitForSeconds(0.5f);
+                var minAux = float.MaxValue;
+                var maxCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                {
+                    var a = BrakesMod.AuxiliaryPressure(freightCars[i]);
+                    if (!float.IsNaN(a) && a < minAux) minAux = a;
+                    maxCyl = Mathf.Max(maxCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                }
+                if (minAux >= 4.70f && maxCyl < 0.25f)
+                    break;
+            }
+
+            // Step 2: apply full service (H-6 service notch 0.67, not emergency) until reservoirs equalize
+            // around ~3.5 bar and car cylinders hold solidly, then lap both valves.
+            ov?.Brake?.Set(0.67f);
+            ov?.IndependentBrake?.Set(1f);
+            for (var t = 0f; t < 45f; t += 0.5f)
+            {
+                yield return new WaitForSeconds(0.5f);
+                var rearAuxCheck = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+                var minCylCheck = float.MaxValue;
+                for (var i = 0; i < freightCars.Count; i++)
+                    minCylCheck = Mathf.Min(minCylCheck, BrakesMod.CylinderPressure(freightCars[i]));
+                if (t >= 12f && !float.IsNaN(rearAuxCheck) && rearAuxCheck <= 3.70f && minCylCheck >= 2.8f)
+                    break;
+            }
+            ov?.Brake?.Set(0.33f);
+            ov?.IndependentBrake?.Set(0.50f);
+            yield return new WaitForSeconds(1.0f);
+
+            // Step 3: release all hand brakes and verify the train stands still with hb=0 on automatic air.
+            foreach (var c in cars)
+                c.brakeSystem?.SetHandbrakePosition(0f);
+            var setupPos = Abs(loco);
+            var setupDrift = 0f;
+            var setupMaxV = 0f;
+            for (var i = 0; i < 6; i++)
+            {
+                yield return new WaitForSeconds(0.5f);
+                setupDrift = Mathf.Max(setupDrift, Vector3.Distance(Abs(loco), setupPos));
+                setupMaxV = Mathf.Max(setupMaxV, Mathf.Abs(loco.GetForwardSpeed()));
+            }
+
+            var setupState = s.Read();
+            var setupGrade = setupState.LocoFront == ConsistEnd.A ? setupState.RiseTowardA : -setupState.RiseTowardA;
+            var setupDownhill = setupGrade < -0.004;
+            var setupHb = CountHandbrakes(cars);
+            var setupRearAux = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+            var setupMinCarCyl = float.MaxValue;
+            for (var i = 0; i < freightCars.Count; i++)
+                setupMinCarCyl = Mathf.Min(setupMinCarCyl, BrakesMod.CylinderPressure(freightCars[i]));
+            var setupEngCyl = BrakesMod.CylinderPressure(loco);
+            Line(string.Format(CultureInfo.InvariantCulture,
+                "{0} [setup ready]: grade={1:F2}% hb={2} v={3:F1}km/h drift={4:F2}m rearAux={5:F2} minCarCyl={6:F2} engCyl={7:F2} lever={8:F2}",
+                name, setupGrade * 100, setupHb, setupMaxV * 3.6f, setupDrift, setupRearAux, setupMinCarCyl, setupEngCyl, ov?.Brake?.Value ?? 0f));
+
+            var startPos = Abs(loco);
+            var frontPos = setupState.LocoFront == ConsistEnd.A ? setupState.EndA : setupState.EndB;
+            var frontOut = setupState.LocoFront == ConsistEnd.A ? setupState.OutwardA : setupState.OutwardB;
+            var mark = TrackWalker.Advance(world.Network.Graph, frontPos, frontOut, runMeters, world.SelectedBranchFunc, out var goalDir);
+
+            // Step 4: give one downhill order; engineer takes over from standing still with hb=0.
+            var hbAtOrder = CountHandbrakes(cars);
+            s.Engineer.Settings.MaxSpeed = limitKmh / 3.6;
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(mark, WaypointAction.Stop) { Label = "prepared restart mark" });
+
+            var derailed = false;
+            var elapsed = 0f;
+            var waiting = true;
+            var waitSeconds = 0f;
+            var maxWaitDrift = 0f;
+            var maxWaitSpeed = 0f;
+            var maxHbDuringWait = hbAtOrder;
+            var sawSetHb = false;
+            var releasedAirBeforeHb = 0;
+            var hbAtDepart = -1;
+            var throttleWithHb = 0;
+            var movedWithHb = 0;
+            var everFast = false;
+            var sawOffRoute = false;
+            var peakSpeed = 0f;
+            var traceTick = 0;
+            while (elapsed < 480f && !derailed)
+            {
+                var step = elapsed < 3.0f ? 0.1f : 0.5f;
+                yield return new WaitForSeconds(step);
+                elapsed += step;
+                traceTick++;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v > peakSpeed) peakSpeed = v;
+                if (v > 2.0f) everFast = true;
+                var drift = Vector3.Distance(Abs(loco), startPos);
+                var hb = CountHandbrakes(cars);
+                if (hb > maxHbDuringWait) maxHbDuringWait = hb;
+                if (hb > 0) sawSetHb = true;
+                var autoVal = ov?.Brake != null ? ov.Brake.Value : 0f;
+                var indVal = ov?.IndependentBrake != null ? ov.IndependentBrake.Value : 0f;
+                if (expectHandbrakes && !sawSetHb && hb == 0 && autoVal < 0.25f)
+                    releasedAirBeforeHb++;
+                var minAux = float.MaxValue;
+                var maxCarCyl = 0f;
+                for (var i = 0; i < freightCars.Count; i++)
+                {
+                    var a = BrakesMod.AuxiliaryPressure(freightCars[i]);
+                    if (!float.IsNaN(a) && a < minAux) minAux = a;
+                    maxCarCyl = Mathf.Max(maxCarCyl, BrakesMod.CylinderPressure(freightCars[i]));
+                }
+                var rearAux = rearCar != null ? BrakesMod.AuxiliaryPressure(rearCar) : float.NaN;
+                var locoPipe = loco.brakeSystem != null ? loco.brakeSystem.brakePipePressure : float.NaN;
+                var rearPipe = rearCar?.brakeSystem != null ? rearCar.brakeSystem.brakePipePressure : float.NaN;
+                var engCyl = BrakesMod.CylinderPressure(loco);
+                var status = s.Engineer.Status ?? "";
+                var isAirWait = IsAirWaitStatus(status);
+                if (hb > 0 && s.Controls.Throttle > 0.02f) throttleWithHb++;
+                if (hb > 0 && v > 0.50f) movedWithHb++;
+                if (status.StartsWith("Off the route", StringComparison.Ordinal) || status.StartsWith("Past the waypoint", StringComparison.Ordinal))
+                    sawOffRoute = true;
+
+                if (waiting)
+                {
+                    if (isAirWait || (setupDownhill && minAux < 4.6f && BrakesMod.Active) || hb > 0)
+                    {
+                        waitSeconds += step;
+                        if (drift > maxWaitDrift) maxWaitDrift = drift;
+                        if (v > maxWaitSpeed) maxWaitSpeed = v;
+                    }
+                    else
+                    {
+                        waiting = false;
+                        hbAtDepart = hb;
+                    }
+                }
+
+                var logLine = elapsed <= 3.1f
+                    || (waiting && (v > 0.15f || drift > 0.5f || traceTick % 4 == 0))
+                    || (!waiting && traceTick % 6 == 0);
+                if (logLine)
+                {
+                    Line(string.Format(CultureInfo.InvariantCulture,
+                        "prepared trace ({0}): t={1:F1}s v={2:F1} drift={3:F2}m thr={4:F2} lever={5:F2} ind={6:F2} pipe={7:F2}(rear={8:F2}) aux={9:F2}(rear={10:F2}) carCyl={11:F2} engCyl={12:F2} hb={13} [{14}]",
+                        expectedMinHb >= 8 ? "steep-10c" : expectedMinHb > 0 ? "steep-2c" : "ind-2c", elapsed, v * 3.6f, drift, s.Controls.Throttle,
+                        autoVal, indVal, locoPipe, rearPipe, minAux < 100f ? minAux : float.NaN, rearAux,
+                        maxCarCyl, engCyl, hb, status));
+                }
+
+                foreach (var c in cars)
+                    if (c == null || c.derailed) derailed = true;
+                if (derailed) break;
+                if (s.Engineer.Queue.Count == 0 && v < 0.1f) break;
+                if ((sawOffRoute && v < 0.20f) || (!waiting && everFast && v < 0.10f))
+                    break;
+            }
+            if (s.Engineer.Queue.Count > 0)
+            {
+                s.Engineer.ClearQueue();
+                for (var settle = 0; settle < 20 && Mathf.Abs(loco.GetForwardSpeed()) >= 0.1f; settle++)
+                    yield return new WaitForSeconds(0.5f);
+            }
+            yield return new WaitForSeconds(1.5f);
+
+            var endState = s.Read();
+            var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
+            var overshoot = endFront.Track == mark.Track
+                ? (endFront.Offset - mark.Offset) * (int)goalDir
+                : Vector3.Distance(Abs(loco), startPos) - runMeters;
+            var endHb = CountHandbrakes(cars);
+            var departedAndStopped = !derailed && !waiting && everFast && Mathf.Abs(loco.GetForwardSpeed()) < 0.3f;
+
+            var setupOk = setupHb == 0
+                && setupMaxV < 0.1f
+                && setupDrift < 0.2f
+                && !float.IsNaN(setupRearAux) && setupRearAux <= 3.85f
+                && setupMinCarCyl >= 2.5f
+                && (expectHandbrakes ? setupGrade <= -0.020 : (setupGrade <= -0.005 && setupGrade >= -0.015));
+            var hbOk = expectHandbrakes
+                ? (hbAtOrder == 0 && maxHbDuringWait >= expectedMinHb && releasedAirBeforeHb == 0 && hbAtDepart == 0 && endHb == 0)
+                : (hbAtOrder == 0 && maxHbDuringWait == 0 && waitSeconds >= 5.0f && hbAtDepart == 0 && endHb == 0);
+            var ok = setupOk
+                && hbOk
+                && departedAndStopped
+                && maxWaitDrift < 1.0f
+                && throttleWithHb == 0
+                && movedWithHb == 0
+                && peakSpeed * 3.6 <= 35.0;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0} (setup grade={1:F2}%, hb={2}, v={3:F1}, rearAux={4:F2}): hb={5}->{6}->{7} (end={8}, airBeforeHb={9}), wait={10:F1}s, maxWaitDrift={11:F2} m, maxWaitSpeed={12:F1} km/h, thrWithHb={13}, movedWithHb={14}, peak={15:F1} km/h (limit {16:F0}, cap 35), overshoot={17:F1} m [#135], derailed={18}",
+                slope.Name, setupGrade * 100, setupHb, setupMaxV * 3.6f, setupRearAux,
+                hbAtOrder, maxHbDuringWait, hbAtDepart, endHb, releasedAirBeforeHb,
+                waitSeconds, maxWaitDrift, maxWaitSpeed * 3.6f, throttleWithHb, movedWithHb,
+                peakSpeed * 3.6f, limitKmh, overshoot, derailed);
+            Check(name, ok, detail);
+
+            s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator RunDownhillShutCockTest(World world, string name, Slope slope, int carsCount, double limitKmh)
+        {
+            if (slope == null)
+            {
+                Fail(name, "no suitable Climbs() grade");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, new[] { "LocoS282A", "LocoS282B" }, hoppers: carsCount, fromLowEnd: false, level: false, downhill: true);
+            var cars = builtCars;
+            if (cars == null || cars.Count < 2 + carsCount)
+            {
+                Fail(name, $"couldn't spawn S282 + {carsCount} cars on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.FirstOrDefault(c => c != null && c.IsLoco);
+            if (loco == null)
+            {
+                Fail(name, "no loco in spawned consist");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var s = Host.SessionFor(loco, true);
+            var savedMaxSpeed = s.Engineer.Settings.MaxSpeed;
+            for (var w = 0; w < 25 && s.Steam != null && s.Steam.Pressure < 7f; w++)
+                yield return new WaitForSeconds(1f);
+
+            // Shut the angle cock midway down the train (behind the 5th freight car) so the rear cars
+            // are cut in (not isolated at their distributor) yet cannot charge from the brake pipe.
+            var freightCars = cars.Where(c => !Session.IsPower(c)).ToList();
+            var midCar = freightCars[freightCars.Count / 2];
+            var nextCar = freightCars[freightCars.Count / 2 + 1];
+            var closedCocks = 0;
+            foreach (var c in new[] { midCar.frontCoupler, midCar.rearCoupler })
+            {
+                if (c != null && c.IsCoupled() && c.coupledTo.train == nextCar)
+                {
+                    c.IsCockOpen = false;
+                    c.coupledTo.IsCockOpen = false;
+                    closedCocks += 2;
+                }
+            }
+            var rearCar = freightCars[freightCars.Count - 1];
+            var startPos = Abs(loco);
+            var startState = s.Read();
+            var frontPos = startState.LocoFront == ConsistEnd.A ? startState.EndA : startState.EndB;
+            var frontOut = startState.LocoFront == ConsistEnd.A ? startState.OutwardA : startState.OutwardB;
+            var goalPos = TrackWalker.Advance(world.Network.Graph, frontPos, frontOut, 400.0, world.SelectedBranchFunc, out _);
+
+            s.Engineer.Settings.MaxSpeed = limitKmh / 3.6;
+            s.Engineer.SetWaypoints();
+            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "shut-cock mark" });
+
+            var maxDrift = 0f;
+            var maxSpeed = 0f;
+            var elapsed = 0f;
+            var noteAt = -1f;
+            var throttleWithHb = 0;
+            while (elapsed < 150f)
+            {
+                yield return new WaitForSeconds(5f);
+                elapsed += 5f;
+                var v = Mathf.Abs(loco.GetForwardSpeed());
+                var drift = Vector3.Distance(Abs(loco), startPos);
+                if (v > maxSpeed) maxSpeed = v;
+                if (drift > maxDrift) maxDrift = drift;
+                if (noteAt < 0 && !string.IsNullOrEmpty(s.LastNote))
+                    noteAt = elapsed;
+                var locoPipe = loco.brakeSystem != null ? loco.brakeSystem.brakePipePressure : float.NaN;
+                var rearPipe = rearCar.brakeSystem != null ? rearCar.brakeSystem.brakePipePressure : float.NaN;
+                var frontAux = BrakesMod.AuxiliaryPressure(freightCars[0]);
+                var rearAux = BrakesMod.AuxiliaryPressure(rearCar);
+                var hb = CountHandbrakes(cars);
+                if (hb > 0 && s.Controls.Throttle > 0.02f) throttleWithHb++;
+                Line(string.Format(CultureInfo.InvariantCulture,
+                    "shut-cock trace: t={0:F0}s v={1:F1} drift={2:F2}m pipe={3:F2}(rear={4:F2}) auxFront={5:F2} auxRear={6:F2} hb={7} [{8}]",
+                    elapsed, v * 3.6f, drift, locoPipe, rearPipe, frontAux, rearAux, hb, s.Engineer.Status));
+            }
+
+            var endRearAux = BrakesMod.AuxiliaryPressure(rearCar);
+            var endFrontAux = BrakesMod.AuxiliaryPressure(freightCars[0]);
+            var endHb = CountHandbrakes(cars);
+            // With a shut angle cock, rear car never charges: train must stay held (< 1 m drift, handbrakes on,
+            // no throttle taken) and raise a note within a couple of minutes.
+            var ok = closedCocks == 2 && maxDrift < 1.0f && endHb > 0 && throttleWithHb == 0 && endRearAux < 0.5f && !string.IsNullOrEmpty(s.LastNote) && noteAt <= 135f;
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0}: closedCocks={1}, after 150s auxFront={2:F2} bar, auxRear={3:F2} bar, maxDrift={4:F2} m, maxSpeed={5:F1} km/h, hb={6}, thrWithHb={7}, noteAt={8:F0}s, status=\"{9}\", note=\"{10}\"",
+                slope.Name, closedCocks, endFrontAux, endRearAux, maxDrift, maxSpeed * 3.6f, endHb, throttleWithHb, noteAt, s.Engineer.Status, s.LastNote ?? "");
+            Check(name, ok, detail);
+
+            s.Engineer.Settings.MaxSpeed = savedMaxSpeed;
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(2f);
             yield return ClearSpawned(cars);
         }
     }

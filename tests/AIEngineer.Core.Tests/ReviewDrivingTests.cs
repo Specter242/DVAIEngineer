@@ -218,11 +218,14 @@ public class ReviewDrivingTests
         var eased = output.Throttle;
         Assert.True(eased < opened - 0.5, $"throttle {eased:F2} from {opened:F2}");
         Assert.True(output.Sand);
-        // They bite: no more throttle for a moment, the sand still running; then up again, gently.
-        for (var i = 0; i < 10; i++)
+        // They bite: no more throttle for a moment, the sand still running briefly; then off, and throttle up again gently.
+        for (var i = 0; i < 8; i++)
             output = controller.Update(new ControlInput { Speed = 0.3, Target = 5, ToStop = 500, Dt = 0.2 }, caps);
-        Assert.True(output.Throttle <= eased + 1e-9, $"throttle {output.Throttle:F2} two seconds after a slip at {eased:F2}");
+        Assert.True(output.Throttle <= eased + 1e-9, $"throttle {output.Throttle:F2} after a slip at {eased:F2}");
         Assert.True(output.Sand);
+        for (var i = 0; i < 4; i++)
+            output = controller.Update(new ControlInput { Speed = 0.3, Target = 5, ToStop = 500, Dt = 0.2 }, caps);
+        Assert.False(output.Sand);
         for (var i = 0; i < 60; i++)
             output = controller.Update(new ControlInput { Speed = 0.5, Target = 5, ToStop = 500, Dt = 0.2 }, caps);
         Assert.True(output.Throttle > eased + 0.3, $"throttle {output.Throttle:F2} twelve seconds on");

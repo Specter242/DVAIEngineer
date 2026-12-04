@@ -810,7 +810,7 @@ namespace AIEngineer.UI.Tablet
                     return;
                 }
             }
-            var tp = page.TrackAt(px, py, radius);
+            var tp = page.TrackAt(px, py, radius, out var trackDist);
             if (tp.HasValue)
             {
                 var car = CarAt(tp.Value);
@@ -820,8 +820,9 @@ namespace AIEngineer.UI.Tablet
                     return;
                 }
             }
-            var capsule = page.CapsuleAt(px, py, radius);
-            if (capsule != null && page.Station != null && book.Find(page.Station)?.Find(capsule) != null)
+            var capsule = page.CapsuleAt(px, py, radius, out var capsuleDist);
+            if (capsule != null && (!tp.HasValue || capsuleDist < trackDist)
+                && page.Station != null && book.Find(page.Station)?.Find(capsule) != null)
             {
                 Nav(book, PageRef.OfYard(page.Station, capsule), world);
                 return;
@@ -1020,8 +1021,7 @@ namespace AIEngineer.UI.Tablet
             {
                 list.Add(new Verb { Label = "Give orders to it", Do = () => TabletUi.Choose(loco) });
                 var lead = TabletUi.LeadOf(PlayerManager.Car);
-                if (lead != null && lead != loco && lead.trainset != null && lead.trainset == loco.trainset && DV.ThingTypes.CarTypes.IsSteamLocomotive(loco.carLivery)
-                    && (s == null || s.Helper == null))
+                if ((s == null || s.Helper == null) && Session.CanOfferHelper(loco, lead))
                 {
                     list.Add(new Verb
                     {

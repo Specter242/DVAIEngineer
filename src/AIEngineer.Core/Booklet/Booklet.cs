@@ -192,7 +192,10 @@ namespace AIEngineer.Core.Booklet
         }
 
         /// <summary>The track position drawn nearest a page point (y down), within <paramref name="radius"/> page units; null if none.</summary>
-        public TrackPosition? TrackAt(double x, double y, double radius)
+        public TrackPosition? TrackAt(double x, double y, double radius) => TrackAt(x, y, radius, out _);
+
+        /// <summary>The track position drawn nearest a page point (y down), within <paramref name="radius"/> page units, and its distance; null if none.</summary>
+        public TrackPosition? TrackAt(double x, double y, double radius, out double distance)
         {
             BookletRun best = null;
             double bestAlong = 0, bestDistance = radius;
@@ -200,14 +203,15 @@ namespace AIEngineer.Core.Booklet
             {
                 if (!r.Matched || r.IsCapsule)
                     continue;
-                var (along, distance) = r.Drawn.Nearest(x, -y);
-                if (distance <= bestDistance)
+                var (along, d) = r.Drawn.Nearest(x, -y);
+                if (d <= bestDistance)
                 {
                     best = r;
                     bestAlong = along;
-                    bestDistance = distance;
+                    bestDistance = d;
                 }
             }
+            distance = best != null ? bestDistance : double.MaxValue;
             return best?.PositionAt(bestAlong);
         }
 
@@ -229,7 +233,10 @@ namespace AIEngineer.Core.Booklet
         }
 
         /// <summary>The yard whose capsule is drawn nearest a page point (y down), within <paramref name="radius"/>; null if none.</summary>
-        public string CapsuleAt(double x, double y, double radius)
+        public string CapsuleAt(double x, double y, double radius) => CapsuleAt(x, y, radius, out _);
+
+        /// <summary>The yard whose capsule is drawn nearest a page point (y down), within <paramref name="radius"/>, and its distance; null if none.</summary>
+        public string CapsuleAt(double x, double y, double radius, out double distance)
         {
             string best = null;
             var bestDistance = radius;
@@ -244,6 +251,7 @@ namespace AIEngineer.Core.Booklet
                     bestDistance = d;
                 }
             }
+            distance = best != null ? bestDistance : double.MaxValue;
             return best;
         }
 
@@ -728,26 +736,164 @@ namespace AIEngineer.Core.Booklet
                 var path = PathOf(run, graph, byName, JunctionOf, SideOf, Toward, src);
                 if (path.Length > 0)
                     stats.Matched++;
-                var matched = new BookletRun(run, path);
-                runs.Add(matched);
-                // A track's number badge names the track: the run's tracks should include it.
-                if (matched.Matched && run.Capsule == null && !src.IsRoute)
+                if (run.Capsule != null)
                 {
-                    foreach (var b in run.Badges)
-                    {
-                        if (b.Kind == null || string.IsNullOrEmpty(b.Text)
-                            || !int.TryParse(b.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var want))
-                            continue;
-                        stats.BadgesChecked++;
-                        var named = path.Any(p => YardTrackName.TryParse(nameOf(p.Track), out var yn) && yn.Number == want && yn.Kind == b.Kind);
-                        if (named)
-                            stats.BadgesAgree++;
-                        else if (stats.Problems.Count < 200)
-                            stats.Problems.Add($"{src.Name} badge {b}: run's tracks are {string.Join(", ", path.Select(p => nameOf(p.Track)))}");
-                    }
+                    AddCapsuleRuns(runs, run, path, nameOf, src, stats);
+                }
+                else
+                {
+                    var matched = new BookletRun(run, path);
+                    runs.Add(matched);
+                    CheckBadges(matched, nameOf, src, stats);
                 }
             }
             return new BookletPage(src, schematic, runs.ToArray(), sides);
+        }
+
+        private static void CheckBadges(BookletRun matched, Func<int, string> nameOf, SchematicSource src, MatchStats stats)
+        {
+            // A track's number badge names the track: the run's tracks should include it.
+            if (!matched.Matched || matched.IsCapsule || src.IsRoute)
+                return;
+            foreach (var b in matched.Drawn.Badges)
+            {
+                if (b.Kind == null || string.IsNullOrEmpty(b.Text)
+                    || !int.TryParse(b.Text, NumberStyles.None, CultureInfo.InvariantCulture, out var want))
+                    continue;
+                stats.BadgesChecked++;
+                var named = matched.Path.Any(p => YardTrackName.TryParse(nameOf(p.Track), out var yn) && yn.Number == want && yn.Kind == b.Kind);
+                if (named)
+                    stats.BadgesAgree++;
+                else if (stats.Problems.Count < 200)
+                    stats.Problems.Add($"{src.Name} badge {b}: run's tracks are {string.Join(", ", matched.Path.Select(p => nameOf(p.Track)))}");
+            }
+        }
+
+        private static bool IsCapsuleYardTrack(string name, string capsuleYard)
+        {
+            if (string.IsNullOrEmpty(name) || !name.StartsWith("[Y]_", StringComparison.Ordinal))
+                return false;
+            // A named track of another yard (e.g. an overview's A-03-L attached to a yard capsule's loop) stays outside the capsule.
+            if (YardTrackName.TryParse(name, out var yn))
+                return string.Equals(yn.Yard, capsuleYard, StringComparison.Ordinal);
+            // Unnamed yard ladder/bypass tracks ([Y]_[Station]_[--], [Y]_[CMS]_[P1]) belong to the capsule's yard.
+            return true;
+        }
+
+        private static bool IsSwitchTrack(string name) =>
+            !string.IsNullOrEmpty(name) && name.StartsWith("[track ", StringComparison.Ordinal);
+
+        private static RunTrack[] SlicePath(RunTrack[] path, int from, int toExclusive)
+        {
+            var count = toExclusive - from;
+            if (count <= 0)
+                return new RunTrack[0];
+            var result = new RunTrack[count];
+            var start = 0.0;
+            for (var i = 0; i < count; i++)
+            {
+                var t = path[from + i];
+                result[i] = new RunTrack(t.Track, t.Entered, start, t.Length);
+                start += t.Length;
+            }
+            return result;
+        }
+
+        /// <summary>
+        /// Splits a run that passes through an overview's yard capsule into the
+        /// capsule itself (covering only its yard tiles so clicks elsewhere never
+        /// open the yard) and up to two plain track runs for any leads or loops
+        /// drawn before and after it.
+        /// </summary>
+        private static void AddCapsuleRuns(List<BookletRun> runs, SchematicRun run, RunTrack[] path,
+                                           Func<int, string> nameOf, SchematicSource src, MatchStats stats)
+        {
+            var capFrom = Math.Max(0, Math.Min(run.Length, run.CapsuleFrom));
+            var capTo = Math.Max(capFrom, Math.Min(run.Length, run.CapsuleTo));
+            var hasPreDrawn = capFrom > 1e-3;
+            var hasPostDrawn = run.Length - capTo > 1e-3;
+
+            RunTrack[] prePath = new RunTrack[0], capPath = new RunTrack[0], postPath = new RunTrack[0];
+            if (path.Length > 0)
+            {
+                int firstYard = -1, lastYard = -1;
+                for (var i = 0; i < path.Length; i++)
+                {
+                    if (IsCapsuleYardTrack(nameOf(path[i].Track), run.Capsule))
+                    {
+                        if (firstYard < 0)
+                            firstYard = i;
+                        lastYard = i;
+                    }
+                }
+                if (firstYard >= 0)
+                {
+                    var capStart = firstYard;
+                    var capEnd = lastYard;
+                    if (capStart > 1 && IsSwitchTrack(nameOf(path[capStart - 1].Track)))
+                        capStart--;
+                    if (capEnd < path.Length - 2 && IsSwitchTrack(nameOf(path[capEnd + 1].Track)))
+                        capEnd++;
+                    if (!hasPreDrawn)
+                        capStart = 0;
+                    if (!hasPostDrawn)
+                        capEnd = path.Length - 1;
+                    prePath = SlicePath(path, 0, capStart);
+                    capPath = SlicePath(path, capStart, capEnd + 1);
+                    postPath = SlicePath(path, capEnd + 1, path.Length);
+                }
+                else if (run.Start.Kind == RunEndKind.Switch && run.End.Kind != RunEndKind.Switch && hasPreDrawn)
+                {
+                    prePath = path;
+                }
+                else if (run.End.Kind == RunEndKind.Switch && run.Start.Kind != RunEndKind.Switch && hasPostDrawn)
+                {
+                    postPath = path;
+                }
+                else
+                {
+                    capPath = path;
+                }
+            }
+
+            List<SchematicBadge> preBadges = new List<SchematicBadge>(), capBadges = new List<SchematicBadge>(), postBadges = new List<SchematicBadge>();
+            List<double> preAlongs = new List<double>(), capAlongs = new List<double>(), postAlongs = new List<double>();
+            for (var i = 0; i < run.Badges.Count; i++)
+            {
+                var a = run.BadgeAlong(i);
+                var b = run.Badges[i];
+                if (hasPreDrawn && a < capFrom - 1e-3)
+                {
+                    preBadges.Add(b);
+                    preAlongs.Add(a);
+                }
+                else if (hasPostDrawn && a > capTo + 1e-3)
+                {
+                    postBadges.Add(b);
+                    postAlongs.Add(a - capTo);
+                }
+                else
+                {
+                    capBadges.Add(b);
+                    capAlongs.Add(a - capFrom);
+                }
+            }
+
+            if (hasPreDrawn && prePath.Length > 0)
+            {
+                var pre = new BookletRun(run.Slice(0, capFrom, run.Start, new RunEnd(RunEndKind.Open), null, preBadges, preAlongs.ToArray()), prePath);
+                runs.Add(pre);
+                CheckBadges(pre, nameOf, src, stats);
+            }
+            var capStartEnd = hasPreDrawn ? new RunEnd(RunEndKind.Open) : run.Start;
+            var capEndEnd = hasPostDrawn ? new RunEnd(RunEndKind.Open) : run.End;
+            runs.Add(new BookletRun(run.Slice(capFrom, capTo, capStartEnd, capEndEnd, run.Capsule, capBadges, capAlongs.ToArray()), capPath));
+            if (hasPostDrawn && postPath.Length > 0)
+            {
+                var post = new BookletRun(run.Slice(capTo, run.Length, new RunEnd(RunEndKind.Open), run.End, null, postBadges, postAlongs.ToArray()), postPath);
+                runs.Add(post);
+                CheckBadges(post, nameOf, src, stats);
+            }
         }
 
         private static RunTrack[] PathOf(SchematicRun run, TrackGraph graph, Dictionary<string, int> byName, Func<int, int> junctionOf,

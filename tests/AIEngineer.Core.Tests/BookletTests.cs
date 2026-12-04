@@ -340,6 +340,113 @@ public class BookletTests
     }
 
     [Fact]
+    public void ClickingOutsideACapsulePicksTheAttachedTrackNotTheYard()
+    {
+        // Overview modeled after CME-A: a switch leads into yard C's capsule, which exits directly
+        // into an overview loop track A3L (no switch between C and A3L) that loops back to the second
+        // switch, running parallel 50 units below the capsule.
+        var b = new TrackGraphBuilder();
+        var names = new List<string>();
+        int Add(string name, double len, MapPoint s, MapPoint e) { names.Add(name); return b.AddTrack(len, s, e); }
+
+        var west = Add("West", 200, new MapPoint(-300, 0), new MapPoint(-150, 0));
+        var east = Add("East", 200, new MapPoint(150, 0), new MapPoint(300, 0));
+        var t1 = Add("[track through] 1", 24, new MapPoint(-150, 0), new MapPoint(-126, 0));
+        var main = Add("Main", 252, new MapPoint(-126, 0), new MapPoint(126, 0));
+        var t2 = Add("[track through] 2", 24, new MapPoint(126, 0), new MapPoint(150, 0));
+        b.Join(t1, TrackEnd.End, main, TrackEnd.Start);
+        b.Join(main, TrackEnd.End, t2, TrackEnd.Start);
+
+        var d1 = Add("[track diverging] 1", 24, new MapPoint(-150, 0), new MapPoint(-126, 20));
+        var lead = Add("[#] Road 14", 150, new MapPoint(-126, 20), new MapPoint(-50, 50));
+        var cIn = Add("[track diverging] cIn", 24, new MapPoint(-50, 50), new MapPoint(-26, 50));
+        var cTrack = Add("[Y]_[TS]_[C-01-S]", 250, new MapPoint(-26, 50), new MapPoint(124, 50));
+        var cOut = Add("[track through] cOut", 24, new MapPoint(124, 50), new MapPoint(148, 50));
+        var a3l = Add("[Y]_[TS]_[A-03-L]", 900, new MapPoint(148, 50), new MapPoint(174, 20));
+        var d2 = Add("[track diverging] 2", 24, new MapPoint(174, 20), new MapPoint(150, 0));
+        b.Join(d1, TrackEnd.End, lead, TrackEnd.Start);
+        b.Join(lead, TrackEnd.End, cIn, TrackEnd.Start);
+        b.Join(cIn, TrackEnd.End, cTrack, TrackEnd.Start);
+        b.Join(cTrack, TrackEnd.End, cOut, TrackEnd.Start);
+        b.Join(cOut, TrackEnd.End, a3l, TrackEnd.Start);
+        b.Join(a3l, TrackEnd.End, d2, TrackEnd.Start);
+
+        b.AddJunction(west, TrackEnd.End, new[] { (t1, TrackEnd.Start), (d1, TrackEnd.Start) }, new MapPoint(-150, 0));
+        b.AddJunction(east, TrackEnd.Start, new[] { (t2, TrackEnd.End), (d2, TrackEnd.End) }, new MapPoint(150, 0));
+        var graph = b.Build();
+
+        // Main line along y = 0 from x = -250 to x = 250; diverging branch goes up to y = 50:
+        // lead (-150,50 -> -100,50), capsule C (-50..100, y=50 with badge C at (0,50)),
+        // then A3L straight east to (250,50) with badge 3L at (200,50), down to (250,-50), west to (150,-50), up to switch 1 at (150,0).
+        var tiles = new List<SchematicTile>
+        {
+            T("SM-TracksExit", -250, 0, 90), T("SM-TracksStraight", -200, 0, 90),
+            T("SM-TracksSwitchDivergingL", -150, 0, 270),
+            T("SM-TracksStraight", -100, 0, 90), T("SM-TracksStraight", -50, 0, 90), T("SM-TracksStraight", 0, 0, 90),
+            T("SM-TracksStraight", 50, 0, 90), T("SM-TracksStraight", 100, 0, 90),
+            T("SM-TracksSwitchDivergingL", 150, 0, 90),
+            T("SM-TracksStraight", 200, 0, 90), T("SM-TracksExit", 250, 0, 270),
+
+            // Lead into capsule C
+            T("SM-TracksDiagonal", -150, 50, 0), T("SM-TracksStraight", -100, 50, 90),
+            // Capsule C: x = -50..100, y = 50 (badge C at (0, 50))
+            T("SM-TracksYardFreightEnd", -50, 50, 270),
+            T("SM-TracksYardFreightLoop", 50, 50, 90),
+            T("SM-TracksYardFreightEnd", 100, 50, 90),
+            // A3L loop attached directly after capsule C (badge 3L at (200, 50))
+            T("SM-TracksStraight", 150, 50, 90),
+            T("SM-TracksDiagonal", 250, 50, 270),
+            T("SM-TracksStraight", 250, 0, 0), // crosses exit? keep clear by routing at x = 300:
+        };
+        // Route A3L cleanly around x = 300, y = 50 -> -50 -> switch 1 (150, 0) without touching the exit at (250, 0).
+        tiles.RemoveRange(tiles.Count - 2, 2);
+        tiles.Add(T("SM-TracksStraight", 250, 50, 90));
+        tiles.Add(T("SM-TracksDiagonal", 300, 50, 270));
+        tiles.Add(T("SM-TracksStraight", 300, 0, 0));
+        tiles.Add(T("SM-TracksDiagonal", 300, -50, 180));
+        tiles.Add(T("SM-TracksStraight", 250, -50, 90));
+        tiles.Add(T("SM-TracksStraight", 200, -50, 90));
+        tiles.Add(T("SM-TracksDiagonal", 150, -50, 90));
+
+        var src = new SchematicSource("[TS-A]", "TS", "Test Station", "A", "OVERVIEW", null, false, tiles,
+            new[] { new SchematicBadge(0, 50, "C", null, null), new SchematicBadge(200, 50, "3", "L", null) },
+            new[] { new SchematicSwitch(-150, 0, 0), new SchematicSwitch(150, 0, 1) });
+
+        var book = Booklet.Booklet.Build(new[] { src }, graph, t => names[t]);
+        var page = book.Page(PageRef.Overview("TS"))!;
+
+        Assert.Equal(1, book.Stats.BadgesChecked);
+        Assert.Equal(1, book.Stats.BadgesAgree);
+        Assert.True(page.Shows(a3l));
+        Assert.False(page.Shows(cTrack));
+
+        // Clicking on capsule C opens C and doesn't pick a track.
+        Assert.Equal("C", page.CapsuleAt(0, -50, 20));
+        Assert.Null(page.TrackAt(0, -50, 20));
+
+        // Clicking along A3L (page y down: y=-50 on top, y=+50 on bottom) never opens C and picks A3L at distinct offsets.
+        var clicks = new[] { (200.0, -50.0), (300.0, 0.0), (225.0, 50.0) };
+        var offsets = new List<double>();
+        foreach (var (x, y) in clicks)
+        {
+            Assert.Null(page.CapsuleAt(x, y, 25));
+            var hit = page.TrackAt(x, y, 25);
+            Assert.True(hit.HasValue, $"no track hit at ({x}, {y})");
+            Assert.Equal(a3l, hit!.Value.Track);
+            offsets.Add(hit.Value.Offset);
+        }
+        Assert.True(offsets[0] < offsets[1] && offsets[1] < offsets[2], $"expected increasing offsets along A3L, got {string.Join(", ", offsets)}");
+
+        // Clicking on the parallel main line (y = 0) with a wide radius that reaches capsule C (y = -50) still puts the track closer than the capsule.
+        var mainHit = page.TrackAt(0, -10, 60, out var trackDist);
+        var capHit = page.CapsuleAt(0, -10, 60, out var capDist);
+        Assert.True(mainHit.HasValue);
+        Assert.Equal(main, mainHit!.Value.Track);
+        Assert.Equal("C", capHit);
+        Assert.True(trackDist < capDist);
+    }
+
+    [Fact]
     public void TheTabsComeNineAtATimeInChapterOrder()
     {
         var codes = new[] { "CME", "CMS", "CP", "CS", "CW", "FF", "FM", "FRC", "FRS", "GF", "HB", "IME", "IMW", "MB", "MF", "OR", "OWC", "OWN", "SM", "SW" };
@@ -378,7 +485,7 @@ public class BookletTests
             output.WriteLine("  " + p);
         foreach (var page in book.Pages)
         {
-            var unmatched = page.Runs.Where(r => !r.Matched).ToList();
+            var unmatched = page.Runs.Where(r => !r.Matched && !r.IsCapsule).ToList();
             if (unmatched.Count > 0)
                 output.WriteLine($"{page}: {unmatched.Count} of {page.Runs.Count} runs unmatched: {string.Join("; ", unmatched.Take(4).Select(r => r.Drawn))}");
         }
@@ -411,7 +518,43 @@ public class BookletTests
         // All but a page's odd decoration matched; every badge names a track its run has; no page drawn mirrored.
         Assert.True(book.Stats.Matched >= book.Stats.Runs * 0.99, book.Stats.ToString());
         Assert.Equal(book.Stats.BadgesChecked, book.Stats.BadgesAgree);
+        Assert.True(book.Stats.BadgesChecked >= 220, book.Stats.ToString());
         Assert.Equal(book.Stats.LegsSettled, book.Stats.SideAgrees);
+
+        // Overview tracks attached to yard capsules stay pickable along their length without opening the capsule.
+        var cmeA = book.Page(PageRef.Overview("CME"))!;
+        var cmeA3L = Array.IndexOf(names, "[Y]_[CME]_[A-03-L]");
+        Assert.True(cmeA.Shows(cmeA3L));
+        Assert.Equal("C", cmeA.CapsuleAt(100, -100, 30));
+        Assert.Null(cmeA.TrackAt(100, -100, 30));
+        Assert.Equal("B", cmeA.CapsuleAt(150, 100, 30));
+        Assert.Null(cmeA.TrackAt(150, 100, 30));
+        var cmeClicks = new[] { (300.0, -100.0), (400.0, 50.0), (250.0, 150.0), (0.0, 150.0) };
+        var cmeOffsets = new List<double>();
+        foreach (var (x, y) in cmeClicks)
+        {
+            var hit = cmeA.TrackAt(x, y, 30, out var td);
+            var cap = cmeA.CapsuleAt(x, y, 30, out var cd);
+            Assert.True(hit.HasValue, $"[CME-A] expected A3L at ({x}, {y})");
+            Assert.Equal(cmeA3L, hit!.Value.Track);
+            Assert.True(cap == null || td < cd, $"[CME-A] ({x}, {y}) hit capsule {cap} (cd={cd:F1}) ahead of track (td={td:F1})");
+            cmeOffsets.Add(hit.Value.Offset);
+        }
+        Assert.Equal(cmeClicks.Length, cmeOffsets.Select(o => Math.Round(o, 1)).Distinct().Count());
+
+        var csA = book.Page(PageRef.Overview("CS"))!;
+        var csA3L = Array.IndexOf(names, "[Y]_[CS]_[A-03-L]");
+        Assert.True(csA.Shows(csA3L));
+        Assert.Equal(csA3L, csA.TrackAt(-50, 100, 30)!.Value.Track);
+        Assert.Null(csA.CapsuleAt(-50, 100, 30));
+        Assert.Equal("C", csA.CapsuleAt(150, 100, 30));
+
+        var imeA = book.Page(PageRef.Overview("IME"))!;
+        var imeA1L = Array.IndexOf(names, "[Y]_[IME]_[A-01-L]");
+        Assert.True(imeA.Shows(imeA1L));
+        Assert.Equal(imeA1L, imeA.TrackAt(200, 150, 30)!.Value.Track);
+        Assert.Null(imeA.CapsuleAt(200, 150, 30));
+        Assert.Equal("B", imeA.CapsuleAt(-50, 150, 30));
     }
 
     /// <summary>A page as the tests see it: each run in a color by whether it matched, labeled with its tracks' names.</summary>

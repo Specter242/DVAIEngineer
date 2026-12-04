@@ -244,4 +244,374 @@ namespace AIEngineer.Core.Driving
             return WhistleSignal.Unknown;
         }
     }
+
+    public enum DrivingSignal
+    {
+        /// <summary>Two long (— —): release brakes and proceed forward.</summary>
+        ForwardStart,
+
+        /// <summary>Three short (• • •): backing up.</summary>
+        BackStart,
+
+        /// <summary>Long–long–short–long (— — • —): approaching a road crossing.</summary>
+        Crossing,
+
+        /// <summary>One long (—): approaching a station or yard from the main line.</summary>
+        Station,
+
+        /// <summary>One short (•): stopping.</summary>
+        Stop,
+    }
+
+    /// <summary>
+    /// Sequences blast-and-gap timelines for <see cref="DrivingSignal"/> using
+    /// the same <see cref="WhistleTiming"/> thresholds as <see cref="WhistleReader"/>,
+    /// with zero per-frame or per-signal allocation.
+    /// </summary>
+    public sealed class WhistlePlayer
+    {
+        private const int MaxBlasts = 4;
+        private const double InterruptGap = 0.5;
+
+        private readonly double[] blastStart = new double[MaxBlasts];
+        private readonly double[] blastEnd = new double[MaxBlasts];
+        private int blastCount;
+        private double totalEnd;
+
+        public bool Active { get; private set; }
+
+        public DrivingSignal Current { get; private set; }
+
+        /// <summary>Short description of a signal for logs.</summary>
+        public static string Describe(DrivingSignal signal)
+        {
+            switch (signal)
+            {
+                case DrivingSignal.ForwardStart: return "two long (starting forward)";
+                case DrivingSignal.BackStart: return "three short (backing up)";
+                case DrivingSignal.Crossing: return "long-long-short-long (crossing)";
+                case DrivingSignal.Station: return "one long (approaching station)";
+                case DrivingSignal.Stop: return "one short (stopping)";
+                default: return signal.ToString();
+            }
+        }
+
+        private static int Priority(DrivingSignal signal)
+        {
+            switch (signal)
+            {
+                case DrivingSignal.Crossing: return 4;
+                case DrivingSignal.Stop: return 3;
+                case DrivingSignal.ForwardStart:
+                case DrivingSignal.BackStart: return 2;
+                case DrivingSignal.Station: return 1;
+                default: return 0;
+            }
+        }
+
+        /// <summary>
+        /// Starts <paramref name="signal"/> at <paramref name="now"/> if idle,
+        /// or interrupts a lower-priority signal after a clean silence gap.
+        /// Returns true if the signal was accepted.
+        /// </summary>
+        public bool Play(DrivingSignal signal, double now, WhistleTiming timing)
+        {
+            var start = now;
+            if (Active)
+            {
+                if (Priority(signal) <= Priority(Current))
+                    return false;
+                start = now + InterruptGap;
+            }
+
+            var t = timing.Sane();
+            var shortLen = Math.Max(t.Shortest + 0.15, Math.Min(0.7, t.ShortestLong - 0.25));
+            if (shortLen >= t.ShortestLong)
+                shortLen = Math.Max(0.15, (t.Shortest + t.ShortestLong) * 0.5);
+            var longLen = Math.Max(t.ShortestLong + 0.3, 1.8);
+            var gap = Math.Max(t.Bounce + 0.25, 0.55);
+            if (gap >= t.QuietEnds - 0.2)
+                gap = Math.Max(t.Bounce + 0.05, t.QuietEnds * 0.45);
+
+            blastCount = 0;
+            var cursor = start;
+            switch (signal)
+            {
+                case DrivingSignal.ForwardStart:
+                    AddBlast(ref cursor, longLen, gap);
+                    AddBlast(ref cursor, longLen, 0);
+                    break;
+                case DrivingSignal.BackStart:
+                    AddBlast(ref cursor, shortLen, gap);
+                    AddBlast(ref cursor, shortLen, gap);
+                    AddBlast(ref cursor, shortLen, 0);
+                    break;
+                case DrivingSignal.Crossing:
+                    AddBlast(ref cursor, longLen, gap);
+                    AddBlast(ref cursor, longLen, gap);
+                    AddBlast(ref cursor, shortLen, gap);
+                    AddBlast(ref cursor, Math.Max(longLen, 2.0), 0);
+                    break;
+                case DrivingSignal.Station:
+                    AddBlast(ref cursor, Math.Max(longLen + 0.4, 2.2), 0);
+                    break;
+                case DrivingSignal.Stop:
+                    AddBlast(ref cursor, shortLen, 0);
+                    break;
+                default:
+                    return false;
+            }
+
+            totalEnd = cursor;
+            Current = signal;
+            Active = blastCount > 0;
+            return Active;
+        }
+
+        private void AddBlast(ref double cursor, double length, double gapAfter)
+        {
+            blastStart[blastCount] = cursor;
+            cursor += length;
+            blastEnd[blastCount] = cursor;
+            blastCount++;
+            cursor += gapAfter;
+        }
+
+        /// <summary>
+        /// Evaluates whether the horn/whistle should sound at <paramref name="now"/>.
+        /// Sets <paramref name="finished"/> on the call that completes the sequence.
+        /// </summary>
+        public bool Sample(double now, out bool finished)
+        {
+            finished = false;
+            if (!Active)
+                return false;
+            if (now >= totalEnd)
+            {
+                Active = false;
+                blastCount = 0;
+                finished = true;
+                return false;
+            }
+            for (var i = 0; i < blastCount; i++)
+            {
+                if (now >= blastStart[i] && now < blastEnd[i])
+                    return true;
+            }
+            return false;
+        }
+
+        public void Cancel()
+        {
+            Active = false;
+            blastCount = 0;
+            totalEnd = 0;
+        }
+    }
+
+    /// <summary>Per-tick driving snapshot fed to <see cref="WhistleDirector"/>.</summary>
+    public struct WhistleContext
+    {
+        public double Now;
+        public double Speed;
+        public double TargetSpeed;
+        public double ToStop;
+        public bool Active;
+        public bool MovingForward;
+        public bool Starting;
+        public bool Stopping;
+        public bool OnYardTrack;
+        public string CurrentStation;
+        public bool HasCrossingAhead;
+        public int CrossingId;
+        public double CrossingDistance;
+        public bool HasStationAhead;
+        public string StationAhead;
+        public double StationDistance;
+    }
+
+    /// <summary>
+    /// Decides when a driving AI engineer sounds each <see cref="DrivingSignal"/>
+    /// (run on the engineer's driving tick, zero allocation).
+    /// </summary>
+    public sealed class WhistleDirector
+    {
+        public const double StandSpeed = 0.15;
+        public const double StandSettleSeconds = 0.5;
+        public const double ArmStopSpeed = 1.5;
+        public const double StopBlowSpeed = 0.6;
+        public const double StartCooldownSeconds = 6.0;
+        public const double CrossingRepeatCooldownSeconds = 25.0;
+        public const double StationRearmMainlineSeconds = 20.0;
+
+        private const int RecentCrossingsCapacity = 8;
+
+        private readonly int[] recentCrossingIds = new int[RecentCrossingsCapacity];
+        private readonly double[] recentCrossingAt = new double[RecentCrossingsCapacity];
+        private int recentCrossingNext;
+
+        private bool initialized;
+        private bool wasStanding;
+        private double standingSince = double.NaN;
+        private bool armedStop;
+        private bool? lastStartForward;
+        private double lastStartAt = double.NegativeInfinity;
+        private string lastAnnouncedStation;
+        private double leftStationAt = double.NaN;
+
+        public WhistleDirector()
+        {
+            Reset();
+        }
+
+        public void Reset()
+        {
+            initialized = false;
+            wasStanding = false;
+            standingSince = double.NaN;
+            armedStop = false;
+            lastStartForward = null;
+            lastStartAt = double.NegativeInfinity;
+            lastAnnouncedStation = null;
+            leftStationAt = double.NaN;
+            recentCrossingNext = 0;
+            for (var i = 0; i < RecentCrossingsCapacity; i++)
+            {
+                recentCrossingIds[i] = -1;
+                recentCrossingAt[i] = double.NegativeInfinity;
+            }
+        }
+
+        public DrivingSignal? Update(in WhistleContext ctx)
+        {
+            if (!ctx.Active)
+            {
+                Reset();
+                return null;
+            }
+
+            var absSpeed = Math.Abs(ctx.Speed);
+            if (!initialized)
+            {
+                initialized = true;
+                wasStanding = absSpeed < StandSpeed;
+                standingSince = wasStanding ? ctx.Now : double.NaN;
+                armedStop = absSpeed >= ArmStopSpeed;
+                if (ctx.OnYardTrack && !string.IsNullOrEmpty(ctx.CurrentStation))
+                    lastAnnouncedStation = ctx.CurrentStation;
+            }
+
+            // Track standing settlement and stop arming.
+            if (absSpeed >= ArmStopSpeed)
+                armedStop = true;
+
+            if (absSpeed < StandSpeed)
+            {
+                if (double.IsNaN(standingSince))
+                    standingSince = ctx.Now;
+                else if (ctx.Now - standingSince >= StandSettleSeconds)
+                    wasStanding = true;
+            }
+            else
+            {
+                standingSince = double.NaN;
+            }
+
+            // Track station presence so shunting inside a yard never blows station approach,
+            // and leaving a station onto the main line eventually re-arms it for a return trip.
+            if (ctx.OnYardTrack && !string.IsNullOrEmpty(ctx.CurrentStation))
+            {
+                lastAnnouncedStation = ctx.CurrentStation;
+                leftStationAt = double.NaN;
+            }
+            else if (lastAnnouncedStation != null)
+            {
+                if (double.IsNaN(leftStationAt))
+                    leftStationAt = ctx.Now;
+                else if (ctx.Now - leftStationAt >= StationRearmMainlineSeconds
+                    && (!ctx.HasStationAhead || !string.Equals(ctx.StationAhead, lastAnnouncedStation, StringComparison.Ordinal)))
+                {
+                    lastAnnouncedStation = null;
+                    leftStationAt = double.NaN;
+                }
+            }
+
+            // 1. Road crossing (highest priority: safety).
+            if (ctx.HasCrossingAhead && absSpeed >= 1.0 && ctx.CrossingDistance >= 5.0
+                && ctx.CrossingDistance < ctx.ToStop - 5.0)
+            {
+                var lead = Clamp(absSpeed * 9.5, 60.0, 240.0);
+                if (ctx.CrossingDistance <= lead && !WasCrossingRecentlySounded(ctx.CrossingId, ctx.Now))
+                {
+                    RememberCrossing(ctx.CrossingId, ctx.Now);
+                    return DrivingSignal.Crossing;
+                }
+            }
+
+            // 2. Stopping (once per stop, after moving at speed).
+            if (armedStop && ctx.Stopping && absSpeed <= StopBlowSpeed)
+            {
+                armedStop = false;
+                return DrivingSignal.Stop;
+            }
+
+            // 3. Starting off forward (two long) or backing up (three short).
+            if (wasStanding && ctx.Starting && absSpeed < 1.0)
+            {
+                var directionChanged = lastStartForward.HasValue && lastStartForward.Value != ctx.MovingForward;
+                if (directionChanged || ctx.Now - lastStartAt >= StartCooldownSeconds)
+                {
+                    wasStanding = false;
+                    standingSince = double.NaN;
+                    armedStop = false;
+                    lastStartForward = ctx.MovingForward;
+                    lastStartAt = ctx.Now;
+                    return ctx.MovingForward ? DrivingSignal.ForwardStart : DrivingSignal.BackStart;
+                }
+                wasStanding = false;
+            }
+
+            // 4. Approaching a station or yard from the main line (one long).
+            if (!ctx.OnYardTrack && ctx.HasStationAhead && !string.IsNullOrEmpty(ctx.StationAhead)
+                && absSpeed >= 2.0 && ctx.StationDistance >= 10.0 && ctx.StationDistance <= ctx.ToStop)
+            {
+                var lead = Clamp(absSpeed * 12.0, 120.0, 350.0);
+                if (ctx.StationDistance <= lead && !string.Equals(ctx.StationAhead, lastAnnouncedStation, StringComparison.Ordinal))
+                {
+                    lastAnnouncedStation = ctx.StationAhead;
+                    leftStationAt = double.NaN;
+                    return DrivingSignal.Station;
+                }
+            }
+
+            return null;
+        }
+
+        private bool WasCrossingRecentlySounded(int crossingId, double now)
+        {
+            for (var i = 0; i < RecentCrossingsCapacity; i++)
+            {
+                if (recentCrossingIds[i] == crossingId && now - recentCrossingAt[i] < CrossingRepeatCooldownSeconds)
+                    return true;
+            }
+            return false;
+        }
+
+        private void RememberCrossing(int crossingId, double now)
+        {
+            for (var i = 0; i < RecentCrossingsCapacity; i++)
+            {
+                if (recentCrossingIds[i] == crossingId)
+                {
+                    recentCrossingAt[i] = now;
+                    return;
+                }
+            }
+            recentCrossingIds[recentCrossingNext] = crossingId;
+            recentCrossingAt[recentCrossingNext] = now;
+            recentCrossingNext = (recentCrossingNext + 1) % RecentCrossingsCapacity;
+        }
+
+        private static double Clamp(double v, double lo, double hi) => v < lo ? lo : v > hi ? hi : v;
+    }
 }

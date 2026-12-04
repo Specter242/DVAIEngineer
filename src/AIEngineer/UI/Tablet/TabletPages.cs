@@ -266,11 +266,10 @@ namespace AIEngineer.UI.Tablet
                 TabletUi.Go(TabletTab.Map);
             }
             Label(new Rect(r.x + 200, r.y + 10, bx - r.x - 208, 64), where, SoftText);
-            // A steam loco coupled in the train the player drives can help it, worked by the whistle.
+            // Any drivable loco coupled in the train the player drives (not already in MU) can help it, worked by the whistle/horn.
             var lead = TabletUi.LeadOf(PlayerManager.Car);
             var helping = s?.Helper != null;
-            var canHelp = helping || (lead != null && lead != loco && lead.trainset != null && lead.trainset == loco.trainset
-                && DV.ThingTypes.CarTypes.IsSteamLocomotive(loco.carLivery));
+            var canHelp = helping || Session.CanOfferHelper(loco, lead);
             // The steam loco's fire: the engineer's crew, or the player's.
             var steam = s != null ? s.Steam != null : DV.ThingTypes.CarTypes.IsSteamLocomotive(loco.carLivery);
             var buttons = 300f + (canHelp ? 158 : 0);

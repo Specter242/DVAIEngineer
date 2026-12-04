@@ -92,17 +92,44 @@ namespace AIEngineer.Core.Driving
         /// <summary>The lowest brake pipe pressure among the cars, bar gauge.</summary>
         public double CarPipeMin;
 
+        /// <summary>Whether the cars' auxiliary reservoirs were read (Realistic Brakes air).</summary>
+        public bool AuxKnown;
+
+        /// <summary>The lowest auxiliary reservoir pressure among cut-in cars, bar gauge.</summary>
+        public double CarAuxMin;
+
         /// <summary>How many of the cars have a hand brake on.</summary>
         public int HandbrakesOn;
 
-        /// <summary>The locos' share of the train's mass, 0 to 1 (1 running light; 0 when unknown).</summary>
+        /// <summary>How many non-power cars in the consist have a hand brake (0 when unknown, falling back to <see cref="WagonCount"/>).</summary>
+        public int HandbrakeCars;
+
+        /// <summary>The locos' (and tenders'/MU partners') share of the train's mass, 0 to 1 (1 running light; 0 when unknown).</summary>
         public double LocoMassShare;
+
+        /// <summary>Engine brake cylinder pressure as a share of full independent (0..1); negative when unknown or stock air.</summary>
+        public double LocoBrakeCylinderShare;
 
         /// <summary>Safe drivetrain speed cap from a manual gearbox's top gear (or neutral engagement limit), m/s; 0 for no cap.</summary>
         public double DrivetrainMaxSpeed;
 
         /// <summary>Whether traction power is currently suppressed by a manual gearbox shift or neutral engagement.</summary>
         public bool PowerCut;
+
+        /// <summary>Effective rail adhesion factor relative to dry rail, 0.2 to 1.0 (0 treated as 1.0 dry).</summary>
+        public double RailAdhesion;
+
+        /// <summary>Whether any car or loco in the consist is currently in wheel slide while braking.</summary>
+        public bool WheelSliding;
+
+        /// <summary>Worst wheel slide severity across the consist (0..1); 0 when not sliding.</summary>
+        public double WheelSlideLevel;
+
+        /// <summary>Whether a locomotive in the consist is currently in wheel slide.</summary>
+        public bool LocoWheelSliding;
+
+        /// <summary>Lowest sandbox fill share (0..1) across powered locos; null when unknown.</summary>
+        public double? SandLevel;
     }
 
     /// <summary>What the engineer needs of the world: the network, the switches, and who stands where.</summary>
@@ -180,6 +207,9 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>Set when the train's own cars have hand brakes on that must come off before it can start.</summary>
         public bool ReleaseHandbrakes;
+
+        /// <summary>Number of additional freight-car hand brakes to set on the train this tick before releasing air to charge on a grade.</summary>
+        public int SetHandbrakes;
     }
 
     public sealed class EngineerSettings
@@ -227,11 +257,31 @@ namespace AIEngineer.Core.Driving
         /// <summary>The cars' brake pipe must be up to this before the train starts, bar gauge (charged is 5).</summary>
         public double ChargedPipe = 4.2;
 
+        /// <summary>
+        /// Before starting down a grade under Realistic Brakes, every cut-in car's auxiliary reservoir
+        /// must charge to at least this (bar gauge; safely below Realistic Brakes' 4.8 bar minimum setting),
+        /// so the train doesn't enter a steep descent on half-charged reservoirs.
+        /// </summary>
+        public double ChargedAuxDownhill = 4.6;
+
         /// <summary>A car's cylinders under this count as released, bar gauge (Realistic Brakes brakes nothing below 0.5).</summary>
         public double ReleasedCylinder = 0.35;
 
         /// <summary>Waiting longer than this for the brakes, s, the engineer says so: a hose apart or an angle cock shut.</summary>
         public double AirWaitWarning = 600;
+
+        /// <summary>
+        /// Seconds without at least <see cref="AirStallMinRise"/> bar of pressure gain while charging
+        /// before warning that an angle cock may be shut or a hose parted (re-arms if pressure rises again).
+        /// </summary>
+        public double AirStallSeconds = 90;
+        public double AirStallMinRise = 0.05;
+
+        /// <summary>
+        /// Maximum distance, m, a train may creep during one air-charge wait with every hand brake
+        /// already set before the engineer reapplies, holds, and refuses to charge there.
+        /// </summary>
+        public double MaxAirWaitCreep = 15;
 
         /// <summary>
         /// A brake cylinder left this full (bar) with the line charged and the
@@ -357,6 +407,18 @@ namespace AIEngineer.Core.Driving
         public Route Route => route;
 
         public int LegIndex => legIndex;
+
+        /// <summary>The leg currently being driven (active route leg in Waypoints mode, or walked leg in Road/Yard mode).</summary>
+        public RouteLeg ActiveLeg =>
+            Mode == EngineerMode.Waypoints && route != null && legIndex >= 0 && legIndex < route.Legs.Count
+                ? route.Legs[legIndex]
+                : (Mode == EngineerMode.Road || Mode == EngineerMode.Yard) ? walk : null;
+
+        /// <summary>The segment index hint along <see cref="ActiveLeg"/> where the leading end was last located.</summary>
+        public int ActivePieceHint => Mode == EngineerMode.Waypoints ? pieceHint : walkHint;
+
+        /// <summary>Whether the engineer is currently held from starting (external hold, air brake wait, or stall rest).</summary>
+        public bool HoldingForStart => Holding != null || controller.WaitingForAir || controller.Resting;
 
         /// <summary>The leading end's distance along the current leg (or walk).</summary>
         public double Progress { get; private set; }
@@ -527,16 +589,69 @@ namespace AIEngineer.Core.Driving
             couplingSince = double.NaN;
             planFailures = 0;
             airWarned = false;
+            airChargePhase = 0;
+            airProgressSince = double.NaN;
+            airStallWarned = false;
+            extraHoldHandbrakes = 0;
             cantMoveStatus = null;
             controller.Reset();
             controller.ForgetTries();
         }
 
-        /// <summary>Whether every car's brakes are off and the train line charged: the train may take power.</summary>
-        public bool AirReady(TrainState train) =>
-            !train.AirKnown
-            || (train.HandbrakesOn == 0 && train.CarPipeMin >= Settings.ChargedPipe &&
-                (train.CarCylinderMax < Settings.ReleasedCylinder || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder)));
+        /// <summary>Whether the train needs its pipe (or downhill auxiliary reservoirs) charged before departing.</summary>
+        public bool NeedCharge(TrainState train, bool downhill = false) =>
+            train.AirKnown && (train.CarPipeMin < Settings.ChargedPipe
+                || (downhill && train.AuxKnown && train.CarAuxMin < Settings.ChargedAuxDownhill));
+
+        /// <summary>
+        /// Freight-car hand brakes required to hold the train on a grade with safety margin while
+        /// the train brake is released to charge. Returns 0 on level/light grades, on uphill starts
+        /// (which take up power against the brakes), when no charge is needed, or when the engine's
+        /// independent brake holds the train with margin on its own.
+        /// </summary>
+        public int NeededHoldHandbrakes(TrainState train, double uphill, bool downhill, int extra = 0)
+        {
+            if (!train.Controls.HasTrainBrake || !train.AirKnown || train.WagonCount <= 0)
+                return 0;
+            if (uphill >= controller.Tuning.GradeStartFrom)
+                return 0;
+            var grade = Math.Abs(train.RiseTowardA);
+            if (grade < controller.Tuning.GradeStartFrom)
+                return 0;
+            if (!NeedCharge(train, downhill))
+                return 0;
+            var available = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
+            if (available <= 0)
+                return 0;
+            var needDecel = grade * 9.81 * 1.5;
+            var locoShare = train.LocoMassShare > 0
+                ? train.LocoMassShare
+                : (double)Math.Max(1, train.PowerCars) / Math.Max(1, train.CarCount);
+            var indHold = Settings.LightBraking.Deceleration * 0.65 * locoShare;
+            if (indHold >= needDecel && extra <= 0)
+                return 0;
+            var perCar = 0.20 * Math.Max(0.1, 1.0 - locoShare) / Math.Max(1, available);
+            var needed = indHold >= needDecel ? 0 : (int)Math.Ceiling((needDecel - indHold) / perCar);
+            return Math.Min(available, Math.Max(0, needed) + Math.Max(0, extra));
+        }
+
+        // Charge-progress stall tracking and creep-escalation handbrake count for the current departure wait.
+        private int airChargePhase;
+        private double airProgressSince = double.NaN;
+        private double airProgressBest;
+        private bool airStallWarned;
+        private int extraHoldHandbrakes;
+
+        /// <summary>Whether every car's brakes are off and the train line (and downhill reservoirs, when known) charged: the train may take power.</summary>
+        public bool AirReady(TrainState train, bool downhill = false)
+        {
+            if (!train.AirKnown)
+                return true;
+            return train.HandbrakesOn == 0
+                && train.CarPipeMin >= Settings.ChargedPipe
+                && (!downhill || !train.AuxKnown || train.CarAuxMin >= Settings.ChargedAuxDownhill)
+                && (train.CarCylinderMax < Settings.ReleasedCylinder || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder));
+        }
 
         // A brake that won't come off all the way, accepted for the train of this many cars (-1: none).
         private int lingerAccepted = -1;
@@ -544,12 +659,14 @@ namespace AIEngineer.Core.Driving
         private double lingerLowest;
 
         /// <summary>What the engineer is waiting on while the brakes come off, for its status.</summary>
-        private string AirStatus(TrainState train)
+        private string AirStatus(TrainState train, bool downhill = false)
         {
-            if (train.HandbrakesOn > 0)
-                return $"Taking off {train.HandbrakesOn} hand brake{(train.HandbrakesOn == 1 ? "" : "s")}";
             if (train.CarPipeMin < Settings.ChargedPipe)
                 return $"Charging the train line: {Math.Max(0, train.CarPipeMin):F1} of {Settings.ChargedPipe:F1} bar";
+            if (downhill && train.AuxKnown && train.CarAuxMin < Settings.ChargedAuxDownhill)
+                return $"Charging the reservoirs: {Math.Max(0, train.CarAuxMin):F1} of {Settings.ChargedAuxDownhill:F1} bar";
+            if (train.HandbrakesOn > 0)
+                return $"Taking off {train.HandbrakesOn} hand brake{(train.HandbrakesOn == 1 ? "" : "s")}";
             return $"Releasing the brakes: {train.CarCylinderMax:F1} bar in the cylinders";
         }
 
@@ -618,6 +735,19 @@ namespace AIEngineer.Core.Driving
             cantMoveStatus = gaveUpUnderWay ? "Can't keep the train moving here" : "Can't get the train moving here";
             Status = cantMoveStatus;
             output.Controls = Hold(train);
+        }
+
+        private void RefuseHoldCharge(TrainState train, ref EngineerOutput output)
+        {
+            gaveUp = CantMove.HoldCharge;
+            gaveUpUnderWay = false;
+            gaveUpGrade = Math.Abs(train.RiseTowardA);
+            queue.Clear();
+            Mode = EngineerMode.Waypoints;
+            ClearRoute();
+            cantMoveStatus = "Can't hold the train to charge here";
+            Status = cantMoveStatus;
+            output.Controls = Hold(train, emergency: true);
         }
 
         /// <summary>
@@ -826,6 +956,12 @@ namespace AIEngineer.Core.Driving
             StopAt = stopAt;
             TargetSpeed = planner.TargetSpeed(progress, cap, stopAt, braking);
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
+            var downhill = uphill < -controller.Tuning.GradeStartFrom;
+            var needHoldHb = NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes);
+            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var holdForHandbrakes = willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
+            var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
+            var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
             output.Controls = controller.Update(new ControlInput
             {
                 Speed = speed,
@@ -834,18 +970,29 @@ namespace AIEngineer.Core.Driving
                 HasTargetAhead = true,
                 ToStop = stopAt - progress,
                 Dt = dt,
-                BrakesDragging = !AirReady(train),
+                BrakesDragging = !AirReady(train, downhill),
+                HandbrakesOn = train.HandbrakesOn > 0,
+                HoldForHandbrakes = holdForHandbrakes,
+                PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
                 SlipLevel = train.SlipLevel,
                 MotorHeat = train.MotorHeat,
                 Uphill = uphill,
                 AmpsShare = train.MotorAmpsShare,
                 GripShare = train.GripShare,
-                FinalDeceleration = IndependentOnly(train) ? braking.Deceleration : 0,
+                FinalDeceleration = FinalDecelerationFor(train, braking),
                 UnsandedGripShare = train.UnsandedGripShare,
                 PowerCut = train.PowerCut,
+                LocoMassShare = train.LocoMassShare,
+                LocoBrakeCylinderShare = train.LocoBrakeCylinderShare,
+                CarCount = train.CarCount,
+                RailAdhesion = train.RailAdhesion,
+                SandLevel = train.SandLevel,
+                WheelSliding = train.WheelSliding,
+                WheelSlideLevel = train.WheelSlideLevel,
+                LocoWheelSliding = train.LocoWheelSliding,
             }, Controls(train));
-            if (WaitForAir(train, ref output))
+            if (WaitForAir(train, uphill, holdForHandbrakes ? needHoldHb : 0, ref output))
                 return;
 
             var stopped = Math.Abs(speed) < 0.05;
@@ -934,6 +1081,12 @@ namespace AIEngineer.Core.Driving
             TargetSpeed = Approach(progress, gap);
             var reach = Math.Max(0, speed) * braking.Delay;
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
+            var downhill = uphill < -controller.Tuning.GradeStartFrom;
+            var needHoldHb = NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes);
+            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var holdForHandbrakes = willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
+            var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
+            var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
             output.Controls = gap <= 0.15
                 ? Hold(train)
                 : controller.Update(new ControlInput
@@ -945,7 +1098,10 @@ namespace AIEngineer.Core.Driving
                     ToStop = double.PositiveInfinity,
                     Tight = gap <= CoupleRunIn + reach,
                     Dt = dt,
-                    BrakesDragging = !AirReady(train),
+                    BrakesDragging = !AirReady(train, downhill),
+                    HandbrakesOn = train.HandbrakesOn > 0,
+                    HoldForHandbrakes = holdForHandbrakes,
+                    PipeEmptyForBrake = pipeEmptyForBrake,
                     Slipping = train.Slipping,
                     SlipLevel = train.SlipLevel,
                     MotorHeat = train.MotorHeat,
@@ -954,8 +1110,16 @@ namespace AIEngineer.Core.Driving
                     GripShare = train.GripShare,
                     UnsandedGripShare = train.UnsandedGripShare,
                     PowerCut = train.PowerCut,
+                    LocoMassShare = train.LocoMassShare,
+                    LocoBrakeCylinderShare = train.LocoBrakeCylinderShare,
+                    CarCount = train.CarCount,
+                    RailAdhesion = train.RailAdhesion,
+                SandLevel = train.SandLevel,
+                    WheelSliding = train.WheelSliding,
+                    WheelSlideLevel = train.WheelSlideLevel,
+                    LocoWheelSliding = train.LocoWheelSliding,
                 }, Controls(train));
-            if (WaitForAir(train, ref output))
+            if (WaitForAir(train, uphill, holdForHandbrakes ? needHoldHb : 0, ref output))
             {
                 // Held for its brakes within reach of the cars (it has just coupled a cold cut,
                 // and the next stands a metre on): it isn't trying yet, so the time doesn't count.
@@ -1333,6 +1497,12 @@ namespace AIEngineer.Core.Driving
             TargetSpeed = walkPlanner.TargetSpeed(progress, cap, stopAt, braking);
             output.Toward = leader;
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
+            var downhill = uphill < -controller.Tuning.GradeStartFrom;
+            var needHoldHb = cap > 0.01 ? NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes) : 0;
+            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var holdForHandbrakes = cap > 0.01 && willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
+            var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
+            var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
             output.Controls = controller.Update(new ControlInput
             {
                 Speed = speed,
@@ -1342,18 +1512,29 @@ namespace AIEngineer.Core.Driving
                 ToStop = stopAt - progress,
                 Halt = cap <= 0.01,
                 Dt = dt,
-                BrakesDragging = !AirReady(train),
+                BrakesDragging = !AirReady(train, downhill),
+                HandbrakesOn = train.HandbrakesOn > 0,
+                HoldForHandbrakes = holdForHandbrakes,
+                PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
                 SlipLevel = train.SlipLevel,
                 MotorHeat = train.MotorHeat,
                 Uphill = uphill,
                 AmpsShare = train.MotorAmpsShare,
                 GripShare = train.GripShare,
-                FinalDeceleration = IndependentOnly(train) ? braking.Deceleration : 0,
+                FinalDeceleration = FinalDecelerationFor(train, braking),
                 UnsandedGripShare = train.UnsandedGripShare,
                 PowerCut = train.PowerCut,
+                LocoMassShare = train.LocoMassShare,
+                LocoBrakeCylinderShare = train.LocoBrakeCylinderShare,
+                CarCount = train.CarCount,
+                RailAdhesion = train.RailAdhesion,
+                SandLevel = train.SandLevel,
+                WheelSliding = train.WheelSliding,
+                WheelSlideLevel = train.WheelSlideLevel,
+                LocoWheelSliding = train.LocoWheelSliding,
             }, Controls(train));
-            if (WaitForAir(train, ref output))
+            if (WaitForAir(train, uphill, holdForHandbrakes ? needHoldHb : 0, ref output))
                 return;
 
             var stopped = Math.Abs(speed) < 0.05;
@@ -1513,19 +1694,49 @@ namespace AIEngineer.Core.Driving
             return true;
         }
 
+        private static double Adhesion(TrainState train) =>
+            train.RailAdhesion > 0 ? Math.Max(0.2, Math.Min(1.0, train.RailAdhesion)) : 1.0;
+
+        private static BrakingModel ScaleForAdhesion(BrakingModel model, double adhesion, bool slowAir = false)
+        {
+            if (adhesion >= 0.99)
+                return model;
+            var factor = slowAir ? Math.Min(1.0, adhesion * 1.25) : adhesion;
+            return new BrakingModel(Math.Max(0.04, model.Deceleration * factor), model.Delay);
+        }
+
+        private double FinalDecelerationFor(TrainState train, BrakingModel braking)
+        {
+            if (IndependentOnly(train))
+                return braking.Deceleration;
+            var adhesion = Adhesion(train);
+            if (adhesion >= 0.99)
+                return 0;
+            var baseFinal = train.Controls.SlowAir ? controller.Tuning.AirFinalDeceleration : controller.Tuning.FinalDeceleration;
+            return Math.Max(0.05, baseFinal * adhesion);
+        }
+
         private BrakingModel Braking(TrainState train)
         {
+            var adhesion = Adhesion(train);
             if (!train.Controls.HasTrainBrake)
-                return train.Controls.ManualLapLocoBrake
-                    ? new BrakingModel(Math.Min(Settings.LightBraking.Deceleration, 0.25), Math.Max(Settings.LightBraking.Delay, 3))
+            {
+                var light = train.Controls.ManualLapLocoBrake
+                    ? new BrakingModel(Math.Min(Settings.LightBraking.Deceleration, 0.22), Math.Max(Settings.LightBraking.Delay, 4.0))
                     : Settings.LightBraking;
+                return ScaleForAdhesion(light, adhesion);
+            }
             if (IndependentOnly(train))
                 // Under Realistic Brakes, a loco's independent brake with a loaded car behind builds
                 // more slowly and delivers less deceleration than LightBraking * massShare suggests;
                 // plan conservatively so the final stop never overshoots on the independent alone.
-                return new BrakingModel(Math.Max(0.05, Math.Min(Settings.TrainBraking.Deceleration, Settings.LightBraking.Deceleration * 0.65 * train.LocoMassShare)),
-                    Math.Max(Settings.LightBraking.Delay, 3.0));
-            return train.Controls.SlowAir ? SlowAirModel(Settings.SlowAirBraking, controller.AirHolding) : Settings.TrainBraking;
+                return ScaleForAdhesion(
+                    new BrakingModel(Math.Max(0.05, Math.Min(Settings.TrainBraking.Deceleration, Settings.LightBraking.Deceleration * 0.65 * train.LocoMassShare)),
+                        Math.Max(Settings.LightBraking.Delay, 3.0)),
+                    adhesion);
+            return train.Controls.SlowAir
+                ? ScaleForAdhesion(SlowAirModel(Settings.SlowAirBraking, controller.AirHolding), adhesion, slowAir: true)
+                : ScaleForAdhesion(Settings.TrainBraking, adhesion);
         }
 
         /// <summary>
@@ -1537,7 +1748,7 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public bool IndependentOnly(TrainState train) =>
             train.Controls.SlowAir && train.LocoMassShare > 0
-            && Settings.LightBraking.Deceleration * 0.65 * train.LocoMassShare >= Settings.SlowAirBraking.Deceleration;
+            && Settings.LightBraking.Deceleration * 0.65 * train.LocoMassShare * Adhesion(train) >= Settings.SlowAirBraking.Deceleration;
 
         /// <summary>The controls as the engineer works them: a short cut under slow air prefers the independent alone, falling back to air only if the independent saturates.</summary>
         private ControlCapabilities Controls(TrainState train)
@@ -1571,10 +1782,12 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>
         /// After the controller's update: if it is holding the train for its
-        /// brakes to come off, says what it waits on, asks for the train's
-        /// hand brakes to come off, and warns once if it takes too long.
+        /// brakes to come off, says what it waits on, sets hand brakes before
+        /// releasing air on a grade the independent can't hold, lets them off
+        /// once charged with the independent full on, and warns when charging
+        /// makes no progress or takes too long.
         /// </summary>
-        private bool WaitForAir(TrainState train, ref EngineerOutput output)
+        private bool WaitForAir(TrainState train, double uphill, int holdTargetHandbrakes, ref EngineerOutput output)
         {
             if (controller.Resting)
             {
@@ -1586,15 +1799,40 @@ namespace AIEngineer.Core.Driving
             if (!controller.WaitingForAir)
             {
                 airWaitSince = double.NaN;
+                airChargePhase = 0;
+                airProgressSince = double.NaN;
+                airStallWarned = false;
+                extraHoldHandbrakes = 0;
                 return false;
             }
             if (double.IsNaN(airWaitSince))
                 airWaitSince = clock;
-            if (train.HandbrakesOn > 0)
-                output.ReleaseHandbrakes = true;
-            // The line charged, the hand brakes off, a cylinder stuck a little full: once it has
-            // stopped falling for a while, go anyway (a shunt drags one car's brake no harm).
-            if (train.AirKnown && train.HandbrakesOn == 0 && train.CarPipeMin >= Settings.ChargedPipe &&
+            var downhill = uphill < -controller.Tuning.GradeStartFrom;
+            var needCharge = NeedCharge(train, downhill);
+            var available = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
+            if (needCharge && available > 0 && train.HandbrakesOn >= available && controller.AirWaitCreep >= Settings.MaxAirWaitCreep)
+            {
+                RefuseHoldCharge(train, ref output);
+                return true;
+            }
+            if (controller.RollingDuringAirWait)
+            {
+                // The train crept during the wait and the controller reapplied full brakes:
+                // once stopped, add more hand brakes if any freight cars remain unset.
+                if (available > 0 && Math.Abs(train.RiseTowardA) >= controller.Tuning.GradeStartFrom)
+                    extraHoldHandbrakes = Math.Min(available, Math.Max(extraHoldHandbrakes, train.HandbrakesOn) + Math.Max(2, available / 4));
+                Status = "Stopping before charging the train";
+                return true;
+            }
+            if (holdTargetHandbrakes > 0 && train.HandbrakesOn < holdTargetHandbrakes)
+            {
+                output.SetHandbrakes = holdTargetHandbrakes - train.HandbrakesOn;
+                Status = $"Setting {holdTargetHandbrakes} hand brake{(holdTargetHandbrakes == 1 ? "" : "s")} to charge the train";
+                return true;
+            }
+            // The line charged, a cylinder stuck a little full: once it has stopped falling for
+            // a while, go anyway (a shunt drags one car's brake no harm).
+            if (train.AirKnown && !needCharge &&
                 train.CarCylinderMax >= Settings.ReleasedCylinder && train.CarCylinderMax < Settings.LingeringCylinder)
             {
                 if (double.IsNaN(lingerSince) || train.CarCylinderMax < lingerLowest - 0.05)
@@ -1613,12 +1851,51 @@ namespace AIEngineer.Core.Driving
             {
                 lingerSince = double.NaN;
             }
+            var cylindersReady = !train.AirKnown
+                || train.CarCylinderMax < Settings.ReleasedCylinder
+                || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder);
+            // On a grade, keep the hand brakes set while charging and releasing the cars' air so a
+            // heavy consist can't creep away before it is ready to depart. Once charged and released,
+            // let them off with the independent brake still held full on.
+            if (train.HandbrakesOn > 0 && ((!needCharge && cylindersReady) || Math.Abs(train.RiseTowardA) < controller.Tuning.GradeStartFrom))
+                output.ReleaseHandbrakes = true;
+            // Track charging progress so a shut angle cock or parted hose warns within ~90 s
+            // without falsely warning on a long train that is steadily charging.
+            if (needCharge)
+            {
+                var phase = train.CarPipeMin < Settings.ChargedPipe ? 1 : 2;
+                var bottleneck = phase == 1 ? train.CarPipeMin : train.CarAuxMin;
+                if (phase != airChargePhase || double.IsNaN(airProgressSince))
+                {
+                    airChargePhase = phase;
+                    airProgressSince = clock;
+                    airProgressBest = bottleneck;
+                    airStallWarned = false;
+                }
+                else if (bottleneck >= airProgressBest + Settings.AirStallMinRise)
+                {
+                    airProgressBest = bottleneck;
+                    airProgressSince = clock;
+                    airStallWarned = false;
+                }
+                else if (!airStallWarned && clock - airProgressSince >= Settings.AirStallSeconds)
+                {
+                    airStallWarned = true;
+                    Note = $"air pressure hasn't risen in {Settings.AirStallSeconds:F0} s ({AirStatus(train, downhill).ToLowerInvariant()}): is a hose apart or an angle cock shut?";
+                }
+            }
+            else
+            {
+                airChargePhase = 0;
+                airProgressSince = double.NaN;
+                airStallWarned = false;
+            }
             if (!airWarned && clock - airWaitSince > Settings.AirWaitWarning)
             {
                 airWarned = true;
-                Note = $"its brakes haven't come off in {Settings.AirWaitWarning / 60:F0} minutes ({AirStatus(train).ToLowerInvariant()}): is a hose apart or an angle cock shut?";
+                Note = $"its brakes haven't come off in {Settings.AirWaitWarning / 60:F0} minutes ({AirStatus(train, downhill).ToLowerInvariant()}): is a hose apart or an angle cock shut?";
             }
-            Status = controller.TakingUpPower ? "Taking up power against the brakes" : AirStatus(train);
+            Status = controller.TakingUpPower ? "Taking up power against the brakes" : AirStatus(train, downhill);
             return true;
         }
     }

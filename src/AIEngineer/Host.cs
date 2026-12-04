@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using AIEngineer.Core.Driving;
 using AIEngineer.Game;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace AIEngineer
 {
@@ -40,6 +41,7 @@ namespace AIEngineer
         private void Awake()
         {
             Instance = this;
+            SceneManager.sceneLoaded += OnSceneLoaded;
             // The self-test's draw of the settings window is a component of its own, switched on
             // only while asked: Unity runs a layout pass (and allocates for it) every frame for any
             // enabled behaviour with an OnGUI, drawn or not.
@@ -48,6 +50,27 @@ namespace AIEngineer
             drawer.enabled = false;
 #endif
             Main.Log("host awake");
+        }
+
+        private void OnDestroy()
+        {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
+            if (Instance == this)
+                Instance = null;
+        }
+
+        private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            if (network == null)
+                return;
+            try
+            {
+                network.Crossings?.EnqueueScene(scene, Time.frameCount);
+            }
+            catch (Exception e)
+            {
+                Main.Warn($"Crossings: couldn't queue scene {scene.name}: {e.GetBaseException().Message}");
+            }
         }
 
         public static void OnWorldLoaded()
@@ -232,6 +255,20 @@ namespace AIEngineer
             return false;
         }
 
+        /// <summary>Another locomotive in <paramref name="loco"/>'s MU group that is already acting as a helper; null if none.</summary>
+        public static TrainCar MuHelperFor(TrainCar loco)
+        {
+            if (loco == null)
+                return null;
+            for (var i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                if (s.Loco != null && s.Loco != loco && s.Helper != null && MultipleUnitLink.AreLinked(loco, s.Loco))
+                    return s.Loco;
+            }
+            return null;
+        }
+
         /// <summary>The loco an engineer would drive for a car: the car itself, or its consist's first loco.</summary>
         public static TrainCar LocoOf(TrainCar car)
         {
@@ -279,6 +316,8 @@ namespace AIEngineer
                 Diagnostics.SelfTest.TickMenu();
 #endif
                 Prepare();
+                if (network != null && network.Crossings != null && network.Crossings.HasPending)
+                    network.Crossings.DrainPendingScenes(Time.frameCount);
 #if !PUBLIC_RELEASE
                 var drawing = SettingsDrawer.DrawForTest > 0;
                 if (drawer != null && drawer.enabled != drawing)
@@ -287,8 +326,14 @@ namespace AIEngineer
                 if (sessions.Count == 0)
                     return;
                 // A helper hears the lead's whistle every frame: a short blast can be a fifth of a second.
+                // A driving engineer mid-signal pulses its horn every frame so a spring-back steam cord can't cut a blast short; quiet engineers do nothing.
                 for (var i = 0; i < sessions.Count; i++)
-                    sessions[i].Helper?.Listen(Time.time);
+                {
+                    var s = sessions[i];
+                    s.Helper?.Listen(Time.time);
+                    if (s.WhistleActive)
+                        s.TickWhistle(Time.time);
+                }
                 Run(Time.time);
             }
             catch (Exception e)

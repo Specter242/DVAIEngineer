@@ -245,4 +245,303 @@ public class WhistleTests
             Assert.Contains(100, trace);
         });
     }
+
+    // ---- Driving whistle player and director ----
+
+    private static (WhistleSignal Signal, string Heard, int BlastCount) PlayIntoReader(DrivingSignal signal, WhistleTiming? timing = null)
+    {
+        var t = (timing ?? WhistleTiming.Default).Sane();
+        var player = new WhistlePlayer();
+        var reader = new WhistleReader { Timing = t };
+        Assert.True(player.Play(signal, 1.0, t));
+        Assert.True(player.Active);
+        Assert.Equal(signal, player.Current);
+
+        WhistleSignal? heard = null;
+        var sawFinished = false;
+        var now = 1.0;
+        for (var step = 0; step < 1200; step++, now += Frame)
+        {
+            var on = player.Sample(now, out var finished);
+            if (finished)
+                sawFinished = true;
+            var s = reader.Feed(now, on ? 1.0 : 0.0);
+            if (s.HasValue)
+                heard = s.Value;
+            if (sawFinished && heard.HasValue)
+                break;
+        }
+        Assert.True(sawFinished);
+        Assert.False(player.Active);
+        Assert.True(heard.HasValue);
+        var parts = reader.Heard.Split(", ", StringSplitOptions.RemoveEmptyEntries);
+        return (heard.Value, reader.Heard, parts.Length);
+    }
+
+    [Fact]
+    public void PlayerSignalsRoundTripThroughWhistleReader()
+    {
+        var fwd = PlayIntoReader(DrivingSignal.ForwardStart);
+        Assert.Equal(WhistleSignal.Go, fwd.Signal);
+        Assert.Equal(2, fwd.BlastCount);
+
+        var back = PlayIntoReader(DrivingSignal.BackStart);
+        Assert.Equal(WhistleSignal.Back, back.Signal);
+        Assert.Equal(3, back.BlastCount);
+
+        var stop = PlayIntoReader(DrivingSignal.Stop);
+        Assert.Equal(WhistleSignal.Stop, stop.Signal);
+        Assert.Equal(1, stop.BlastCount);
+
+        var crossing = PlayIntoReader(DrivingSignal.Crossing);
+        Assert.Equal(4, crossing.BlastCount);
+        var cKinds = crossing.Heard.Split(", ").Select(p => p.Split(' ')[0]).ToArray();
+        Assert.Equal(new[] { "long", "long", "short", "long" }, cKinds);
+
+        var station = PlayIntoReader(DrivingSignal.Station);
+        Assert.Equal(1, station.BlastCount);
+        Assert.StartsWith("long ", station.Heard);
+    }
+
+    [Fact]
+    public void PlayerAdaptsToCustomWhistleTimings()
+    {
+        var custom = new WhistleTiming
+        {
+            Bounce = 0.2,
+            Shortest = 0.3,
+            ShortestLong = 1.0,
+            QuietEnds = 1.6,
+            Dip = 0.5,
+        };
+        Assert.Equal(WhistleSignal.Go, PlayIntoReader(DrivingSignal.ForwardStart, custom).Signal);
+        Assert.Equal(WhistleSignal.Back, PlayIntoReader(DrivingSignal.BackStart, custom).Signal);
+        Assert.Equal(WhistleSignal.Stop, PlayIntoReader(DrivingSignal.Stop, custom).Signal);
+    }
+
+    [Fact]
+    public void PlayerPriorityAndInterruptGapAndCancel()
+    {
+        var player = new WhistlePlayer();
+        var timing = WhistleTiming.Default;
+
+        Assert.True(player.Play(DrivingSignal.Station, 0.0, timing));
+        Assert.True(player.Sample(0.1, out _));
+        // Equal priority rejected.
+        Assert.False(player.Play(DrivingSignal.Station, 0.2, timing));
+        // Higher priority (Crossing) interrupts with a clean 0.5 s silence gap.
+        Assert.True(player.Play(DrivingSignal.Crossing, 0.5, timing));
+        Assert.Equal(DrivingSignal.Crossing, player.Current);
+        Assert.False(player.Sample(0.6, out _));
+        Assert.False(player.Sample(0.95, out _));
+        Assert.True(player.Sample(1.05, out _));
+        // Lower priority rejected while Crossing is sounding.
+        Assert.False(player.Play(DrivingSignal.Stop, 1.2, timing));
+
+        player.Cancel();
+        Assert.False(player.Active);
+        Assert.False(player.Sample(1.3, out var finished));
+        Assert.False(finished);
+    }
+
+    [Fact]
+    public void DirectorSoundsForwardStartAndBackStartWithDirectionReversal()
+    {
+        var dir = new WhistleDirector();
+
+        // Standing and starting forward -> ForwardStart once.
+        var ctx = new WhistleContext
+        {
+            Now = 10.0,
+            Active = true,
+            Speed = 0.0,
+            TargetSpeed = 8.0,
+            ToStop = 200.0,
+            MovingForward = true,
+            Starting = true,
+        };
+        Assert.Equal(DrivingSignal.ForwardStart, dir.Update(in ctx));
+
+        // Next tick still slow: no duplicate start signal.
+        ctx.Now = 10.2;
+        ctx.Speed = 0.2;
+        Assert.Null(dir.Update(in ctx));
+
+        // Settle at a stand briefly (< StartCooldownSeconds), then reverse direction -> BackStart fires immediately.
+        ctx.Now = 11.0;
+        ctx.Speed = 0.0;
+        ctx.Starting = false;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 11.6;
+        Assert.Null(dir.Update(in ctx));
+
+        ctx.Now = 11.8;
+        ctx.MovingForward = false;
+        ctx.Starting = true;
+        Assert.Equal(DrivingSignal.BackStart, dir.Update(in ctx));
+
+        // Same direction again inside 6 s cooldown -> suppressed.
+        ctx.Now = 12.5;
+        ctx.Starting = false;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 13.1;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 13.3;
+        ctx.Starting = true;
+        Assert.Null(dir.Update(in ctx));
+
+        // After cooldown expires -> fires again.
+        ctx.Now = 18.0;
+        ctx.Starting = false;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 18.6;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 18.8;
+        ctx.Starting = true;
+        Assert.Equal(DrivingSignal.BackStart, dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorSoundsStopOnceOnlyAfterMovingAtSpeed()
+    {
+        var dir = new WhistleDirector();
+
+        // Slow inching (< 1.5 m/s) then stopping -> no Stop blast.
+        var ctx = new WhistleContext { Now = 0.0, Active = true, Speed = 0.0, TargetSpeed = 1.0, ToStop = 15.0, MovingForward = true, Starting = true };
+        Assert.Equal(DrivingSignal.ForwardStart, dir.Update(in ctx));
+        ctx.Now = 2.0; ctx.Speed = 1.0; ctx.Starting = false;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 4.0; ctx.Speed = 0.4; ctx.Stopping = true;
+        Assert.Null(dir.Update(in ctx));
+
+        // Now accelerate past 1.5 m/s, then brake to <= 0.6 m/s -> Stop fires once.
+        ctx.Now = 6.0; ctx.Speed = 4.0; ctx.Stopping = false;
+        Assert.Null(dir.Update(in ctx));
+        // Stalling uphill (Stopping == false) does NOT blow Stop.
+        ctx.Now = 8.0; ctx.Speed = 0.4; ctx.Stopping = false;
+        Assert.Null(dir.Update(in ctx));
+        // Actual braking stop -> fires Stop once.
+        ctx.Now = 9.0; ctx.Speed = 0.5; ctx.Stopping = true;
+        Assert.Equal(DrivingSignal.Stop, dir.Update(in ctx));
+        // Still stopping next tick -> not repeated.
+        ctx.Now = 9.2; ctx.Speed = 0.1; ctx.Stopping = true;
+        Assert.Null(dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorSoundsCrossingAheadWithDedupeAndStopShortSuppression()
+    {
+        var dir = new WhistleDirector();
+
+        // Moving at 10 m/s -> lead = Clamp(95, 60, 240) = 95 m.
+        var ctx = new WhistleContext
+        {
+            Now = 0.0,
+            Active = true,
+            Speed = 10.0,
+            TargetSpeed = 10.0,
+            ToStop = 500.0,
+            MovingForward = true,
+            HasCrossingAhead = true,
+            CrossingId = 7,
+            CrossingDistance = 120.0,
+        };
+        // Too far yet.
+        Assert.Null(dir.Update(in ctx));
+
+        // Within lead, but stopping short of the crossing -> suppressed.
+        ctx.Now = 2.0;
+        ctx.CrossingDistance = 80.0;
+        ctx.ToStop = 78.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // Clear stop past the crossing -> fires Crossing once.
+        ctx.Now = 2.2;
+        ctx.ToStop = 500.0;
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
+
+        // Same crossing next tick -> deduped.
+        ctx.Now = 3.0;
+        ctx.CrossingDistance = 70.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // Different crossing ID -> fires immediately.
+        ctx.Now = 6.0;
+        ctx.CrossingId = 8;
+        ctx.CrossingDistance = 85.0;
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
+
+        // Original crossing ID after 25 s cooldown -> fires again.
+        ctx.Now = 28.0;
+        ctx.CrossingId = 7;
+        ctx.CrossingDistance = 80.0;
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorSoundsStationFromMainLineAndSuppressesYardShunting()
+    {
+        var dir = new WhistleDirector();
+
+        // Shunting inside yard MF -> never blows Station.
+        var ctx = new WhistleContext
+        {
+            Now = 0.0,
+            Active = true,
+            Speed = 6.0,
+            TargetSpeed = 6.0,
+            ToStop = 300.0,
+            MovingForward = true,
+            OnYardTrack = true,
+            CurrentStation = "MF",
+            HasStationAhead = true,
+            StationAhead = "MF",
+            StationDistance = 100.0,
+        };
+        Assert.Null(dir.Update(in ctx));
+
+        // Leaving MF onto main line and immediately turning back toward MF (< 20 s) -> still suppressed.
+        ctx.Now = 5.0;
+        ctx.Speed = 15.0;
+        ctx.OnYardTrack = false;
+        ctx.CurrentStation = null;
+        ctx.StationAhead = "MF";
+        ctx.StationDistance = 150.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // Approach HB at 15 m/s (lead = Clamp(180, 120, 350) = 180 m).
+        ctx.Now = 6.0;
+        ctx.StationAhead = "HB";
+        ctx.StationDistance = 220.0;
+        Assert.Null(dir.Update(in ctx));
+
+        ctx.Now = 8.0;
+        ctx.StationDistance = 175.0;
+        Assert.Equal(DrivingSignal.Station, dir.Update(in ctx));
+
+        // Not repeated for HB.
+        ctx.Now = 9.0;
+        ctx.StationDistance = 150.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // After 20+ s on main line away from HB (and not pointing at HB), HB re-arms.
+        ctx.Now = 10.0;
+        ctx.HasStationAhead = false;
+        ctx.StationAhead = null;
+        Assert.Null(dir.Update(in ctx));
+
+        ctx.Now = 35.0;
+        Assert.Null(dir.Update(in ctx));
+
+        ctx.Now = 40.0;
+        ctx.HasStationAhead = true;
+        ctx.StationAhead = "HB";
+        ctx.StationDistance = 160.0;
+        Assert.Equal(DrivingSignal.Station, dir.Update(in ctx));
+
+        // Going inactive resets everything.
+        ctx.Now = 41.0;
+        ctx.Active = false;
+        Assert.Null(dir.Update(in ctx));
+    }
 }

@@ -242,10 +242,18 @@ namespace AIEngineer.Diagnostics
             }
         }
 
+        private static IEnumerator RunPart(string name, IEnumerator body)
+        {
+            var sandBefore = Session.SandSecondsForTest;
+            yield return body;
+            Line($"sand ({name}): {Session.SandSecondsForTest - sandBefore:F1} s");
+        }
+
         private static IEnumerator Run()
         {
             log = new StreamWriter(Path.Combine(FolderPath, "selftest.log"), false) { AutoFlush = true };
             startTime = Time.realtimeSinceStartup;
+            Session.SandSecondsForTest = 0;
             Line($"self-test start, game {Application.version}");
             // Real time: the game pauses under a notice when a save's player is moved to a station (Double Track's tracks).
             yield return new WaitForSecondsRealtime(20);
@@ -319,9 +327,10 @@ namespace AIEngineer.Diagnostics
                 Line($"only: {string.Join(", ", only)}");
             idleFrameTime = idleFrame;
             if (Part("settings"))
-                yield return SettingsPart();
+                yield return RunPart("settings", SettingsPart());
             if (Part("drive"))
             {
+                var driveSand = Session.SandSecondsForTest;
                 yield return Yard(session, forward: true, lengths: 2);
                 yield return Yard(session, forward: false, lengths: 2);
 
@@ -333,55 +342,70 @@ namespace AIEngineer.Diagnostics
                 yield return Road(session);
                 yield return Takeover(session);
                 yield return OffSecures(session);
+                Line($"sand (drive): {Session.SandSecondsForTest - driveSand:F1} s");
             }
             if (Part("jobs") || Part("jobqueue"))
-                yield return JobsWorked(session);
+                yield return RunPart("jobs", JobsWorked(session));
             if (Part("industry"))
-                yield return Industry(session);
+                yield return RunPart("industry", Industry(session));
             if (Part("dispatcher"))
-                yield return Dispatcher(session);
+                yield return RunPart("dispatcher", Dispatcher(session));
             if (Part("couplecars"))
-                yield return CoupleCarsPart(session);
+                yield return RunPart("couplecars", CoupleCarsPart(session));
             if (Part("tablet") || Part("windows"))
-                yield return TabletPart(session);
+                yield return RunPart("tablet", TabletPart(session));
             if (Part("steam"))
-                yield return SteamPart();
+                yield return RunPart("steam", SteamPart());
             if (Part("helper"))
-                yield return HelperPart();
+                yield return RunPart("helper", HelperPart());
             if (Part("turning"))
-                yield return TurningPart();
+                yield return RunPart("turning", TurningPart());
             if (only != null && only.Contains("motors"))
-                yield return Caught("motors", MotorsPart());
+                yield return RunPart("motors", Caught("motors", MotorsPart()));
             if (only != null && only.Contains("gradestart"))
-                yield return Caught("grade start", GradeStartPart());
+                yield return RunPart("grade start", Caught("grade start", GradeStartPart()));
             if (only != null && only.Contains("cssetout"))
-                yield return Caught("cs set-out", CsSetOutPart());
+                yield return RunPart("cs set-out", Caught("cs set-out", CsSetOutPart()));
             if (only != null && only.Contains("grip"))
-                yield return Caught("grip", GripPart());
+                yield return RunPart("grip", Caught("grip", GripPart()));
             if (only != null && only.Contains("firing"))
-                yield return Caught("firing", FiringPart());
+                yield return RunPart("firing", Caught("firing", FiringPart()));
             if (only != null && only.Contains("boarding"))
-                yield return Caught("boarding", BoardingPart());
+                yield return RunPart("boarding", Caught("boarding", BoardingPart()));
             if (only != null && only.Contains("farcars"))
-                yield return Caught("far cars", FarCarsPart());
+                yield return RunPart("far cars", Caught("far cars", FarCarsPart()));
             if (only != null && only.Contains("trainbrake"))
-                yield return Caught("train brake", TrainBrakePart());
+                yield return RunPart("train brake", Caught("train brake", TrainBrakePart()));
             if (only != null && only.Contains("cabbrake"))
-                yield return Caught("train brake in the cab", TrainBrakePart(aboard: true));
+                yield return RunPart("train brake in the cab", Caught("train brake in the cab", TrainBrakePart(aboard: true)));
             if (only != null && only.Contains("crossmap"))
-                yield return Caught("across the map", CrossMapPart(ride: false));
+                yield return RunPart("across the map", Caught("across the map", CrossMapPart(ride: false)));
             if (only != null && only.Contains("crossride"))
-                yield return Caught("across the map, riding", CrossMapPart(ride: true));
+                yield return RunPart("across the map, riding", Caught("across the map, riding", CrossMapPart(ride: true)));
             if (only != null && only.Contains("cantmove"))
-                yield return Caught("can't move", CantMovePart());
+                yield return RunPart("can't move", Caught("can't move", CantMovePart()));
             if (only != null && only.Contains("firebutton"))
-                yield return Caught("fire button", FireButtonPart());
+                yield return RunPart("fire button", Caught("fire button", FireButtonPart()));
             if (only != null && only.Contains("conductor"))
-                yield return Caught("conductor", ConductorPart());
+                yield return RunPart("conductor", Caught("conductor", ConductorPart()));
             if (only != null && only.Contains("dm3"))
-                yield return Caught("dm3", Dm3Part());
+                yield return RunPart("dm3", Caught("dm3", Dm3Part()));
+            if (only != null && only.Contains("whistle"))
+                yield return RunPart("whistle", Caught("whistle", WhistlePart()));
+            if (only != null && only.Contains("bail"))
+                yield return RunPart("bail", Caught("bail", BailAndLightPart()));
+            if (only != null && only.Contains("bail_downhill"))
+                yield return RunPart("bail_downhill", Caught("bail_downhill", BailDownhillPart()));
+            if (only != null && only.Contains("bail_extra"))
+                yield return RunPart("bail_extra", Caught("bail_extra", BailExtraPart()));
+            if (only != null && only.Contains("downhill_restart"))
+                yield return RunPart("downhill_restart", Caught("downhill_restart", DownhillRestartPart()));
+            if (only != null && only.Contains("downhill_restart_ind"))
+                yield return RunPart("downhill_restart_ind", Caught("downhill_restart_ind", DownhillRestartIndPart()));
+            if (only != null && only.Contains("icy"))
+                yield return RunPart("icy", Caught("icy", IcyRailsPart()));
 
-            Line($"slowest engineer tick {Session.SlowestTickMs:F2} ms; slowest job-run tick {Session.SlowestJobsTickMs:F2} ms");
+            Line($"slowest engineer tick {Session.SlowestTickMs:F2} ms; slowest job-run tick {Session.SlowestJobsTickMs:F2} ms; total sand {Session.SandSecondsForTest:F1} s");
             Finish();
         }
 
@@ -576,6 +600,9 @@ namespace AIEngineer.Diagnostics
             var used = new HashSet<int>();
             yield return HelperPair("helper", new[] { "LocoDE2", "LocoS060" }, new[] { false, false }, 1, false, used);
             yield return HelperPair("helper s282", new[] { "LocoS060", "LocoS282A", "LocoS282B" }, new[] { false, false, false }, 1, true, used);
+            yield return HelperPair("helper de2", new[] { "LocoS282A", "LocoS282B", "LocoDE2" }, new[] { false, false, false }, 2, false, used);
+            yield return HelperPair("helper dm3", new[] { "LocoS060", "LocoDM3" }, new[] { false, false }, 1, false, used);
+            yield return Caught("helper mu", HelperMuAndDynamicChecks(used));
         }
 
         private static readonly FieldInfo CylinderDamage = AccessTools.Field(typeof(LocoSim.Implementations.ReciprocatingSteamEngine), "waterInCylindersDamageMeter");
@@ -612,6 +639,8 @@ namespace AIEngineer.Diagnostics
             var leadControls = lead.SimController.controlsOverrider;
             var horn = leadControls.Horn;
             var ownWhistle = helperLoco.SimController.controlsOverrider.Horn;
+            var helperIsSteam = DV.ThingTypes.CarTypes.IsSteamLocomotive(helperLoco.carLivery);
+            var leadIsSteam = DV.ThingTypes.CarTypes.IsSteamLocomotive(lead.carLivery);
 
             // The lead's whistle swept from 0 to 1, as it sounds: how far a player eases the cord for a gap the ear hears.
             var sound = new WhistleSound(lead);
@@ -638,12 +667,18 @@ namespace AIEngineer.Diagnostics
             if (why != null || s == null)
             {
                 Fail(name, why ?? "no session");
+                yield return ClearSpawned(cars);
                 yield break;
             }
             var engine = helperLoco.SimController.simFlow.OrderedSimComps.OfType<LocoSim.Implementations.ReciprocatingSteamEngine>().FirstOrDefault();
             float Damage() => engine != null && CylinderDamage != null ? (float)CylinderDamage.GetValue(engine) : 0f;
             var failures = engine != null && SimParams?.GetValue(engine) is LocoSim.Implementations.SimGameParams gp && gp.DrivetrainFailuresAllowed;
-            Line($"{name}: drivetrain failures {(failures ? "allowed: water in shut cylinders would damage them" : "not allowed in this session: the damage meter can't rise")}");
+            if (helperIsSteam)
+                Line($"{name}: drivetrain failures {(failures ? "allowed: water in shut cylinders would damage them" : "not allowed in this session: the damage meter can't rise")}");
+
+            // Watch power-shift damage on manual-gearbox helpers (DM3).
+            var gearComps = helperLoco.SimController.simFlow.OrderedSimComps.OfType<LocoSim.Implementations.SmoothTransmission>().ToList();
+            var powerShiftDmg = 0f;
 
             // The player's hand on the cord, each frame. Rough: each blast quilled (swelling between
             // 70% and full), the cord bouncing (out a tenth of a second every half second), and eased
@@ -667,17 +702,21 @@ namespace AIEngineer.Diagnostics
                 }
                 horn.Set(0f);
             }
-            // Watches for its answer while the train does what it does: the most steam it took, its cocks, its cylinders' water and damage.
+            // Watches for its answer while the train does what it does: the most steam it took, its cocks, its cylinders' water and damage, and for non-steam its peak throttle and tractive effort.
             var answered = false;
             var working = 0f;
             var cocksSeen = false;
             var water = 0f;
             var damage = 0f;
+            var peakThrottle = 0f;
+            var peakForce = 0f;
             IEnumerator Watch(float seconds)
             {
                 answered = false;
                 working = 0f;
                 cocksSeen = false;
+                peakThrottle = 0f;
+                peakForce = 0f;
                 for (var t0 = Time.time; Time.time - t0 < seconds;)
                 {
                     answered |= Game.Helper.Sounding(ownWhistle) > 0.5f;
@@ -685,47 +724,77 @@ namespace AIEngineer.Diagnostics
                     cocksSeen |= s.Steam != null && s.Steam.CocksOpen;
                     water = Mathf.Max(water, s.Steam?.CylinderWater ?? 0f);
                     damage = Mathf.Max(damage, Damage());
+                    peakThrottle = Mathf.Max(peakThrottle, s.Controls.Throttle);
+                    var df = helperLoco.SimController?.wheelslipController?.DrivingForce;
+                    if (df != null)
+                        peakForce = Mathf.Max(peakForce, Mathf.Abs(df.generatedForce));
+                    for (var gi = 0; gi < gearComps.Count; gi++)
+                        powerShiftDmg = Mathf.Max(powerShiftDmg, gearComps[gi].generatedDamageReadOut?.Value ?? 0f);
                     yield return null;
                 }
             }
             float Along(Vector3 at) => Vector3.Dot(Abs(lead) - at, lead.transform.forward);
 
-            // Two long, the lead set ahead, its brakes off and throttle open: the helper answers, takes steam, and the train goes ahead.
+            // Two long, the lead set ahead, its brakes off and throttle open: the helper answers, takes power, and the train goes ahead.
             leadControls.Reverser.Set(1f);
             leadControls.IndependentBrake?.Set(0f);
             leadControls.Brake?.Set(0f);
             var at = Abs(lead);
             yield return Blow(2.4f, 2.4f);
             leadControls.Throttle.Set(0.5f);
-            yield return Watch(6);
-            var regulator = s.Controls.Throttle;
+            yield return Watch(helperIsSteam ? 6 : 8);
+            var regulator = helperIsSteam ? s.Controls.Throttle : peakThrottle;
             var moved = Along(at);
             var reverserOk = (s.Controls.Reverser > 0.5f) == (Vector3.Dot(lead.transform.forward, helperLoco.transform.forward) > 0);
-            Line($"{name} after two long: {s.Engineer.Status}; regulator {regulator:F2}, reverser {s.Controls.Reverser:F2}; answered {answered}; most steam {working:F2}; " +
-                $"cocks opened {cocksSeen}, most water in its cylinders {water:F3}, damage {damage:F3}; lead moved {moved:F1} m; {s.Steam?.Describe()}");
+            Line($"{name} after two long: {s.Engineer.Status}; throttle {s.Controls.Throttle:F2} (peak {peakThrottle:F2}, force {peakForce / 1000f:F1} kN), reverser {s.Controls.Reverser:F2}; answered {answered}; most steam {working:F2}; " +
+                $"cocks opened {cocksSeen}, most water {water:F3}, damage {damage:F3}, powerShiftDmg {powerShiftDmg:F2}; lead moved {moved:F1} m; {s.Steam?.Describe()}");
             (regulator > 0.3f && answered && reverserOk ? (Action<string, string>)Pass : Fail)($"{name} go",
-                $"two long: answered {answered}, regulator {regulator:F2} with the lead's at 0.50, reverser {s.Controls.Reverser:F2} ({(reverserOk ? "right" : "wrong")} for the way it faces); {s.Engineer.Status}");
-            (working > 0.05f && moved > 0.3f ? (Action<string, string>)Pass : Fail)($"{name} pulls", $"most steam to its cylinders {working:F2}; the lead moved {moved:F1} m ahead");
-            (cocksSeen && damage < 0.01f ? (Action<string, string>)Pass : Fail)($"{name} cocks",
-                $"cocks opened {cocksSeen} taking steam; most water in its cylinders {water:F3}, damage meter {damage:F3}; {s.Steam?.Describe()}");
-            if (s.Steam != null && s.Steam.Realistic)
+                $"two long: answered {answered}, throttle {regulator:F2} with the lead's at 0.50, reverser {s.Controls.Reverser:F2} ({(reverserOk ? "right" : "wrong")} for the way it faces); {s.Engineer.Status}");
+            if (helperIsSteam)
             {
-                var d = s.Steam.Describe();
-                (d.Contains("fireman Road") ? (Action<string, string>)Pass : Fail)($"{name} fireman", d);
+                (working > 0.05f && moved > 0.3f ? (Action<string, string>)Pass : Fail)($"{name} pulls", $"most steam to its cylinders {working:F2}; the lead moved {moved:F1} m ahead");
+                (cocksSeen && damage < 0.01f ? (Action<string, string>)Pass : Fail)($"{name} cocks",
+                    $"cocks opened {cocksSeen} taking steam; most water in its cylinders {water:F3}, damage meter {damage:F3}; {s.Steam?.Describe()}");
+                if (s.Steam != null && s.Steam.Realistic)
+                {
+                    var d = s.Steam.Describe();
+                    (d.Contains("fireman Road") ? (Action<string, string>)Pass : Fail)($"{name} fireman", d);
+                }
+            }
+            else
+            {
+                (peakThrottle > 0.3f && peakForce > 1000f && moved > 0.3f && powerShiftDmg < 0.01f ? (Action<string, string>)Pass : Fail)($"{name} pulls",
+                    $"peakThrottle {peakThrottle:F2}, peakForce {peakForce / 1000f:F1} kN, lead moved {moved:F1} m ahead, powerShiftDmg {powerShiftDmg:F2}; {s.Engineer.Status}");
+                // Non-steam helper behind steam lead: hooked-up cutoff keeps pulling; mid-gear shuts off.
+                if (leadIsSteam && s.Gearbox == null)
+                {
+                    leadControls.Reverser.Set(0.65f);
+                    yield return Watch(2);
+                    var hookedThrottle = peakThrottle;
+                    leadControls.Reverser.Set(0.5f);
+                    yield return Watch(2);
+                    var neutralThrottle = s.Controls.Throttle;
+                    leadControls.Reverser.Set(1f);
+                    Check($"{name} steam-lead cutoff/neutral",
+                        hookedThrottle > 0.3f && neutralThrottle < 0.05f,
+                        $"hooked(0.65) throttle={hookedThrottle:F2}, mid-gear(0.50) throttle={neutralThrottle:F2}");
+                }
             }
 
-            // One short, the lead shut off and its brake on: the helper shuts off.
+            // One short, the lead shut off and its brake on: the helper shuts off (only passes if it actually opened before).
             leadControls.Throttle.Set(0f);
             yield return Blow(0.7f);
             leadControls.IndependentBrake?.Set(1f);
             yield return Watch(4);
-            Line($"{name} after one short: {s.Engineer.Status}; regulator {s.Controls.Throttle:F2}; answered {answered}");
-            (s.Controls.Throttle < 0.05f && answered ? (Action<string, string>)Pass : Fail)($"{name} stop", $"one short: regulator {s.Controls.Throttle:F2}, answered {answered}; {s.Engineer.Status}");
+            Line($"{name} after one short: {s.Engineer.Status}; throttle {s.Controls.Throttle:F2}; answered {answered}");
+            (regulator > 0.3f && s.Controls.Throttle < 0.05f && answered ? (Action<string, string>)Pass : Fail)($"{name} stop",
+                $"one short: throttle {regulator:F2} -> {s.Controls.Throttle:F2}, answered {answered}; {s.Engineer.Status}");
             if (rough)
             {
                 leadControls.Throttle.Set(0f);
                 s.Stop(secure: true);
                 yield return new WaitForSeconds(2);
+                yield return ClearSpawned(cars);
                 yield break;
             }
 
@@ -752,17 +821,188 @@ namespace AIEngineer.Diagnostics
             leadControls.IndependentBrake?.Set(0f);
             at = Abs(lead);
             leadControls.Throttle.Set(0.4f);
-            yield return Watch(6);
+            yield return Watch(helperIsSteam ? 6 : 8);
             answered = answeredBack;
-            var turned = (before > 0.5f) != (s.Controls.Reverser > 0.5f);
+            var backThrottle = helperIsSteam ? s.Controls.Throttle : peakThrottle;
+            var turned = (before > 0.5f) != (s.Controls.Reverser > 0.5f) && Math.Abs(s.Controls.Reverser - 0.5f) > 0.2f;
             moved = Along(at);
-            Line($"{name} after three short: {s.Engineer.Status}; regulator {s.Controls.Throttle:F2}, reverser {before:F2} to {s.Controls.Reverser:F2}; answered {answered}; most steam {working:F2}; lead moved {moved:F1} m");
-            (turned && s.Controls.Throttle > 0.2f && answered && moved < -0.3f ? (Action<string, string>)Pass : Fail)($"{name} back",
-                $"three short: reverser {before:F2} to {s.Controls.Reverser:F2}, regulator {s.Controls.Throttle:F2}, answered {answered}, the lead moved {moved:F1} m; {s.Engineer.Status}");
+            Line($"{name} after three short: {s.Engineer.Status}; throttle {s.Controls.Throttle:F2} (peak {peakThrottle:F2}, force {peakForce / 1000f:F1} kN), reverser {before:F2} to {s.Controls.Reverser:F2}; answered {answered}; most steam {working:F2}; lead moved {moved:F1} m");
+            (turned && backThrottle > 0.2f && (helperIsSteam || peakForce > 1000f) && answered && moved < -0.3f ? (Action<string, string>)Pass : Fail)($"{name} back",
+                $"three short: reverser {before:F2} to {s.Controls.Reverser:F2}, throttle {backThrottle:F2}, force {peakForce / 1000f:F1} kN, answered {answered}, the lead moved {moved:F1} m; {s.Engineer.Status}");
             leadControls.Throttle.Set(0f);
             leadControls.IndependentBrake?.Set(1f);
             s.Stop(secure: true);
             yield return new WaitForSeconds(2);
+            yield return ClearSpawned(cars);
+        }
+
+        private static IEnumerator HelperMuAndDynamicChecks(HashSet<int> used)
+        {
+            var world = Host.World;
+            var from = PlayerManager.PlayerTransform != null ? PlayerManager.PlayerTransform.position - WorldMover.currentMove : Vector3.zero;
+            var spot1 = Dispatch.Yards(world.Network, new Vector2(from.x, from.z)).SelectMany(y => y.Tracks)
+                .FirstOrDefault(t => t.Length > 200 && !used.Contains(t.Track) && !world.Occupancy.IsOccupied(t.Track, int.MinValue) && !t.DeadEnd);
+            var dh4 = DV.Globals.G.Types.Liveries.FirstOrDefault(l => l.id == "LocoDH4");
+            var de2 = DV.Globals.G.Types.Liveries.FirstOrDefault(l => l.id == "LocoDE2");
+            var s060 = DV.Globals.G.Types.Liveries.FirstOrDefault(l => l.id == "LocoS060");
+            if (spot1 == null || dh4 == null || de2 == null || s060 == null)
+            {
+                Fail("helper mu setup", "missing track or livery");
+                yield break;
+            }
+            used.Add(spot1.Track);
+
+            // 1. DH4 lead + DE2: MU cable refuses helper, un-cabled works & shuts off on lead dynamic brake, mid-run MU connect stands helper down.
+            var cars1 = CarSpawner.Instance.SpawnCarTypesOnTrack(new List<TrainCarLivery> { dh4, de2 }, new List<bool> { false, false }, world.Network.Tracks[spot1.Track], false, false);
+            if (cars1 == null || cars1.Count < 2)
+            {
+                Fail("helper mu spawn 1", "couldn't spawn DH4 + DE2");
+                yield break;
+            }
+            {
+                var lead = cars1[0];
+                var helperLoco = cars1[1];
+                yield return new WaitForSeconds(3);
+                DV.Simulation.Controllers.StartupHelper.Startup(lead);
+                DV.Simulation.Controllers.StartupHelper.Startup(helperLoco);
+                yield return new WaitForSeconds(8);
+
+                // Ensure MU cable is connected between DH4 and DE2.
+                if (lead.rearCoupler != null && lead.rearCoupler.IsCoupled() && !MultipleUnitLink.AreLinked(lead, helperLoco))
+                    DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(lead.rearCoupler, lead.rearCoupler.coupledTo);
+                if (lead.frontCoupler != null && lead.frontCoupler.IsCoupled() && !MultipleUnitLink.AreLinked(lead, helperLoco))
+                    DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(lead.frontCoupler, lead.frontCoupler.coupledTo);
+                yield return null;
+
+                var linked = MultipleUnitLink.AreLinked(lead, helperLoco);
+                var offerLinked = Session.CanOfferHelper(helperLoco, lead);
+                var s = Host.SessionFor(helperLoco, true);
+                var refuseWhy = s?.SetHelper(lead);
+                Check("helper mu: refuses MU-linked loco",
+                    linked && !offerLinked && refuseWhy != null && refuseWhy.IndexOf("MU", StringComparison.OrdinalIgnoreCase) >= 0,
+                    $"linked={linked}, offer={offerLinked}, reason='{refuseWhy}'");
+
+                // Disconnect MU cable -> now offer & SetHelper succeed.
+                DV.MultipleUnit.MultipleUnitModule.DisconnectCablesIfMultipleUnitSupported(lead);
+                DV.MultipleUnit.MultipleUnitModule.DisconnectCablesIfMultipleUnitSupported(helperLoco);
+                yield return null;
+
+                var offerFree = Session.CanOfferHelper(helperLoco, lead);
+                var acceptWhy = s?.SetHelper(lead);
+                Check("helper mu: accepts un-cabled diesel", offerFree && acceptWhy == null, $"offer={offerFree}, why='{acceptWhy}'");
+
+                if (acceptWhy == null && s != null)
+                {
+                    var lc = lead.SimController.controlsOverrider;
+                    lc.Reverser.Set(1f);
+                    lc.IndependentBrake?.Set(0f);
+                    lc.Brake?.Set(0f);
+                    // Blow two long on DH4 horn so helper starts working.
+                    for (var b = 0; b < 2; b++)
+                    {
+                        for (var t0 = Time.time; Time.time - t0 < 2.2f;) { lc.Horn.Set(1f); yield return null; }
+                        for (var t0 = Time.time; Time.time - t0 < 0.7f;) { lc.Horn.Set(0f); yield return null; }
+                    }
+                    lc.Horn.Set(0f);
+                    lc.Throttle.Set(0.5f);
+                    yield return new WaitForSeconds(7);
+                    var pullThrottle = s.Controls.Throttle;
+
+                    // Lead applies dynamic brake -> helper shuts off (throttle 0, dynamic 0).
+                    lc.Throttle.Set(0f);
+                    lc.DynamicBrake?.Set(0.6f);
+                    yield return new WaitForSeconds(2);
+                    var dynOff = s.Controls.Throttle < 0.05f && (helperLoco.SimController.controlsOverrider.DynamicBrake?.Value ?? 0f) < 0.05f;
+                    Check("helper: shuts off on lead dynamic brake", pullThrottle > 0.3f && dynOff,
+                        $"pullThrottle={pullThrottle:F2}, duringDynBrakeThrottle={s.Controls.Throttle:F2}, status='{s.Engineer.Status}'");
+                    lc.DynamicBrake?.Set(0f);
+
+                    // Connect MU cable while helping -> helper must stand down cleanly on next tick.
+                    if (lead.rearCoupler != null && lead.rearCoupler.IsCoupled())
+                        DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(lead.rearCoupler, lead.rearCoupler.coupledTo);
+                    if (lead.frontCoupler != null && lead.frontCoupler.IsCoupled())
+                        DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(lead.frontCoupler, lead.frontCoupler.coupledTo);
+                    yield return new WaitForSeconds(1.5f);
+                    Check("helper mu: mid-run MU connect stands down",
+                        s.Helper == null && s.Engineer.Mode == EngineerMode.Off,
+                        $"mode={s.Engineer.Mode}, helperNull={s.Helper == null}");
+                }
+            }
+            yield return ClearSpawned(cars1);
+
+            // 2. Steam lead + two MU-cabled DE2s helping as one.
+            var spot2 = Dispatch.Yards(world.Network, new Vector2(from.x, from.z)).SelectMany(y => y.Tracks)
+                .FirstOrDefault(t => t.Length > 200 && !used.Contains(t.Track) && !world.Occupancy.IsOccupied(t.Track, int.MinValue) && !t.DeadEnd);
+            if (spot2 == null)
+            {
+                Fail("helper mu group setup", "no free track for S060 + 2 DE2");
+                yield break;
+            }
+            used.Add(spot2.Track);
+            var cars2 = CarSpawner.Instance.SpawnCarTypesOnTrack(new List<TrainCarLivery> { s060, de2, de2 }, new List<bool> { false, false, false }, world.Network.Tracks[spot2.Track], false, false);
+            if (cars2 == null || cars2.Count < 3)
+            {
+                Fail("helper mu group spawn", "couldn't spawn S060 + 2 DE2");
+                yield break;
+            }
+            {
+                var lead = cars2[0];
+                var d1 = cars2[1];
+                var d2 = cars2[2];
+                yield return new WaitForSeconds(3);
+                DV.Simulation.Controllers.StartupHelper.Startup(lead);
+                DV.Simulation.Controllers.StartupHelper.Startup(d1);
+                DV.Simulation.Controllers.StartupHelper.Startup(d2);
+                yield return new WaitForSeconds(10);
+
+                // Ensure DE2 #1 and DE2 #2 are MU-cabled together.
+                foreach (var c in new[] { d1.frontCoupler, d1.rearCoupler })
+                    if (c != null && c.IsCoupled() && c.coupledTo.train == d2 && !MultipleUnitLink.AreLinked(d1, d2))
+                        DV.MultipleUnit.MultipleUnitModule.ConnectCablesOfConnectedCouplersIfMultipleUnitSupported(c, c.coupledTo);
+                yield return null;
+
+                var s1 = Host.SessionFor(d1, true);
+                var s2 = Host.SessionFor(d2, true);
+                var why1 = s1?.SetHelper(lead);
+                var why2 = s2?.SetHelper(lead);
+                var offer2 = Session.CanOfferHelper(d2, lead);
+                Check("helper mu group: one helper covers MU pair",
+                    MultipleUnitLink.AreLinked(d1, d2) && why1 == null && why2 != null && !offer2,
+                    $"mu={MultipleUnitLink.AreLinked(d1, d2)}, why1='{why1}', why2='{why2}', offer2={offer2}");
+
+                if (why1 == null && s1 != null)
+                {
+                    var lc = lead.SimController.controlsOverrider;
+                    lc.Reverser.Set(1f);
+                    lc.IndependentBrake?.Set(0f);
+                    lc.Brake?.Set(0f);
+                    for (var b = 0; b < 2; b++)
+                    {
+                        for (var t0 = Time.time; Time.time - t0 < 2.2f;) { lc.Horn.Set(1f); yield return null; }
+                        for (var t0 = Time.time; Time.time - t0 < 0.7f;) { lc.Horn.Set(0f); yield return null; }
+                    }
+                    lc.Horn.Set(0f);
+                    lc.Throttle.Set(0.5f);
+                    yield return new WaitForSeconds(8);
+                    var t1 = d1.SimController.controlsOverrider.Throttle.Value;
+                    var t2 = d2.SimController.controlsOverrider.Throttle.Value;
+                    var cut1 = d1.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
+                    var cut2 = d2.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
+                    Check("helper mu group: both diesels pull and cut out brake valves",
+                        t1 > 0.3f && t2 > 0.3f && cut1 < 0.1f && cut2 < 0.1f,
+                        $"t1={t1:F2}, t2={t2:F2}, cut1={cut1:F1}, cut2={cut2:F1}");
+
+                    lc.Throttle.Set(0f);
+                    s1.Stop(secure: true);
+                    yield return new WaitForSeconds(1);
+                    var rCut1 = d1.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
+                    var rCut2 = d2.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
+                    Check("helper mu group: brake cutouts restored on stop",
+                        rCut1 > 0.9f && rCut2 > 0.9f,
+                        $"restored cut1={rCut1:F1}, cut2={rCut2:F1}");
+                }
+            }
+            yield return ClearSpawned(cars2);
         }
 
         private static void Finish()
@@ -2017,11 +2257,25 @@ namespace AIEngineer.Diagnostics
                 if (hit)
                     break;
             }
-            var detail = $"{elapsed:F0} s, status '{s.Engineer.Status}', derailed {s.Loco.derailed}, queue {s.Engineer.Queue.Count}";
+            var after = s.Read();
+            var reached = s.Engineer.Queue.Count == 0
+                && s.Engineer.Mode == EngineerMode.Waypoints
+                && after.EndA.Track == goal.Track && after.EndB.Track == goal.Track
+                && string.Equals(s.Engineer.Status, "Waiting for orders", StringComparison.Ordinal);
+            var heldShort = s.Engineer.Queue.Count > 0
+                && s.Engineer.Mode == EngineerMode.Waypoints
+                && s.Engineer.Status != null
+                && s.Engineer.Status.StartsWith("Waiting: cars ahead", StringComparison.Ordinal)
+                && Mathf.Abs(s.Loco.GetForwardSpeed()) < 0.5f;
+            var detail = $"{elapsed:F0} s, status '{s.Engineer.Status}', ends on {after.EndA.Track}/{after.EndB.Track} (goal {goal.Id} = {goal.Track}), derailed {s.Loco.derailed}, queue {s.Engineer.Queue.Count}";
             if (hit)
                 Fail(name, "hit the cut or derailed: " + detail);
+            else if (reached)
+                Pass(name, "went round it: " + detail);
+            else if (heldShort)
+                Pass(name, "held short of it: " + detail);
             else
-                Pass(name, (s.Engineer.Queue.Count == 0 ? "went round it: " : "held short of it: ") + detail);
+                Fail(name, "neither reached the track nor held short for the cars: " + detail);
         }
 
         private static IEnumerator UntilQueueEmpty(Session s, string name, float seconds)

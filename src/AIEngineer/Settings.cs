@@ -43,6 +43,10 @@ namespace AIEngineer
             Tooltip = "New engineers on steam locos leave the fire and the water to you: the\nEngineers page's Fire button starts on You. Change it there for one engineer.")]
         public bool PlayerFiresNewEngineers;
 
+        [Draw("Sound whistle and horn signals",
+            Tooltip = "Driving engineers sound rulebook whistle and horn signals: two long before\nstarting forward, three short before backing up, long-long-short-long for road\ncrossings, one long approaching a station, and one short when stopping.")]
+        public bool WhistleSignals = true;
+
         // ---- Braking ----
 
         [Header("Braking")]

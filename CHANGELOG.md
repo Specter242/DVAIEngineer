@@ -1,5 +1,24 @@
 # AI Engineer: changelog
 
+## 0.19.0 (2026-12-04)
+
+- New: helpers now work with any mix of locomotives — diesel, electric, or
+  steam helpers behind a diesel, electric, or steam lead.
+- New: the engineer sounds whistle and horn signals while driving (starting
+  off, backing up, stopping, road crossings, and approaching stations).
+- Fixed: much less sand used on dry starts, climbs, and level runs, with
+  low-sand rationing when a sandbox drops below a third full while keeping
+  braking sand on slippery rail.
+- Fixed: better handling on wet, snowy, and icy rails (including Dynamic
+  Seasons): longer braking curves, gentler brake applications to curb wheel
+  slide, and holding diesel starters through cold-weather starts.
+- Fixed: with Realistic Brakes, the engineer bails off the engine brake
+  during service applications, keeps a light locomotive on its independent
+  brake, anticipates steep downgrades, and charges the train's reservoirs
+  before releasing the brakes to start downhill.
+- Fixed: clicking a track near a yard overview capsule on the map (such as
+  CME-A3L) picks that track instead of opening the adjacent yard.
+
 ## 0.18.0 (2026-12-01)
 
 - New: diesel-mechanical locomotives (DM3, DM1U, and modded manual-gearbox

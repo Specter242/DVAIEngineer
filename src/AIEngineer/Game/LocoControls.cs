@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using AIEngineer.Core.Driving;
 using DV.CabControls.Spec;
@@ -212,6 +213,7 @@ namespace AIEngineer.Game
         private readonly ControlHand dynamicBrake;
         private readonly ControlHand reverser;
         private readonly OverridableBaseControl sander;
+        private readonly HornControl horn;
 
         // After something else eased the throttle (wheel-slip protection): no more than this until then.
         private float throttleCeiling = 1f;
@@ -245,6 +247,7 @@ namespace AIEngineer.Game
             dynamicBrake = new ControlHand(overrider?.DynamicBrake);
             reverser = new ControlHand(overrider?.Reverser);
             sander = overrider?.Sander;
+            horn = overrider?.Horn;
             hands = new[]
             {
                 ("throttle", throttle, (OverridableBaseControl)overrider?.Throttle),
@@ -395,6 +398,11 @@ namespace AIEngineer.Game
 
         public bool HasTrainBrakeControl => trainBrake.Present;
 
+        public bool HasHorn => horn != null;
+
+        /// <summary>Sets the loco's horn or whistle directly (1 blows full, 0 releases to rest); never triggers player hand-back.</summary>
+        public void SetHorn(float level) => horn?.Set(level);
+
         public bool EngineRunning
         {
             get
@@ -439,17 +447,20 @@ namespace AIEngineer.Game
 
         public void Release()
         {
-            if (cutoutBefore.HasValue)
+            if (cutoutsBefore.Count > 0)
             {
-                try
+                foreach (var kv in cutoutsBefore)
                 {
-                    overrider?.BrakeCutout?.Set(cutoutBefore.Value);
+                    try
+                    {
+                        kv.Key?.SimController?.controlsOverrider?.BrakeCutout?.Set(kv.Value);
+                    }
+                    catch (Exception e)
+                    {
+                        Main.Warn($"a helper's brake valve couldn't be put back: {e.GetBaseException().Message}");
+                    }
                 }
-                catch (Exception e)
-                {
-                    Main.Warn($"a helper's brake valve couldn't be put back: {e.GetBaseException().Message}");
-                }
-                cutoutBefore = null;
+                cutoutsBefore.Clear();
             }
             throttleCeiling = 1f;
             ceilingUntil = float.NegativeInfinity;
@@ -499,6 +510,7 @@ namespace AIEngineer.Game
                 }
             });
             Try(() => sander?.Set(0f));
+            Try(() => horn?.Set(0f));
             Release();
         }
 
@@ -521,41 +533,151 @@ namespace AIEngineer.Game
             ReleaseHandbrake();
         }
 
-        private float? cutoutBefore;
+        private readonly Dictionary<TrainCar, float> cutoutsBefore = new Dictionary<TrainCar, float>();
+
+        private void EnsureBrakeCutout(TrainCar car)
+        {
+            if (car == null || cutoutsBefore.ContainsKey(car))
+                return;
+            var cutout = car.SimController?.controlsOverrider?.BrakeCutout;
+            if (cutout == null)
+                return;
+            cutoutsBefore[car] = cutout.Value;
+            cutout.Set(0f);
+        }
 
         /// <summary>
-        /// A helper's levers, set as they come (no route, no speed control):
-        /// its regulator, its reverser (null leaves it), its loco brake. Its
-        /// automatic brake valve is cut out the first time, the lead's
-        /// handle having the train, and put back as it was on release.
+        /// Applies a helper's output for any locomotive type (steam, diesel,
+        /// electric, manual gearbox, or MU'd helper group): cuts out automatic
+        /// brake valves across the helper's MU group, never touches the train
+        /// brake, works manual gearboxes through <see cref="Gearbox"/>, enforces
+        /// standing-only reversing on non-steam locos, and sets sander and
+        /// independent brake.
         /// </summary>
-        public void Help(float regulator, float? reverserValue, float brake, float now)
+        public void ApplyHelper(HelperOutput output, bool standing, float now, double speed, bool slipping, IReadOnlyList<TrainCar> muGroup = null)
         {
-            var cutout = overrider?.BrakeCutout;
-            if (cutout != null && cutoutBefore == null)
+            EnsureBrakeCutout(loco);
+            if (muGroup != null)
+                for (var i = 0; i < muGroup.Count; i++)
+                    EnsureBrakeCutout(muGroup[i]);
+
+            var power = (float)output.Throttle;
+            var dyn = 0f;
+            if (now < ceilingUntil)
+                power = Mathf.Min(power, throttleCeiling);
+            var shifting = false;
+            if (Gearbox != null)
             {
-                cutoutBefore = cutout.Value;
-                cutout.Set(0f);
-            }
-            if (Steam && regulator < (float)SteamGear.ShutThrottle && loco != null && Math.Abs(loco.GetForwardSpeed()) >= SteamGear.MovingSpeed)
-                reverserValue = loco.GetForwardSpeed() > 0f ? 1f : 0f;
-            if (reverserValue.HasValue)
-            {
-                var tol = reverserValue.Value <= 0.01f || reverserValue.Value >= 0.99f ? 0.01f : 0.03f;
-                if (Mathf.Abs(reverser.Value - reverserValue.Value) > tol)
+                var gearOut = Gearbox.Step(throttle.Value, dynamicBrake.Value, power, dyn, speed, standing, slipping, now);
+                if (gearOut.CutPower)
                 {
-                    // A change of way only shut off.
-                    var turning = (reverser.Value > 0.5f) != (reverserValue.Value > 0.5f);
-                    if (turning)
-                    {
-                        throttle.Set(0f, now);
-                        regulator = 0f;
-                    }
-                    reverser.Set(reverserValue.Value, now);
+                    power = 0f;
+                    dyn = 0f;
+                    shifting = true;
+                }
+                else if (gearOut.ThrottleScale < 1.0)
+                {
+                    power *= (float)gearOut.ThrottleScale;
                 }
             }
-            throttle.Set(regulator, now);
-            WorkLocoBrake(brake, 0f, now);
+            var since = float.IsNaN(lastApply) ? 0f : Mathf.Max(0f, now - lastApply);
+            lastApply = now;
+            if (heldCeiling < 1f)
+            {
+                power = Mathf.Min(power, heldCeiling);
+                heldCeiling = Mathf.Min(1f, heldCeiling + HeldReopenRate * since);
+            }
+            if (!shifting && throttle.Quantized(power) > 0.05f && throttle.Value < 0.001f)
+            {
+                if (float.IsNaN(heldAtIdleSince))
+                    heldAtIdleSince = now;
+                else if (now - heldAtIdleSince > HeldAtIdle)
+                {
+                    heldAtIdleSince = now;
+                    heldCeiling = 0f;
+                    power = 0f;
+                    Main.Log($"{loco.ID}: helper throttle stays at idle with power asked (a power cut?); closing it to reset");
+                }
+            }
+            else
+                heldAtIdleSince = float.NaN;
+
+            if (Steam)
+            {
+                var wantRev = output.SteamReverser;
+                if (power < (float)SteamGear.ShutThrottle)
+                {
+                    if (wantRev.HasValue)
+                        SetHelperSteamReverser((float)wantRev.Value, now);
+                    throttle.Set(power, now);
+                }
+                else
+                {
+                    throttle.Set(power, now);
+                    if (wantRev.HasValue)
+                        SetHelperSteamReverser((float)wantRev.Value, now);
+                }
+            }
+            else
+            {
+                if (output.Forward.HasValue)
+                {
+                    var want = output.Forward.Value ? 1f : 0f;
+                    if (Mathf.Abs(reverser.Value - want) > 0.01f)
+                    {
+                        throttle.ForceZero(now);
+                        power = 0f;
+                        // Throw a non-steam reverser at a stand, or out of neutral into the
+                        // direction the train is already rolling (e.g. if the lead started
+                        // moving during the 2 s whistle end-of-signal window) — never plug-reverse.
+                        var locoV = loco != null ? loco.GetForwardSpeed() : 0f;
+                        var inNeutral = reverser.Value > 0.4f && reverser.Value < 0.6f;
+                        var rollingSameWay = output.Forward.Value ? locoV >= -0.05f : locoV <= 0.05f;
+                        if (standing || (inNeutral && rollingSameWay))
+                            reverser.Set(want, now);
+                    }
+                }
+                if (shifting)
+                    throttle.ForceZero(now);
+                else
+                    throttle.Set(power, now);
+            }
+            if (sander != null)
+            {
+                var sand = output.Sand ? 1f : 0f;
+                if (Mathf.Abs(sander.Value - sand) > 0.01f)
+                    sander.Set(sand);
+            }
+            if (shifting)
+                dynamicBrake.ForceZero(now);
+            else
+                dynamicBrake.Set(0f, now);
+            var locoBrakeOut = (float)output.LocoBrake;
+            if (shifting && standing)
+                locoBrakeOut = Mathf.Max(locoBrakeOut, 1f);
+            WorkLocoBrake(locoBrakeOut, 0f, now);
+        }
+
+        private void SetHelperSteamReverser(float want, float now)
+        {
+            var tol = want <= 0.01f || want >= 0.99f ? 0.01f : 0.03f;
+            if (Mathf.Abs(reverser.Value - want) <= tol)
+                return;
+            var turning = (reverser.Value > 0.5f) != (want > 0.5f);
+            if (turning)
+                throttle.Set(0f, now);
+            reverser.Set(want, now);
+        }
+
+        /// <summary>Leaves a helper safe when stopping: shuts off power, dynamic brake, and sander, applies its own independent brake (train brake stays the lead's).</summary>
+        public void SecureHelper(float now)
+        {
+            if (Steam && loco != null && Math.Abs(loco.GetForwardSpeed()) >= SteamGear.MovingSpeed)
+                Try(() => reverser.Set(loco.GetForwardSpeed() > 0f ? 1f : 0f, now));
+            Try(() => throttle.Set(0f, now));
+            Try(() => dynamicBrake.Set(0f, now));
+            Try(() => sander?.Set(0f));
+            Try(() => WorkLocoBrake(1f, 0f, now));
         }
 
         /// <summary>Takes off the loco's own hand brake, by its cab control so the wheel follows.</summary>
@@ -682,6 +804,55 @@ namespace AIEngineer.Game
                 locoBrakeOut = Mathf.Max(locoBrakeOut, 1f);
             WorkLocoBrake(locoBrakeOut, trainBrakeOut, now);
             WorkTrainBrake(trainBrakeOut, now, holdNoRelease: holdStandingShift);
+            if (output.BailOff && BrakesMod.Active && trainBrakeOut > 0.01f
+                && (locoBrakeOut <= 0.01f || !BrakesMod.IsManualLapIndependent(loco)))
+                BailServiceApplication(now, locoBrakeOut);
+        }
+
+        /// <summary>
+        /// Bails off the locomotive's (and any MU partners') automatic brake part
+        /// during a moving Realistic Brakes service reduction: checks cylinder
+        /// pressure before and after so each new reduction is bailed once it
+        /// builds, without spamming when already bailed. When graduated
+        /// independent spotting is active on a self-lapping engine, bails only
+        /// when automatic pressure exceeds the graduated independent target.
+        /// </summary>
+        private void BailServiceApplication(float now, float locoBrakeOut)
+        {
+            if (loco == null || now - lastBailOff < 0.5f)
+                return;
+            var bs = loco.brakeSystem;
+            if (bs != null && bs.brakePipePressure < 2.5f)
+                return;
+            var floor = locoBrakeOut <= 0.01f ? 0.15f : locoBrakeOut * 3.8f + 0.35f;
+            var cyl = BrakesMod.CylinderPressure(loco);
+            if (cyl <= floor)
+            {
+                // Also check MU-linked locos in case a partner still holds automatic cylinder pressure.
+                var set = loco.trainset;
+                if (set != null)
+                {
+                    for (var i = 0; i < set.cars.Count; i++)
+                    {
+                        var other = set.cars[i];
+                        if (other != null && other != loco && other.IsLoco && Session.AreMuLinked(loco, other))
+                        {
+                            var pCyl = BrakesMod.CylinderPressure(other);
+                            if (pCyl > cyl)
+                                cyl = pCyl;
+                        }
+                    }
+                }
+            }
+            if (cyl <= floor)
+                return;
+            var bailed = BrakesMod.BailOff(loco);
+            lastBailOff = now;
+            if (bailed >= 0.35f)
+            {
+                var after = BrakesMod.CylinderPressure(loco);
+                Main.Log($"{loco.ID}: bailed off {bailed:F1} bar of engine brake (cylinder now {after:F2} bar; train brake stays on)");
+            }
         }
 
         private void WorkLocoBrake(float level, float trainBrakeLevel, float now)
@@ -745,13 +916,19 @@ namespace AIEngineer.Game
             if (!holdNoRelease && level <= 0.01f)
                 BrakesMod.EnsureRunning(loco);
             // Manual lap: above 0.9 emergency, 0.5-0.9 apply, 0.1-0.5 lap, below release.
-            // During a standing gearbox shift (holdNoRelease), lap instead of releasing so cars
-            // never lose pipe pressure holding them on a grade.
+            // During a standing gearbox shift (holdNoRelease), or under direct-release air
+            // (American equipment on engine or cars) while an application is commanded
+            // (level > 0.01), lap instead of releasing when pipe dips slightly below target —
+            // moving H-6 to running even briefly kicks off the entire train and clears any
+            // bail-off. European/graduated-release manual-lap valves still feed up (0f) so
+            // they can graduate off or counter pipe leakage.
             var target = Mathf.Lerp(6f, 4.5f, level);
             var pipe = brakes.brakePipePressure;
             float handle;
-            if (level <= 0.01f || pipe < target - 0.12f)
+            if (level <= 0.01f)
                 handle = holdNoRelease ? 0.3f : 0f;
+            else if (pipe < target - 0.12f)
+                handle = holdNoRelease || BrakesMod.IsDirectRelease(loco) ? 0.3f : 0f;
             else if (pipe > target + 0.06f)
                 handle = 0.7f;
             else
