@@ -1,5 +1,13 @@
 # AI Engineer: changelog
 
+## 0.19.1 (2026-12-05)
+
+- Fixed: on snowy downgrades with loaded trains (Dynamic Seasons snowdrifts),
+  the engineer braked too gently and could run far past its stop. It now
+  brakes as firmly as the snowy rail allows and takes snow-covered
+  downgrades more slowly, so it stops much closer to where it should, with
+  less wheel wear. Dry and wet rail brake as before.
+
 ## 0.19.0 (2026-12-04)
 
 - New: helpers now work with any mix of locomotives — diesel, electric, or

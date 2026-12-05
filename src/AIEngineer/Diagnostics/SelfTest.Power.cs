@@ -2231,19 +2231,38 @@ namespace AIEngineer.Diagnostics
             var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
             yield return Caught("icy: DE2 winter stop", RunIcyStop(world, "icy: DE2 winter stop", level, hoppers: 0, ecsScale: 1.0f, runMeters: 620, maxOvershoot: 6.0));
             yield return Caught("icy: DE2 + 3 hoppers winter + snowdrift", RunIcyStop(world, "icy: DE2 + 3 hoppers winter + snowdrift", level, hoppers: 3, ecsScale: 0.55f, runMeters: 620, maxOvershoot: 10.0));
+            // Down a gentle grade on snowdrift rail, where the brake can hold the train without its
+            // wheels sliding: the stop as strict as on the level.
+            var gentle = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.012 && c.Grade <= 0.015)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.011 && c.Grade <= 0.016);
+            yield return Caught("icy: DE2 + 3 hoppers snowdrift, gentle downgrade", RunIcyStop(world, "icy: DE2 + 3 hoppers snowdrift, gentle downgrade", gentle, hoppers: 3, ecsScale: 0.55f, runMeters: 600, maxOvershoot: 15.0, downhill: true));
+            // Down Road 86 (2.1 %, steeper near the top) on snowdrift rail: no brake setting holds this train
+            // there without some sliding (a locked wheel brakes at 40 % of its force), so brief slides are
+            // allowed; the train mustn't run away (0.19.0 ran 720 to 784 m past, 2026-12-04).
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.018 && c.Grade <= 0.025)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.016);
+            yield return Caught("icy: DE2 + 3 hoppers snowdrift, downgrade", RunIcyStop(world, "icy: DE2 + 3 hoppers snowdrift, downgrade", grade, hoppers: 3, ecsScale: 0.55f, runMeters: 600, maxOvershoot: 100.0, downhill: true, slidesAllowed: true, maxWheelLoss: 0.05f));
 
             if (!usedSeasons)
                 SetWetness(0f);
         }
 
-        private static IEnumerator RunIcyStop(World world, string name, Slope slope, int hoppers, float ecsScale, double runMeters, double maxOvershoot)
+        private static IEnumerator RunIcyStop(World world, string name, Slope slope, int hoppers, float ecsScale, double runMeters, double maxOvershoot, bool downhill = false, bool slidesAllowed = false, float maxWheelLoss = 0.01f)
         {
             if (slope == null || Livery("LocoDE2") == null)
             {
-                Fail(name, slope == null ? "no clear level track" : "no LocoDE2 livery");
+                Fail(name, slope == null ? (downhill ? "no grade of 1 % or more, 400 m long" : "no clear level track") : "no LocoDE2 livery");
                 yield break;
             }
-            yield return BuildTrain(world, slope, new[] { "LocoDE2" }, hoppers, fromLowEnd: true, level: true);
+            if (downhill)
+            {
+                Line(string.Format(CultureInfo.InvariantCulture, "  {0}: {1}, {2:F2} % over {3:F0} m", name, slope.Name, slope.Grade * 100, slope.Length));
+                yield return BuildTrain(world, slope, new[] { "LocoDE2" }, hoppers, fromLowEnd: false, level: false, downhill: true);
+            }
+            else
+            {
+                yield return BuildTrain(world, slope, new[] { "LocoDE2" }, hoppers, fromLowEnd: true, level: true);
+            }
             var cars = builtCars;
             if (cars == null)
             {
@@ -2306,6 +2325,8 @@ namespace AIEngineer.Diagnostics
             var elapsed = 0f;
             var lastDiagSec = -1;
             var spikeLogs = 0;
+            var lastBrakeTrace = -1;
+            var slideLogs = 0;
             while (elapsed < 220f)
             {
                 yield return new WaitForSeconds(0.25f);
@@ -2332,19 +2353,46 @@ namespace AIEngineer.Diagnostics
                     LogIcyStartSample(tag, "drive", elapsed, s, loco);
                 }
                 var slide = 0f;
+                var carSlide = 0f;
                 foreach (var c in cars)
                 {
                     if (c == null || c.derailed)
                         derailed = true;
                     if (c?.adhesionController != null && c.adhesionController.wheelSlide > slide)
                         slide = c.adhesionController.wheelSlide;
+                    if (c != null && c != loco && c.adhesionController != null && c.adhesionController.wheelSlide > carSlide)
+                        carSlide = c.adhesionController.wheelSlide;
                 }
                 if (slide > peakSlide)
                     peakSlide = slide;
                 if (slide > 0.05f)
+                {
                     slidingSeconds += 0.25f;
+                    if (slideLogs < 60)
+                    {
+                        // Every slide sample: when, how fast, on which brake, loco or cars.
+                        slideLogs++;
+                        var sov = loco.SimController?.controlsOverrider;
+                        Line(string.Format(CultureInfo.InvariantCulture,
+                            "  {0} [slide t={1:F2}s]: v={2:F2} km/h train={3:F2} loco={4:F2} slideLoco={5:F2} slideCars={6:F2} status='{7}'",
+                            tag, elapsed, v * 3.6f, sov?.Brake != null ? sov.Brake.Value : -1f, sov?.IndependentBrake != null ? sov.IndependentBrake.Value : -1f,
+                            loco.adhesionController != null ? loco.adhesionController.wheelSlide : -1f, carSlide, s.Engineer.Status));
+                    }
+                }
                 if (s.Controls.Sanding && s.Controls.Throttle < 0.02f && v > 0.5f)
                     brakingSandSeen = true;
+                if (secNow > lastBrakeTrace && secNow > 15)
+                {
+                    // The braking as it goes: what each brake is set to and what slides, loco or cars.
+                    lastBrakeTrace = secNow;
+                    var ov = loco.SimController?.controlsOverrider;
+                    Line(string.Format(CultureInfo.InvariantCulture,
+                        "  {0} [brk t={1}s]: v={2:F1} target={3:F1} km/h toStop={4:F0} m train={5:F2} loco={6:F2} thr={7:F2} sand={8} adh={9:F2} slideLoco={10:F2} slideCars={11:F2} status='{12}'",
+                        tag, secNow, v * 3.6f, s.Engineer.TargetSpeed * 3.6, s.Engineer.StopAt - s.Engineer.Progress,
+                        ov?.Brake != null ? ov.Brake.Value : -1f, ov?.IndependentBrake != null ? ov.IndependentBrake.Value : -1f,
+                        s.Controls.Throttle, s.Controls.Sanding, s.State.RailAdhesion,
+                        loco.adhesionController != null ? loco.adhesionController.wheelSlide : -1f, carSlide, s.Engineer.Status));
+                }
                 if (derailed)
                     break;
                 if (s.Engineer.Queue.Count == 0 && v < 0.1f)
@@ -2366,8 +2414,8 @@ namespace AIEngineer.Diagnostics
                 && !double.IsNaN(overshoot)
                 && overshoot >= -15.0
                 && overshoot <= maxOvershoot
-                && slidingSeconds <= 3.0f
-                && wheelLoss < 0.01f;
+                && (slidesAllowed || slidingSeconds <= 3.0f)
+                && wheelLoss <= maxWheelLoss;
             var detail = string.Format(CultureInfo.InvariantCulture,
                 "{0} ({1:F0} m): minAdhesion={2:F2}, peak={3:F1} km/h, overshoot={4:F1} m, peakSlide={5:F2}, sliding={6:F2} s, brakeSand={7}, wheelLoss={8:P2}, derailed={9}, status='{10}'",
                 slope.Name, plannedRun, minAdhesion, peakSpeed * 3.6f, overshoot, peakSlide, slidingSeconds, brakingSandSeen, wheelLoss, derailed, s.Engineer.Status);

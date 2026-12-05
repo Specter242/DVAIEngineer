@@ -882,6 +882,7 @@ namespace AIEngineer.Core.Driving
             var coupling = lastLeg && wp.Action == WaypointAction.Couple;
             var legEnd = lastLeg ? waypointAt : leg.Length;
             var cap = train.DrivetrainMaxSpeed > 0 ? Math.Min(Settings.MaxSpeed, train.DrivetrainMaxSpeed) : Settings.MaxSpeed;
+            cap = Math.Min(cap, SnowDowngradeSpeed(Adhesion(train), Downhill(train, leader)));
             var stopAt = legEnd;
             var reason = lastLeg ? "waypoint" : "reversal";
             var lookahead = Math.Max(300, braking.DistanceToSlow(Math.Max(speed, cap), 0) + 150);
@@ -1444,6 +1445,7 @@ namespace AIEngineer.Core.Driving
             var cap = Mode == EngineerMode.Road ? RoadSpeed : Math.Min(Settings.YardSpeed, Settings.MaxSpeed);
             if (train.DrivetrainMaxSpeed > 0)
                 cap = Math.Min(cap, train.DrivetrainMaxSpeed);
+            cap = Math.Min(cap, SnowDowngradeSpeed(Adhesion(train), Downhill(train, leader)));
             var lookahead = Math.Max(250, braking.DistanceToSlow(Math.Max(speed, cap), 0) + 150);
 
             double progress = 0;
@@ -1693,6 +1695,24 @@ namespace AIEngineer.Core.Driving
             Status = "Stopping before it can go the other way";
             return true;
         }
+
+        /// <summary>
+        /// The most speed down a grade on rail below <see cref="SpeedController.SnowAdhesion"/>: 30 km/h at 1 %,
+        /// less 1 km/h per 0.1 % steeper, at least 15 km/h; no limit on gentler grades or better
+        /// rail. Down a grade on snow the brake that holds the speed leaves little to stop with
+        /// (a loaded DE2 at 33 km/h down 2.1 % on snowdrift kept gaining with the train brake at
+        /// 0.45, 2026-12-04), so the stop has to start from a speed the rest of the brake can take off.
+        /// </summary>
+        public static double SnowDowngradeSpeed(double adhesion, double downhill)
+        {
+            if (adhesion >= SpeedController.SnowAdhesion || downhill < 0.01)
+                return double.PositiveInfinity;
+            return Math.Max(15.0, 30.0 - 1000.0 * (downhill - 0.01)) / 3.6;
+        }
+
+        /// <summary>The grade under the train falling the way it is led, 0 on the level or uphill.</summary>
+        private static double Downhill(TrainState train, ConsistEnd leader) =>
+            Math.Max(0, leader == ConsistEnd.B ? train.RiseTowardA : -train.RiseTowardA);
 
         private static double Adhesion(TrainState train) =>
             train.RailAdhesion > 0 ? Math.Max(0.2, Math.Min(1.0, train.RailAdhesion)) : 1.0;

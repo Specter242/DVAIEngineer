@@ -591,6 +591,45 @@ namespace AIEngineer.Core.Driving
         /// <summary>Rate per second at which the anti-slide brake ceiling recovers once grip returns.</summary>
         public double SlideRecovery = 0.12;
 
+        /// <summary>
+        /// On rail below dry, how fast (per second) the brake is let rise above the adhesion cap
+        /// while it isn't slowing the train enough and no wheel slides: feeling for the rail,
+        /// as a driver would, rather than holding a cap set for the worst train.
+        /// </summary>
+        public double BrakeProbeRate = 0.06;
+
+        /// <summary>
+        /// How far under the brake at which wheels began to slide the rest of that application
+        /// stays (the brake it found the rail would take, less a margin).
+        /// </summary>
+        public double BrakeProbeBackoff = 0.10;
+
+        /// <summary>
+        /// Seconds after a slide ends before the brake may feel above where it slid again, and how fast
+        /// (per second) it then may: one slide early in a long application (taking up the brake at
+        /// 20 km/h) mustn't cap it for the whole of a snowy downgrade (it held 0.36 there and ran on, 2026-12-04).
+        /// </summary>
+        public double BrakeProbeRetryAfter = 5.0;
+        public double BrakeProbeRetryRate = 0.02;
+
+        /// <summary>
+        /// Down a snowy grade with the train still gaining over its target, how far over the brake at which
+        /// wheels began to slide it goes: a partly sliding wheel still brakes harder than one held just
+        /// under its slide (the game blends a sliding wheel's force toward 40 % of its full force), and
+        /// there nothing less holds a loaded train (Road 86 on snowdrift, 2026-12-04).
+        /// </summary>
+        public double SnowGradeSlideMargin = 0.15;
+
+        /// <summary>Grade, falling, from which <see cref="SnowGradeSlideMargin"/> applies.</summary>
+        public double SnowGradeFrom = 0.01;
+
+        /// <summary>
+        /// On snow, the least wheel slide that counts as one: the game reports any slide over zero,
+        /// and on snow the train brake gives flickers of a few thousandths that each cut the brake
+        /// (it held 0.27 down Road 86 and ran to 68 km/h, 2026-12-04).
+        /// </summary>
+        public double SnowSlideFrom = 0.05;
+
         /// <summary>Below this rail adhesion factor, proactively sand during meaningful braking.</summary>
         public double BrakeSandAdhesion = 0.70;
 
@@ -658,6 +697,14 @@ namespace AIEngineer.Core.Driving
         private double sandUntil = double.NegativeInfinity;
         // Anti-slide braking ceiling (mirrors slipCeiling for throttle) and braking sand hold.
         private double slideCeiling = 1;
+        // Feeling for the rail (BrakeProbeRate): how far over the adhesion cap the brake may now go,
+        // the most it may reach since a slide began, and the train brake last put out.
+        private double capProbe;
+        private double probeTop = 1;
+        private double lastTrainBrake;
+        private double probeUsedAt = double.NegativeInfinity;
+        // The lowest train brake at which a slide began this application (1: none yet).
+        private double slideLevel = 1;
         private double slideUntil = double.NegativeInfinity;
         private double brakeSandUntil = double.NegativeInfinity;
         private bool wasSliding;
@@ -825,6 +872,7 @@ namespace AIEngineer.Core.Driving
             slideUntil = double.NegativeInfinity;
             wasSliding = false;
             lastSlideLevel = 0;
+            ResetProbe();
             gradeStart = GradeStart.None;
         }
 
@@ -905,7 +953,64 @@ namespace AIEngineer.Core.Driving
 
         public ControlOutput Update(ControlInput input, ControlCapabilities caps)
         {
+            var output = UpdateControls(input, caps);
+            lastTrainBrake = output.TrainBrake;
+            return output;
+        }
+
+        /// <summary>
+        /// Rail adhesion under which the brake feels for the rail (<see cref="RollingBrakeCap"/>), wheel-slide
+        /// flickers are ignored, and downgrades are taken slower (Engineer.SnowDowngradeSpeed): snow drifts,
+        /// which read 0.20 to 0.30. Dry (1.0) and wet (0.50) rail, DVSeasons winter wetness (0.50 or more)
+        /// and wet rail under autumn leaves at DVSeasons' default (0.40) brake as 0.19.0 did; wet leaves at
+        /// its lowest setting (0.325) count as snow (2026-12-05).
+        /// </summary>
+        public const double SnowAdhesion = 0.35;
+
+        private void ResetProbe()
+        {
+            capProbe = 0;
+            probeTop = 1;
+            slideLevel = 1;
+        }
+
+        /// <summary>
+        /// The brake cap while rolling: the adhesion cap (more when urgent), on snow (<see cref="SnowAdhesion"/>)
+        /// let rise at <see cref="SpeedControllerTuning.BrakeProbeRate"/> while the brake wanted is more
+        /// than it and no wheel slides, never past where a slide began this application, and
+        /// always under the slide limiter's ceiling.
+        /// </summary>
+        private double RollingBrakeCap(ControlInput input, double adhesion, double adhesionBrakeCap, bool urgent, double wanted)
+        {
+            var cap = urgent && !input.WheelSliding ? Math.Min(1.0, adhesionBrakeCap + 0.20) : adhesionBrakeCap;
+            // What it found holds through a brief release (holding a speed down a grade);
+            // a new application after a while off feels for the rail afresh.
+            if (clock - probeUsedAt > 10)
+                ResetProbe();
+            probeUsedAt = clock;
+            if (adhesion >= SnowAdhesion)
+                return Math.Min(slideCeiling, cap);
+            var probed = Math.Min(probeTop, cap + capProbe);
+            // Down a snowy grade, over the target and still gaining, once a slide has shown where the rail
+            // gives: a little past it, sliding partly, rather than backing off and letting the train run on.
+            if (slideLevel < 1 && input.Uphill <= -Tuning.SnowGradeFrom && acceleration > -0.02 && wanted > probed + 0.01)
+                return Math.Min(1.0, Math.Max(probed, slideLevel + Tuning.SnowGradeSlideMargin));
+            var feeling = wanted > probed + 0.01 && !input.WheelSliding && clock >= slideUntil;
+            if (feeling && cap + capProbe < probeTop)
+                capProbe += Tuning.BrakeProbeRate * input.Dt;
+            if (feeling && probeTop < 1 && clock >= slideUntil + Tuning.BrakeProbeRetryAfter && cap + capProbe >= probeTop)
+                probeTop = Math.Min(1, probeTop + Tuning.BrakeProbeRetryRate * input.Dt);
+            return Math.Min(slideCeiling, Math.Min(probeTop, cap + capProbe));
+        }
+
+        private ControlOutput UpdateControls(ControlInput input, ControlCapabilities caps)
+        {
             var t = Tuning;
+            if (input.RailAdhesion > 0 && input.RailAdhesion < SnowAdhesion && input.WheelSliding && input.WheelSlideLevel < t.SnowSlideFrom)
+            {
+                input.WheelSliding = false;
+                input.LocoWheelSliding = false;
+            }
             var output = new ControlOutput();
             var speed = input.Speed;
             clock += input.Dt;
@@ -1199,7 +1304,7 @@ namespace AIEngineer.Core.Driving
                 UpdateSlideLimit(input, rawFinal, adhesion, Math.Abs(speed));
                 var urgentBrake = input.ToStop <= 0 || speed - input.Target > 3.0;
                 var rollingCap = Math.Abs(speed) >= t.StandingBelow
-                    ? Math.Min(slideCeiling, urgentBrake && !input.WheelSliding ? Math.Min(1.0, adhesionBrakeCap + 0.20) : adhesionBrakeCap)
+                    ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgentBrake, rawFinal)
                     : 1.0;
                 if (slow)
                 {
@@ -1714,7 +1819,7 @@ namespace AIEngineer.Core.Driving
             UpdateSlideLimit(input, brake, adhesion, Math.Abs(speed));
             var urgentProp = input.ToStop <= 0 || speed - input.Target > 3.0;
             var brakeCap = Math.Abs(speed) >= t.StandingBelow
-                ? Math.Min(slideCeiling, urgentProp && !input.WheelSliding ? Math.Min(1.0, adhesionBrakeCap + 0.20) : adhesionBrakeCap)
+                ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgentProp, brake)
                 : 1.0;
             brake = Math.Min(brake, brakeCap);
             if (slow)
@@ -1839,6 +1944,13 @@ namespace AIEngineer.Core.Driving
             }
             if (input.WheelSliding)
             {
+                // A slide beginning on rail below dry: the rest of this application stays under
+                // the train brake that started it.
+                if (!wasSliding && adhesion < SnowAdhesion && lastTrainBrake > 0)
+                {
+                    probeTop = Math.Min(probeTop, Math.Max(t.SlideFloor, lastTrainBrake - t.BrakeProbeBackoff));
+                    slideLevel = Math.Min(slideLevel, lastTrainBrake);
+                }
                 var unlocking = wasSliding && input.WheelSlideLevel > 0 && lastSlideLevel > 0
                     && input.WheelSlideLevel < lastSlideLevel * 0.80;
                 if (!unlocking)
