@@ -63,6 +63,8 @@ namespace AIEngineer.Game
             float minX = float.MaxValue, minZ = float.MaxValue, maxX = float.MinValue, maxZ = float.MinValue;
             var offsets = new List<double>();
             var points = new List<MapPoint>();
+            var yardNumbers = new Dictionary<string, int>(StringComparer.Ordinal);
+            var carTracks = 0;
 
             foreach (var track in tracks)
             {
@@ -102,6 +104,14 @@ namespace AIEngineer.Game
                 var lastPoint = set.points[set.points.Length - 1].position;
                 var index = builder.AddTrack(set.span, new MapPoint(first.x, first.z), new MapPoint(lastPoint.x, lastPoint.z), profile);
                 network.trackIndex[track] = index;
+                if (TryReadYard(track, out var yardId, out var siding))
+                {
+                    if (!yardNumbers.TryGetValue(yardId, out var yardNumber))
+                        yardNumbers[yardId] = yardNumber = yardNumbers.Count;
+                    builder.SetYard(index, yardNumber, siding);
+                    if (siding)
+                        carTracks++;
+                }
                 usable.Add(track);
                 polylines.Add(line.ToArray());
                 polyOffsets.Add(lineOffsets.ToArray());
@@ -177,7 +187,7 @@ namespace AIEngineer.Game
             }
             network.Crossings = new CrossingIndex(network);
             network.Crossings.ScanLoadedScenes();
-            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables left out, {network.Crossings.CrossingCount} crossings indexed, built in {watch.ElapsedMilliseconds} ms");
+            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables left out, {network.Crossings.CrossingCount} crossings indexed, {carTracks} car tracks in {yardNumbers.Count} yards, built in {watch.ElapsedMilliseconds} ms");
             return network;
         }
 
@@ -235,6 +245,36 @@ namespace AIEngineer.Game
             }
             var root = new Newtonsoft.Json.Linq.JObject { ["tracks"] = tracks, ["junctions"] = junctions };
             System.IO.File.WriteAllText(path, root.ToString(Newtonsoft.Json.Formatting.None));
+        }
+
+        /// <summary>
+        /// The yard a track belongs to, and whether it is one of the yard's
+        /// car tracks rather than a lead. By the game's naming first:
+        /// "[Y]_[HB]_[C-03-L]" is HB's car track C3L, "[Y]_[HB]_[--]" one of
+        /// HB's leads; a track of type M is main line through the station.
+        /// Else by its job track ID (added maps and yards), where it has one.
+        /// </summary>
+        private static bool TryReadYard(RailTrack track, out string yardId, out bool siding)
+        {
+            yardId = null;
+            siding = false;
+            if (AIEngineer.Core.Booklet.YardTrackName.TryReadStation(track.name, out yardId, out siding))
+                return true;
+            try
+            {
+                var id = track.LogicTrack()?.ID;
+                if (id == null || id.IsGeneric() || string.IsNullOrEmpty(id.yardId))
+                    return false;
+                yardId = id.yardId;
+                var parts = id.FullID.Split('-');
+                siding = parts[parts.Length - 1] != AIEngineer.Core.Booklet.YardTrackName.MainLineKind;
+                return true;
+            }
+            catch (Exception)
+            {
+                // Mapify maps and odd tracks may have no logic track.
+                return false;
+            }
         }
 
         /// <summary>Yard tracks by the game's naming: "[Y]_[station]_[...]".</summary>

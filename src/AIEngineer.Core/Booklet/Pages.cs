@@ -38,6 +38,38 @@ namespace AIEngineer.Core.Booklet
             return true;
         }
 
+        /// <summary>The game's track kind for main line through a station.</summary>
+        public const string MainLineKind = "M";
+
+        /// <summary>
+        /// The station a track's name puts it in, its leads included, and
+        /// whether it is one of the station's car tracks (any kind but main
+        /// line: "[Y]_[SM]_[A-04-S]", or an odd one such as "[Y]_[CS]_[P1]")
+        /// rather than a lead ("[Y]_[SM]_[--]"). False for a name that isn't
+        /// a yard track's.
+        /// </summary>
+        public static bool TryReadStation(string name, out string station, out bool carTrack)
+        {
+            station = null;
+            carTrack = false;
+            if (TryParse(name, out var parsed))
+            {
+                station = parsed.Station;
+                carTrack = parsed.Kind != MainLineKind;
+                return true;
+            }
+            if (string.IsNullOrEmpty(name))
+                return false;
+            var m = AnyPattern.Match(name);
+            if (!m.Success || m.Groups[1].Value == "#Y")
+                return false;
+            station = m.Groups[1].Value;
+            carTrack = m.Groups[2].Value.Trim('-').Length > 0;
+            return true;
+        }
+
+        private static readonly Regex AnyPattern = new Regex(@"^\[Y\]_\[([^\]]+)\]_\[([^\]]*)\]$", RegexOptions.CultureInvariant);
+
         /// <summary>As the booklet shows it: "SM-A4S".</summary>
         public string Display => $"{Station}-{Yard}{Number}{Kind}";
 

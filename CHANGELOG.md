@@ -1,5 +1,12 @@
 # AI Engineer: changelog
 
+## 0.19.2 (2026-12-10)
+
+- Through trains keep to the main line: an engineer passing a station now
+  goes round its industry and yard tracks instead of cutting through them,
+  unless the way round is more than about 1 km longer. Work in the yard a
+  train starts or ends in is unchanged.
+
 ## 0.19.1 (2026-12-05)
 
 - Fixed: on snowy downgrades with loaded trains (Dynamic Seasons snowdrifts),

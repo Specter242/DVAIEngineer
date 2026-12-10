@@ -130,14 +130,19 @@ namespace AIEngineer.Core.Tracks
         private readonly TrackLink[][] links;
         private readonly SpeedLimitProfile[] limits;
         private readonly JunctionInfo[] junctions;
+        private readonly int[] yards;
+        private readonly bool[] sidings;
 
-        internal TrackGraph(double[] lengths, MapPoint[] endPoints, TrackLink[][] links, SpeedLimitProfile[] limits, JunctionInfo[] junctions)
+        internal TrackGraph(double[] lengths, MapPoint[] endPoints, TrackLink[][] links, SpeedLimitProfile[] limits, JunctionInfo[] junctions,
+            int[] yards, bool[] sidings)
         {
             this.lengths = lengths;
             this.endPoints = endPoints;
             this.links = links;
             this.limits = limits;
             this.junctions = junctions;
+            this.yards = yards;
+            this.sidings = sidings;
         }
 
         public int TrackCount => lengths.Length;
@@ -156,6 +161,16 @@ namespace AIEngineer.Core.Tracks
         public SpeedLimitProfile Limits(int track) => limits[track];
 
         public JunctionInfo Junction(int junction) => junctions[junction];
+
+        /// <summary>The yard (station) a track belongs to, its leads included; -1 for the main line.</summary>
+        public int YardOf(int track) => yards[track];
+
+        /// <summary>
+        /// Whether a track is one of a yard's car tracks (loading, storage,
+        /// in, out, parking...): somewhere cars are set out and worked, not a
+        /// way through. A yard's leads and the main line are not.
+        /// </summary>
+        public bool IsSiding(int track) => sidings[track];
 
         /// <summary>The track end a link from this end arrives at, with the switch it needs, if one leads there.</summary>
         public bool TryFindLink(int fromTrack, TrackEnd fromEnd, int toTrack, out TrackLink link)
@@ -181,6 +196,8 @@ namespace AIEngineer.Core.Tracks
         private readonly List<SpeedLimitProfile> limits = new List<SpeedLimitProfile>();
         private readonly List<List<TrackLink>> links = new List<List<TrackLink>>();
         private readonly List<JunctionInfo> junctions = new List<JunctionInfo>();
+        private readonly List<int> yards = new List<int>();
+        private readonly List<bool> sidings = new List<bool>();
 
         public int AddTrack(double length, MapPoint start, MapPoint end, SpeedLimitProfile limit = null)
         {
@@ -192,7 +209,22 @@ namespace AIEngineer.Core.Tracks
             limits.Add(limit ?? SpeedLimitProfile.Unlimited);
             links.Add(new List<TrackLink>());
             links.Add(new List<TrackLink>());
+            yards.Add(-1);
+            sidings.Add(false);
             return lengths.Count - 1;
+        }
+
+        /// <summary>
+        /// Puts a track in a yard (any number of the caller's choosing, 0 or
+        /// more): one of its car tracks if <paramref name="siding"/>, else one of its leads.
+        /// </summary>
+        public void SetYard(int track, int yard, bool siding)
+        {
+            CheckTrack(track);
+            if (yard < 0)
+                throw new ArgumentOutOfRangeException(nameof(yard), yard, "A yard is numbered from 0.");
+            yards[track] = yard;
+            sidings[track] = siding;
         }
 
         /// <summary>Joins two track ends directly, as two rails butted together.</summary>
@@ -226,7 +258,7 @@ namespace AIEngineer.Core.Tracks
             var linkArrays = new TrackLink[links.Count][];
             for (var i = 0; i < links.Count; i++)
                 linkArrays[i] = links[i].ToArray();
-            return new TrackGraph(lengths.ToArray(), endPoints.ToArray(), linkArrays, limits.ToArray(), junctions.ToArray());
+            return new TrackGraph(lengths.ToArray(), endPoints.ToArray(), linkArrays, limits.ToArray(), junctions.ToArray(), yards.ToArray(), sidings.ToArray());
         }
 
         private void AddUnique(int track, TrackEnd end, TrackLink link)

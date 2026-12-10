@@ -47,12 +47,20 @@ public class RealNetworkTests
         var b = new TrackGraphBuilder();
         var tracks = doc.RootElement.GetProperty("tracks");
         var names = new List<string>();
+        var yards = new Dictionary<string, int>();
         foreach (var t in tracks.EnumerateArray())
         {
             var s = t.GetProperty("s");
             var e = t.GetProperty("e");
-            b.AddTrack(t.GetProperty("len").GetDouble(), new MapPoint(s[0].GetDouble(), s[1].GetDouble()), new MapPoint(e[0].GetDouble(), e[1].GetDouble()));
-            names.Add(t.GetProperty("name").GetString() ?? "");
+            var track = b.AddTrack(t.GetProperty("len").GetDouble(), new MapPoint(s[0].GetDouble(), s[1].GetDouble()), new MapPoint(e[0].GetDouble(), e[1].GetDouble()));
+            var name = t.GetProperty("name").GetString() ?? "";
+            names.Add(name);
+            if (AIEngineer.Core.Booklet.YardTrackName.TryReadStation(name, out var yard, out var siding))
+            {
+                if (!yards.TryGetValue(yard!, out var number))
+                    yards[yard!] = number = yards.Count;
+                b.SetYard(track, number, siding);
+            }
         }
         var index = 0;
         foreach (var t in tracks.EnumerateArray())
@@ -151,6 +159,74 @@ public class RealNetworkTests
         Assert.True(found >= tries * 0.9, $"only {found} of {tries} routes");
     }
 
+    /// <summary>
+    /// Through traffic on the real map: routes between main-line tracks,
+    /// found with and without <see cref="Router.SidingPenalty"/>. The
+    /// penalty keeps them off the car tracks of yards they pass, at no more
+    /// than a kilometer's extra running each.
+    /// </summary>
+    [Fact]
+    public void ThroughRoutesKeepOffTheCarTracksOfYardsTheyPass()
+    {
+        var path = ExportPath;
+        if (path == null)
+            return;
+        var (g, names, _) = Load(path);
+        var router = new Router(g);
+        var mainLine = Enumerable.Range(0, g.TrackCount).Where(t => g.YardOf(t) < 0 && g.Length(t) > 150).ToArray();
+        output.WriteLine($"{Enumerable.Range(0, g.TrackCount).Count(g.IsSiding)} car tracks in {Enumerable.Range(0, g.TrackCount).Select(g.YardOf).Where(y => y >= 0).Distinct().Count()} yards; {mainLine.Length} main-line tracks to route between");
+        var random = new Random(11);
+        int found = 0, before = 0, after = 0;
+        var extra = new List<double>();
+        var watch = new Stopwatch();
+        for (var k = 0; k < 400; k++)
+        {
+            var from = mainLine[random.Next(mainLine.Length)];
+            var to = mainLine[random.Next(mainLine.Length)];
+            var at = g.Length(from) / 2 - 25;
+            RouteRequest Request(double penalty) => new RouteRequest
+            {
+                EndA = new TrackPosition(from, at),
+                OutwardA = TrackDirection.Backward,
+                EndB = new TrackPosition(from, at + 50),
+                OutwardB = TrackDirection.Forward,
+                TrainLength = 50,
+                Goal = new TrackPosition(to, g.Length(to) / 2),
+                SidingPenalty = penalty,
+            };
+            var plain = router.Find(Request(0));
+            watch.Start();
+            var kept = router.Find(Request(Router.SidingPenalty));
+            watch.Stop();
+            if (plain == null || kept == null)
+            {
+                Assert.True(plain == null && kept == null, "the penalty only prices a way; it never closes one");
+                continue;
+            }
+            found++;
+            var throughPlain = plain.Legs.SelectMany(l => l.Pieces).Select(p => p.Track).Distinct().Where(g.IsSiding).ToArray();
+            var throughKept = kept.Legs.SelectMany(l => l.Pieces).Select(p => p.Track).Distinct().Where(g.IsSiding).ToArray();
+            if (throughPlain.Length > 0)
+                before++;
+            if (throughKept.Length > 0)
+            {
+                after++;
+                output.WriteLine($"  still through {string.Join(", ", throughKept.Select(t => names[t]))}: {names[from]} -> {names[to]}");
+            }
+            if (throughPlain.Length > 0 && throughKept.Length == 0)
+            {
+                extra.Add(kept.Running - plain.Running);
+                output.WriteLine($"  round {string.Join(", ", throughPlain.Select(t => names[t]))}: {kept.Running - plain.Running:F0} m more, {names[from]} -> {names[to]}");
+            }
+            Assert.True(kept.Running <= plain.Running + Router.SidingPenalty * Math.Max(1, throughPlain.Length) + 1e-6);
+        }
+        output.WriteLine($"{found} routes: {before} ran through a passing yard's car track, {after} still do; " +
+            $"rerouted {extra.Count}, {(extra.Count > 0 ? extra.Average() : 0):F0} m more on average (most {(extra.Count > 0 ? extra.Max() : 0):F0} m); " +
+            $"{watch.Elapsed.TotalMilliseconds / Math.Max(1, found):F1} ms a search");
+        Assert.True(found > 300);
+        Assert.True(after <= before);
+    }
+
     /// <summary>The router's cost on the real map is the meters the train runs, its reversals, and its shoving, each counted once.</summary>
     [Fact]
     public void TheSearchPricesShovingAsTheTrainRunsIt()
@@ -181,6 +257,7 @@ public class RealNetworkTests
                 LastLeader = k % 3 == 0 ? shoving : k % 3 == 1 ? shoving.Other() : null,
                 ShovingEnd = shoving,
                 DivergingPenalty = 0,
+                SidingPenalty = 0,
             };
             var route = router.Find(request);
             if (route == null)

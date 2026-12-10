@@ -63,6 +63,16 @@ namespace AIEngineer.Core.Routing
         /// <summary>Extra cost for running onto a track (an occupied track, say); infinity forbids it. Null for none.</summary>
         public Func<int, double> TrackPenalty;
 
+        /// <summary>
+        /// The extra cost, in meters, of running onto a car track
+        /// (<see cref="TrackGraph.IsSiding"/>: an industry's loading track, a
+        /// yard's storage track) in a yard the train is only passing through,
+        /// so through traffic keeps to the main line and the yards' leads. A
+        /// yard the train starts or ends in is its work, and costs nothing
+        /// extra. 0 for none.
+        /// </summary>
+        public double SidingPenalty = Router.SidingPenalty;
+
         /// <summary>Whether a switch may be set to a branch (not locked under another train). Null for all.</summary>
         public Func<int, int, bool> CanSetJunction;
 
@@ -128,6 +138,8 @@ namespace AIEngineer.Core.Routing
 
         /// <summary>How many tracks back from an end the train's own cars are followed for a pull clear of a switch they stand across.</summary>
         private const int MaxUnderTrain = 64;
+
+        public const double SidingPenalty = 1000;
 
         /// <summary>The least track past a switch's points a train's tail is pulled onto before going back through it, m.</summary>
         private const double MinPullClear = 5;
@@ -203,7 +215,7 @@ namespace AIEngineer.Core.Routing
             var states = new Dictionary<int, NodeState>();
             var reversalRuns = new Dictionary<int, Run>();
             var runCache = new Dictionary<int, Run>();
-            var runs = new RunSearch(request);
+            var runs = new RunSearch(request, graph);
             var backOnto = new Run[2];
             var pullsClear = new Dictionary<int, (Run Pull, List<RoutePiece> Back, double Room)>();
             var heap = new MinHeap();
@@ -408,7 +420,7 @@ namespace AIEngineer.Core.Routing
                 {
                     if (link.NeedsJunction && request.CanSetJunction != null && !request.CanSetJunction(link.Junction, link.Branch))
                         continue;
-                    var penalty = request.TrackPenalty?.Invoke(link.Track) ?? 0;
+                    var penalty = runs.EntryCost(link.Track);
                     if (double.IsPositiveInfinity(penalty))
                         continue;
                     if (link.NeedsJunction && link.Branch > 0)
@@ -492,9 +504,38 @@ namespace AIEngineer.Core.Routing
             /// <summary>Set when a search gave up at its limits rather than at the end of track: what it didn't find isn't known to be missing.</summary>
             public bool CutShort;
 
-            public RunSearch(RouteRequest request)
+            private readonly TrackGraph graph;
+            private readonly int goalTrack, trackA, trackB;
+            private readonly int goalYard, yardA, yardB;
+
+            public RunSearch(RouteRequest request, TrackGraph graph)
             {
                 Request = request;
+                this.graph = graph;
+                goalTrack = request.Goal.Track;
+                trackA = request.EndA.Track;
+                trackB = request.EndB.Track;
+                goalYard = graph.YardOf(goalTrack);
+                yardA = graph.YardOf(trackA);
+                yardB = graph.YardOf(trackB);
+            }
+
+            /// <summary>
+            /// The extra cost of running onto a track: the request's own
+            /// <see cref="RouteRequest.TrackPenalty"/>, and its
+            /// <see cref="RouteRequest.SidingPenalty"/> for a car track in a
+            /// yard the train neither starts nor ends in.
+            /// </summary>
+            public double EntryCost(int track)
+            {
+                var cost = Request.TrackPenalty?.Invoke(track) ?? 0;
+                if (Request.SidingPenalty > 0 && graph.IsSiding(track) && track != goalTrack && track != trackA && track != trackB)
+                {
+                    var yard = graph.YardOf(track);
+                    if (yard != goalYard && yard != yardA && yard != yardB)
+                        cost += Request.SidingPenalty;
+                }
+                return cost;
             }
         }
 
@@ -586,7 +627,7 @@ namespace AIEngineer.Core.Routing
             {
                 if (link.NeedsJunction && request.CanSetJunction != null && !request.CanSetJunction(link.Junction, link.Branch))
                     continue;
-                var penalty = request.TrackPenalty?.Invoke(link.Track) ?? 0;
+                var penalty = search.EntryCost(link.Track);
                 if (double.IsPositiveInfinity(penalty))
                     continue;
                 if (link.NeedsJunction && request.JunctionPenalty != null)
