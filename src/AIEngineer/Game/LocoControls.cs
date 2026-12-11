@@ -750,7 +750,7 @@ namespace AIEngineer.Game
                 var sameWay = !forward.HasValue || ((reverser.Value > 0.5f) == forward.Value && Mathf.Abs(reverser.Value - 0.5f) > 0.1f);
                 if (opposing || !sameWay)
                     power = 0f;
-                var wantRev = SteamGear.Reverser(locoSpeed, power, forward, reverser.Value);
+                var wantRev = SteamGear.Reverser(locoSpeed, power, forward, reverser.Value, output.CutoffTrim);
                 // Dropping to the corner before shutting the regulator (and cracking the regulator
                 // before hooking up) keeps Realistic Firing from ever seeing a frame hooked up
                 // with the throttle shut.

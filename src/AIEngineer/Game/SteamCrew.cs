@@ -109,6 +109,10 @@ namespace AIEngineer.Game
         private readonly Port injector, blower, damper, cocks, intake;
         // The engine's own readouts: water in its cylinders (0 to 1), their temperature, and whether one has cracked.
         private readonly Port cylinderWater, cylinderHeat, cracked;
+        // The engine's steam chest and what it is fed from (absolute bar), and its reverser as the engine reads it.
+        private readonly Port chest;
+        private readonly PortReference intakePressure, reverserControl;
+        private readonly float minCutoff, maxCutoff;
         private bool crackTold;
         private readonly float safetyValve;
         private readonly float crownSheet;
@@ -139,6 +143,11 @@ namespace AIEngineer.Game
             cylinderWater = engine?.waterInCylindersNormalizedReadOut;
             cylinderHeat = engine?.cylinderTemperatureReadOut;
             cracked = engine?.isCylinderCrackedReadOut;
+            chest = engine?.steamChestPressureReadOut;
+            intakePressure = engine?.intakePressure;
+            reverserControl = engine?.reverserControl;
+            minCutoff = engine?.minCutoff ?? 0f;
+            maxCutoff = engine?.maxCutoff ?? 0f;
             foreach (var c in flow.OrderedSimComps.OfType<ExternalControl>())
             {
                 var id = c.id.ToLowerInvariant();
@@ -222,6 +231,19 @@ namespace AIEngineer.Game
 
         /// <summary>Boiler pressure, bar.</summary>
         public float Pressure => boiler.pressureReadOut.Value;
+
+        /// <summary>
+        /// The steam chest's pressure, absolute bar; NaN if unknown. The regulator only
+        /// lets steam into the chest: what drives the pistons is this and the cutoff
+        /// (the game's <c>ReciprocatingSteamEngine</c>).
+        /// </summary>
+        public float ChestPressure => chest != null ? chest.Value : float.NaN;
+
+        /// <summary>The pressure the chest fills from (the boiler's, past the dry pipe), absolute bar; NaN if unknown.</summary>
+        public float FeedPressure => intakePressure != null ? intakePressure.Value : float.NaN;
+
+        /// <summary>The cutoff the engine works at now, 0 to 1 of the stroke; NaN if unknown.</summary>
+        public float Cutoff => reverserControl != null && maxCutoff > 0f ? Mathf.Lerp(minCutoff, maxCutoff, Mathf.Abs(reverserControl.Value)) : float.NaN;
 
         /// <summary>The pressure wanted before the train sets off, bar.</summary>
         private float StartPressure => Math.Max(4f, safetyValve * 0.45f);

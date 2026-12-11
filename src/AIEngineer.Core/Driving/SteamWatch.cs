@@ -140,11 +140,20 @@ namespace AIEngineer.Core.Driving
         public const double MovingSpeed = 0.3;
 
         /// <summary>
+        /// The most working travel a slip may take off: with less than about half
+        /// the stroke under steam a two-cylinder engine has crank angles where
+        /// neither cylinder takes steam, and can't start.
+        /// </summary>
+        public const double MostTrim = 0.4;
+
+        /// <summary>
         /// Desired reverser position (0 full reverse, 0.5 mid-gear, 1 full
         /// forward), or null to leave the reverser alone at a stand with no
-        /// ordered direction.
+        /// ordered direction. <paramref name="trim"/> keeps the working travel under
+        /// 1 minus it (a cutoff shortened after a slip); it never shortens the
+        /// corner the regulator shut drops into.
         /// </summary>
-        public static double? Reverser(double locoForwardSpeed, double throttle, bool? orderedForward, double currentReverser)
+        public static double? Reverser(double locoForwardSpeed, double throttle, bool? orderedForward, double currentReverser, double trim = 0)
         {
             var speed = Math.Abs(locoForwardSpeed);
             var moving = speed >= MovingSpeed;
@@ -165,7 +174,7 @@ namespace AIEngineer.Core.Driving
             else if (throttle < RehookThrottle && currentTravel >= 0.85)
                 travel = 1.0;
             else
-                travel = WorkingTravel(speed, throttle);
+                travel = Math.Min(WorkingTravel(speed, throttle), 1 - Math.Max(0, Math.Min(MostTrim, trim)));
 
             return forward ? 0.5 + 0.5 * travel : 0.5 - 0.5 * travel;
         }

@@ -21,6 +21,17 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public bool BailOff;
 
+        /// <summary>Whether hot traction motors (or a hot drivetrain) held the power back this tick: for the status (#249).</summary>
+        public bool HotMotors;
+        /// <summary>
+        /// A steam loco's cutoff held short of full gear after a slip: its working
+        /// reverser travel is kept under 1 minus this (0 for none; see
+        /// <see cref="SteamGear.Reverser"/>). Shutting the regulator takes pull off a
+        /// steam engine slowly, the chest driving on what it holds; a shorter cutoff
+        /// takes some off on the next stroke (#251).
+        /// </summary>
+        public double CutoffTrim;
+
         public override string ToString() =>
             $"throttle {Throttle:F2} train {TrainBrake:F2} loco {LocoBrake:F2} dynamic {DynamicBrake:F2}";
     }
@@ -84,8 +95,31 @@ namespace AIEngineer.Core.Driving
         /// <summary>The traction generator's current as a share of its limit; 0 when unknown.</summary>
         public double AmpsShare;
 
+        /// <summary>
+        /// Whether <see cref="AmpsShare"/> is read from traction motors, so their heat
+        /// is eased through the current (<see cref="ControlTuning.MotorAmpsFloor"/>);
+        /// without, <see cref="MotorHeat"/> is a mapped drivetrain temperature and caps the throttle.
+        /// </summary>
+        public bool MotorCurrentKnown;
+
         /// <summary>The most grip-limited loco's driving force as a share of what the rail will take before its wheels slip; 0 when unknown.</summary>
         public double GripShare;
+
+        /// <summary>Whether <see cref="ChestPressure"/> and <see cref="FeedPressure"/> are read: a steam loco's.</summary>
+        public bool ChestKnown;
+
+        /// <summary>A steam loco's steam chest pressure, absolute bar, as the game gives it.</summary>
+        public double ChestPressure;
+
+        /// <summary>The pressure its chest fills from (the boiler's), absolute bar.</summary>
+        public double FeedPressure;
+
+        /// <summary>The train's mass, kg; 0 when unknown.</summary>
+        public double TrainMass;
+
+        /// <summary>The driven locos' rail grip limit now, unsanded, N: the pull at which their wheels slip; 0 when unknown.</summary>
+        public double GripForce;
+
 
         /// <summary>Optional cap on the final-stop deceleration counted on, m/s² (0 uses the tuning default); used when braking a short cut on the independent alone.</summary>
         public double FinalDeceleration;
@@ -309,6 +343,12 @@ namespace AIEngineer.Core.Driving
         public double MotorEaseSpan = 15;
         public double MotorEaseFloor = 0.15;
 
+        public double MotorAmpsFloor = 0.45;
+
+        /// <summary>Traction motors still get the throttle capped from this, °C, falling to <see cref="MotorEaseFloor"/> at <see cref="MotorBackstopTo"/>.</summary>
+        public double MotorBackstopFrom = 112;
+        public double MotorBackstopTo = 117;
+
         /// <summary>
         /// Over this share of the generator's current limit the throttle opens
         /// no further, and over <see cref="AmpsMost"/> it comes back: the game
@@ -332,6 +372,38 @@ namespace AIEngineer.Core.Driving
         public double GripMost = 0.90;
         public double GripCut = 0.25;
         public double GripHold = 3;
+
+        /// <summary>
+        /// A steam start up a grade (#251) is tried only if the pull that holds the
+        /// train there (its weight down the grade and <see cref="StartRolling"/>) is
+        /// at most this share of the rail's grip, unsanded (the engineer doesn't sand
+        /// standing on the brakes, and takes up at most <see cref="StartPullMost"/> of
+        /// it); otherwise it keeps the brakes on and says the rail won't hold the
+        /// train, rather than spin and roll back. In game an S282 and 574 t on wet
+        /// 2.1 % needed 130 kN to stand where the rail held 97 kN (146 kN sanded):
+        /// counting the sand, it let the brakes off and rolled back 5.5 m.
+        /// </summary>
+        public double StartGripMost = 0.80;
+        /// <summary>How long the rail must read short of holding the train before the engineer says so, s.</summary>
+        public double RailShortFor = 2;
+        /// <summary>Rolling resistance counted on at a start, of the train's weight.</summary>
+        public double StartRolling = 0.002;
+        /// <summary>The pull a steam start takes up against the brakes: this much more than holds the train.</summary>
+        public double StartPullOver = 1.3;
+        /// <summary>... and at least this share of the rail's grip more.</summary>
+        public double StartPullMargin = 0.05;
+        /// <summary>... and never more than this share of the rail's grip unsanded, so the wheels hold as the brakes come off.</summary>
+        public double StartPullMost = 0.85;
+        /// <summary>The share of the chest aimed at that, reached, lets the brakes off.</summary>
+        public double ChestReached = 0.9;
+        /// <summary>How far ahead the chest's rise is projected against what it is to take up, s.</summary>
+        public double ChestLead = 1.0;
+        /// <summary>The working reverser travel given up on a steam loco's slip.</summary>
+        public double CutoffTrimOnSlip = 0.35;
+        /// <summary>How long the shortened cutoff holds after the last slip, s.</summary>
+        public double CutoffTrimHold = 4;
+        /// <summary>How fast the cutoff comes back after that, of the travel a second.</summary>
+        public double CutoffTrimRecovery = 0.1;
 
         /// <summary>
         /// Size of one throttle step assumed when checking whether the next
@@ -789,7 +861,7 @@ namespace AIEngineer.Core.Driving
                 : input.GripShare;
             if (input.Slipping || input.GripShare > t.GripEaseFrom || gripProjected > t.GripNextMost)
                 gripBound += input.Dt;
-            else if (Resting || throttle >= 0.9 || input.AmpsShare > t.AmpsEaseFrom || input.MotorHeat > t.MotorEaseFrom)
+            else if (Resting || throttle >= 0.9 || input.AmpsShare > AmpsEase(input) || HeatThrottleCap(input) < 1)
                 powerBound += input.Dt;
             if (tryClock >= nextSample)
             {
@@ -953,9 +1025,64 @@ namespace AIEngineer.Core.Driving
 
         public ControlOutput Update(ControlInput input, ControlCapabilities caps)
         {
+            hotLimited = false;
+            chest.Observe(input.ChestKnown ? input.ChestPressure : double.NaN, input.ChestKnown ? input.FeedPressure : double.NaN,
+                input.GripShare, input.GripForce, Math.Abs(input.Speed) < 0.05, input.Slipping, input.Dt);
             var output = UpdateControls(input, caps);
+            output.HotMotors = hotLimited;
             lastTrainBrake = output.TrainBrake;
+            output.CutoffTrim = SteamCutoffTrim(input);
             return output;
+        }
+
+        /// <summary>
+        /// A steam loco's cutoff kept short after a slip, coming back once the
+        /// wheels have held a while. Set on the slip whatever the regulator: shut,
+        /// the reverser drops into the corner all the same (<see cref="SteamGear.Reverser"/>).
+        /// </summary>
+        private double SteamCutoffTrim(ControlInput input)
+        {
+            var t = Tuning;
+            if (!chest.Known)
+            {
+                cutoffTrim = 0;
+                return 0;
+            }
+            if (input.Slipping)
+            {
+                cutoffTrim = t.CutoffTrimOnSlip;
+                trimUntil = clock + t.CutoffTrimHold;
+            }
+            else if (clock >= trimUntil)
+                cutoffTrim = Math.Max(0, cutoffTrim - t.CutoffTrimRecovery * input.Dt);
+            return cutoffTrim;
+        }
+
+        /// <summary>The pull, N, that holds the train where it stands on <paramref name="uphill"/>; NaN when its mass is unknown.</summary>
+        private double HoldingPull(ControlInput input) =>
+            input.TrainMass > 0 ? input.TrainMass * 9.81 * (Math.Max(0, input.Uphill) + Tuning.StartRolling) : double.NaN;
+
+        /// <summary>
+        /// For a steam start up a grade: the chest gauge pressure, bar, to take up
+        /// against the brakes (NaN to work the regulator as for any loco, while the
+        /// pull per bar isn't learned yet or the figures aren't known), and whether
+        /// the rail can hold the train at all.
+        /// </summary>
+        private double SteamStartChest(ControlInput input, out bool railHolds)
+        {
+            var t = Tuning;
+            railHolds = true;
+            var hold = HoldingPull(input);
+            if (!chest.Known || double.IsNaN(hold) || input.GripForce <= 0)
+                return double.NaN;
+            if (hold > t.StartGripMost * input.GripForce)
+            {
+                railHolds = false;
+                return double.NaN;
+            }
+            var pull = Math.Max(hold * t.StartPullOver, hold + t.StartPullMargin * input.GripForce);
+            pull = Math.Max(hold, Math.Min(pull, t.StartPullMost * input.GripForce));
+            return chest.ChestFor(pull);
         }
 
         /// <summary>
@@ -966,6 +1093,41 @@ namespace AIEngineer.Core.Driving
         /// its lowest setting (0.325) count as snow (2026-12-05).
         /// </summary>
         public const double SnowAdhesion = 0.35;
+
+        // Whether hot motors held the power back on this tick.
+        private bool hotLimited;
+
+        /// <summary>
+        /// The generator band's lower edge now: <see cref="ControlTuning.AmpsEaseFrom"/>,
+        /// slid down toward <see cref="ControlTuning.MotorAmpsFloor"/> as traction motors heat.
+        /// </summary>
+        private double AmpsEase(ControlInput input)
+        {
+            var t = Tuning;
+            if (!input.MotorCurrentKnown || input.MotorHeat <= t.MotorEaseFrom)
+                return t.AmpsEaseFrom;
+            var f = Math.Min(1, (input.MotorHeat - t.MotorEaseFrom) / Math.Max(1e-6, t.MotorEaseSpan));
+            return t.AmpsEaseFrom - f * (t.AmpsEaseFrom - Math.Min(t.AmpsEaseFrom, t.MotorAmpsFloor));
+        }
+
+        /// <summary>The band's upper edge, the same distance above <see cref="AmpsEase"/> as the cool band's.</summary>
+        private double AmpsMost(ControlInput input) => AmpsEase(input) + (Tuning.AmpsMost - Tuning.AmpsEaseFrom);
+
+        /// <summary>
+        /// The most throttle heat allows: from <see cref="ControlTuning.MotorEaseFrom"/> for a
+        /// drivetrain without a current reading, and only as a backstop for traction motors.
+        /// </summary>
+        private double HeatThrottleCap(ControlInput input)
+        {
+            var t = Tuning;
+            if (!input.MotorCurrentKnown)
+                return input.MotorHeat > t.MotorEaseFrom
+                    ? Math.Max(t.MotorEaseFloor, 1 - (input.MotorHeat - t.MotorEaseFrom) / t.MotorEaseSpan)
+                    : 1;
+            return input.MotorHeat > t.MotorBackstopFrom
+                ? Math.Max(t.MotorEaseFloor, 1 - (input.MotorHeat - t.MotorBackstopFrom) / Math.Max(1e-6, t.MotorBackstopTo - t.MotorBackstopFrom))
+                : 1;
+        }
 
         private void ResetProbe()
         {
@@ -1233,7 +1395,10 @@ namespace AIEngineer.Core.Driving
             }
             if (gradeStart != GradeStart.None)
             {
-                // The cars are free: the power taken up carries on from where it stands.
+                // The cars are free: the power taken up carries on from where it stands (a steam
+                // loco's from the regulator that took up its chest, shut while the brakes came off).
+                throttle = Math.Max(throttle, startRegulator);
+                startRegulator = 0;
                 integral = Math.Max(integral, throttle);
                 var startUnsanded = Math.Max(input.GripShare, input.UnsandedGripShare);
                 var startPoor = adhesion < t.PoorRailAdhesion;
@@ -1572,15 +1737,14 @@ namespace AIEngineer.Core.Driving
                 }
                 wasSlipping = input.Slipping;
                 lastSlipLevel = input.Slipping ? input.SlipLevel : 0;
-                // Hot motors: as much as they can take and no more, however far short the train is.
-                if (input.MotorHeat > t.MotorEaseFrom)
+                // Hot motors: as much as they can take and no more, however far short the train is
+                // (by the current for traction motors, below; the throttle here is their backstop).
+                var heatCap = HeatThrottleCap(input);
+                if (throttle > heatCap)
                 {
-                    var most = Math.Max(t.MotorEaseFloor, 1 - (input.MotorHeat - t.MotorEaseFrom) / t.MotorEaseSpan);
-                    if (throttle > most)
-                    {
-                        throttle = most;
-                        integral = Math.Min(integral, throttle);
-                    }
+                    throttle = heatCap;
+                    integral = Math.Min(integral, throttle);
+                    hotLimited = true;
                 }
                 // Near the rail's grip (when not already cutting for active slip): no more
                 // (including when the next notch would overshoot GripNextMost once moving),
@@ -1643,12 +1807,21 @@ namespace AIEngineer.Core.Driving
                     if (gripNear || testingUnsanded)
                         integral = Math.Min(integral, throttle);
                 }
-                // Near the generator's limit: no more, and over it, less.
-                if (input.AmpsShare > t.AmpsEaseFrom && throttle > throttleWas)
+                // Near the generator's limit (lower as the motors heat): no more, and over it, less.
+                var ampsEase = AmpsEase(input);
+                if (input.AmpsShare > ampsEase && throttle > throttleWas)
+                {
                     throttle = throttleWas;
-                if (input.AmpsShare > t.AmpsMost)
+                    if (ampsEase < t.AmpsEaseFrom)
+                        hotLimited = true;
+                }
+                if (input.AmpsShare > AmpsMost(input))
+                {
                     throttle = Math.Max(0, Math.Min(throttle, throttleWas) - t.SlipCut * input.Dt);
-                if (input.AmpsShare > t.AmpsEaseFrom)
+                    if (ampsEase < t.AmpsEaseFrom)
+                        hotLimited = true;
+                }
+                if (input.AmpsShare > ampsEase)
                     integral = Math.Min(integral, throttle);
                 if (clock < slipUntil)
                     integral = Math.Min(integral, throttle);
@@ -1993,6 +2166,15 @@ namespace AIEngineer.Core.Driving
 
         private GradeStart gradeStart;
         private bool holdHard;
+        private readonly SteamChest chest = new SteamChest();
+        private double startChest = double.NaN;
+        private double startRegulator;
+        private double railShortFor;
+        private double cutoffTrim;
+        private double trimUntil = double.NegativeInfinity;
+
+        /// <summary>The steam chest as the controller last read it.</summary>
+        public SteamChest Chest => chest;
         private double gradeSandUntil = double.NegativeInfinity;
 
         /// <summary>
@@ -2007,10 +2189,19 @@ namespace AIEngineer.Core.Driving
             var t = Tuning;
             Watch(input, input.Speed);
             var want = Math.Min(t.GradeStartMost, t.GradeStartPower + t.GradeStartPerGrade * input.Uphill);
-            if (input.MotorHeat > t.MotorEaseFrom)
-                want = Math.Min(want, Math.Max(t.MotorEaseFloor, 1 - (input.MotorHeat - t.MotorEaseFrom) / t.MotorEaseSpan));
+            var heatCap = HeatThrottleCap(input);
+            if (want > heatCap)
+            {
+                want = heatCap;
+                hotLimited = true;
+            }
             if (gradeStart == GradeStart.None)
+            {
                 gradeStart = GradeStart.Against;
+                startChest = double.NaN;
+                startRegulator = 0;
+                railShortFor = 0;
+            }
             if (input.PowerCut)
             {
                 // Keep both brakes firmly applied until the manual gearbox has engaged and restored traction.
@@ -2024,14 +2215,44 @@ namespace AIEngineer.Core.Driving
             var nextTakeUpGrip = !continuousThrottle && poorRail && throttle >= 0.08 && throttle <= 0.20 && input.GripShare > 0.55
                 ? input.GripShare * (throttle + t.GripStep) / throttle
                 : input.GripShare;
-            if (input.AmpsShare > t.AmpsMost || input.Slipping)
+            // Steam: standing, any regulator at all fills the chest to the boiler's pressure, and the
+            // chest is what pulls. Find first whether the rail can hold the train here at all; then take
+            // up the chest to what the grade needs and shut the regulator there (the chest holds what
+            // it has), and only then let the brakes off.
+            // The chest aimed at is kept through the release: standing, a regulator opened again
+            // would fill the chest to the boiler's pressure all the same.
+            if (chest.Known && gradeStart == GradeStart.Against)
+            {
+                startChest = SteamStartChest(input, out var railHolds);
+                railShortFor = railHolds ? 0 : railShortFor + input.Dt;
+                if (!railHolds)
+                {
+                    throttle = 0;
+                    integral = 0;
+                    if (railShortFor >= t.RailShortFor && CantMove == CantMove.No)
+                        CantMove = CantMove.RailWontHold;
+                    TakingUpPower = true;
+                    return new ControlOutput { LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake, Sand = false };
+                }
+            }
+            else if (!chest.Known)
+                startChest = double.NaN;
+            var steamChest = startChest;
+            var chestTakenUp = !double.IsNaN(steamChest) && chest.WillReach(steamChest, t.ChestLead);
+            if (chestTakenUp)
+                startRegulator = Math.Max(startRegulator, throttle);
+            if (input.AmpsShare > AmpsMost(input) || input.Slipping)
                 throttle = Math.Max(0, throttle - t.SlipCut * input.Dt);
-            else if (input.AmpsShare <= t.AmpsEaseFrom && input.GripShare <= t.GripTakeUp && nextTakeUpGrip <= 1.05 && input.Speed < 0.05)
+            else if (chestTakenUp)
+                throttle = 0;
+            else if (input.AmpsShare <= AmpsEase(input) && input.GripShare <= t.GripTakeUp && nextTakeUpGrip <= 1.05 && input.Speed < 0.05)
                 throttle = Math.Min(want, throttle + t.ThrottleRate * input.Dt);
             integral = throttle;
             // Once power is up, current/grip is at its take-up limit, or the train is already pulling
             // forward uphill against the brakes, release the train brake so the line can charge.
-            if (gradeStart == GradeStart.Against && (throttle >= want - 1e-9 || input.AmpsShare > t.AmpsEaseFrom || input.GripShare > t.GripTakeUp || nextTakeUpGrip > 1.05 || input.Speed >= 0.05))
+            // A steam loco whose pull per bar is learned goes on its chest instead of its regulator.
+            var poweredUp = chest.Known && !double.IsNaN(steamChest) ? chest.Pressure >= t.ChestReached * steamChest : throttle >= want - 1e-9;
+            if (gradeStart == GradeStart.Against && (poweredUp || input.AmpsShare > AmpsEase(input) || input.GripShare > t.GripTakeUp || nextTakeUpGrip > 1.05 || input.Speed >= 0.05))
                 gradeStart = GradeStart.Releasing;
             if (gradeStart == GradeStart.Against)
             {
@@ -2077,5 +2298,7 @@ namespace AIEngineer.Core.Driving
         Unknown,
         /// <summary>Crept past the air-wait hold limit on a grade with every hand brake set while trying to charge.</summary>
         HoldCharge,
+        /// <summary>A steam start not tried: holding the train on the grade would take more than the rail's grip (#251).</summary>
+        RailWontHold,
     }
 }

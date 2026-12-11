@@ -1,5 +1,12 @@
 # AI Engineer: changelog
 
+## 0.19.3 (2026-12-11)
+
+- Fixed: less horn/whistle spam while shunting in yards and across crossings.
+- Fixed: DE2/DE6 limit motor current as traction motors heat instead of crawling on long climbs.
+- Fixed: releases the independent brake on a hauled dead locomotive with no MU cables.
+- Fixed: uphill steam starts build only the steam chest pressure needed for the grade, hold brakes if wet rail can't take the train, and briefly shorten cutoff on wheel slip.
+
 ## 0.19.2 (2026-12-10)
 
 - Through trains keep to the main line: an engineer passing a station now

@@ -75,11 +75,26 @@ namespace AIEngineer.Core.Driving
         /// <summary>The loco's traction generator current as a share of its limit; 0 if it has none.</summary>
         public double MotorAmpsShare;
 
+        /// <summary>Whether the loco has traction motors whose current is read (<see cref="MotorAmpsShare"/>), so <see cref="MotorHeat"/> is theirs.</summary>
+        public bool HasMotorCurrent;
+
         /// <summary>How much higher end A stands than end B, over the train's length: the grade it stands on toward A.</summary>
         public double RiseTowardA;
 
         /// <summary>Whether the loco runs on steam, so there are no motors to rest.</summary>
         public bool Steam;
+
+        /// <summary>A steam loco's steam chest pressure, absolute bar; NaN when not read.</summary>
+        public double SteamChest;
+
+        /// <summary>The pressure its chest fills from (the boiler's), absolute bar; NaN when not read.</summary>
+        public double SteamFeed;
+
+        /// <summary>The train's mass, kg; 0 when unknown.</summary>
+        public double TrainMass;
+
+        /// <summary>The driven locos' rail grip limit now, unsanded, N; 0 when unknown.</summary>
+        public double GripForce;
 
         public ControlCapabilities Controls;
 
@@ -980,7 +995,13 @@ namespace AIEngineer.Core.Driving
                 MotorHeat = train.MotorHeat,
                 Uphill = uphill,
                 AmpsShare = train.MotorAmpsShare,
+                MotorCurrentKnown = train.HasMotorCurrent,
                 GripShare = train.GripShare,
+                ChestKnown = train.Steam && train.SteamFeed > 1 && !double.IsNaN(train.SteamChest),
+                ChestPressure = train.SteamChest,
+                FeedPressure = train.SteamFeed,
+                TrainMass = train.TrainMass,
+                GripForce = train.GripForce,
                 FinalDeceleration = FinalDecelerationFor(train, braking),
                 UnsandedGripShare = train.UnsandedGripShare,
                 PowerCut = train.PowerCut,
@@ -1108,7 +1129,13 @@ namespace AIEngineer.Core.Driving
                     MotorHeat = train.MotorHeat,
                     Uphill = uphill,
                     AmpsShare = train.MotorAmpsShare,
+                MotorCurrentKnown = train.HasMotorCurrent,
                     GripShare = train.GripShare,
+                    ChestKnown = train.Steam && train.SteamFeed > 1 && !double.IsNaN(train.SteamChest),
+                    ChestPressure = train.SteamChest,
+                    FeedPressure = train.SteamFeed,
+                    TrainMass = train.TrainMass,
+                    GripForce = train.GripForce,
                     UnsandedGripShare = train.UnsandedGripShare,
                     PowerCut = train.PowerCut,
                     LocoMassShare = train.LocoMassShare,
@@ -1523,7 +1550,13 @@ namespace AIEngineer.Core.Driving
                 MotorHeat = train.MotorHeat,
                 Uphill = uphill,
                 AmpsShare = train.MotorAmpsShare,
+                MotorCurrentKnown = train.HasMotorCurrent,
                 GripShare = train.GripShare,
+                ChestKnown = train.Steam && train.SteamFeed > 1 && !double.IsNaN(train.SteamChest),
+                ChestPressure = train.SteamChest,
+                FeedPressure = train.SteamFeed,
+                TrainMass = train.TrainMass,
+                GripForce = train.GripForce,
                 FinalDeceleration = FinalDecelerationFor(train, braking),
                 UnsandedGripShare = train.UnsandedGripShare,
                 PowerCut = train.PowerCut,
@@ -1554,7 +1587,11 @@ namespace AIEngineer.Core.Driving
             }
             else
             {
-                if (Mode == EngineerMode.Road)
+                // Said for a few seconds after hot motors last held the power back, so it doesn't flicker.
+                hotSaid = output.Controls.HotMotors ? HotSaidSeconds : Math.Max(0, hotSaid - dt);
+                if (Mode == EngineerMode.Road && hotSaid > 0)
+                    Say(train.HasMotorCurrent ? StatusKind.RoadHot : StatusKind.RoadHotDrivetrain, (int)Math.Round(cap * 3.6), (int)Math.Round(train.MotorHeat));
+                else if (Mode == EngineerMode.Road)
                     Say(StatusKind.Road, (int)Math.Round(cap * 3.6));
                 else
                     Say(StatusKind.YardMove, (int)Math.Round(Math.Max(0, stopAt - progress)));
@@ -1569,8 +1606,13 @@ namespace AIEngineer.Core.Driving
             Running,
             RunningIn,
             Road,
+            RoadHot,
+            RoadHotDrivetrain,
             YardMove,
         }
+
+        private const double HotSaidSeconds = 5;
+        private double hotSaid;
 
         private StatusKind saidKind;
         private int saidFigure;
@@ -1578,14 +1620,17 @@ namespace AIEngineer.Core.Driving
         private Waypoint saidFor;
         private string said;
 
-        private void Say(StatusKind kind, int figure)
+        private void Say(StatusKind kind, int figure, int of = 0)
         {
-            if (kind != saidKind || figure != saidFigure || !ReferenceEquals(Status, said))
+            if (kind != saidKind || figure != saidFigure || of != saidOf || !ReferenceEquals(Status, said))
             {
                 saidKind = kind;
                 saidFigure = figure;
+                saidOf = of;
                 said = kind == StatusKind.RunningIn ? $"Running in to couple, {figure} m"
                     : kind == StatusKind.Road ? $"Road, {figure} km/h"
+                    : kind == StatusKind.RoadHot ? $"Road, {figure} km/h; easing off: traction motors {of} °C"
+                    : kind == StatusKind.RoadHotDrivetrain ? $"Road, {figure} km/h; easing off: drivetrain hot"
                     : $"Yard move, {figure} m to go";
             }
             Status = said;

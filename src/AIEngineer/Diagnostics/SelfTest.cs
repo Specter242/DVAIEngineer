@@ -362,8 +362,12 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("turning", TurningPart());
             if (only != null && only.Contains("motors"))
                 yield return RunPart("motors", Caught("motors", MotorsPart()));
+            if (only != null && only.Contains("deadloco"))
+                yield return RunPart("dead loco", Caught("dead loco", DeadLocoPart()));
             if (only != null && only.Contains("gradestart"))
                 yield return RunPart("grade start", Caught("grade start", GradeStartPart()));
+            if (only != null && only.Contains("steamstart"))
+                yield return RunPart("steam start", Caught("steam start", SteamStartPart()));
             if (only != null && only.Contains("cssetout"))
                 yield return RunPart("cs set-out", Caught("cs set-out", CsSetOutPart()));
             if (only != null && only.Contains("grip"))

@@ -444,6 +444,28 @@ namespace AIEngineer.Core.Driving
         public const double CrossingRepeatCooldownSeconds = 25.0;
         public const double StationRearmMainlineSeconds = 20.0;
 
+        /// <summary>
+        /// How far, m, a train must run off a station's tracks before approaching
+        /// it again sounds one long (#248: shunting an industry over its lead
+        /// re-armed it every time it stood 20 s off the industry's tracks).
+        /// </summary>
+        public const double StationRearmMeters = 500.0;
+
+        /// <summary>
+        /// How far the train must actually get from where it stood at a start signal before the
+        /// same direction's start signal can sound again (#248: a heavy train
+        /// struggling to start on a grade blew two long every 6 s until it moved).
+        /// </summary>
+        public const double StartRearmMeters = 5.0;
+
+        /// <summary>On a yard or station track, the least time between two start signals, whichever way (#248).</summary>
+        public const double YardStartGapSeconds = 45.0;
+
+        /// <summary>On a yard or station track, how long one crossing stays sounded while shunting back and forth over it (#248).</summary>
+        public const double YardCrossingRepeatCooldownSeconds = 120.0;
+
+        private const double MaxTickSeconds = 2.0;
+
         private const int RecentCrossingsCapacity = 8;
 
         private readonly int[] recentCrossingIds = new int[RecentCrossingsCapacity];
@@ -458,6 +480,12 @@ namespace AIEngineer.Core.Driving
         private double lastStartAt = double.NegativeInfinity;
         private string lastAnnouncedStation;
         private double leftStationAt = double.NaN;
+        private double leftStationRun;
+        private double lastTickAt = double.NaN;
+        // Where the train is along its own line (signed, from the speed toward end A) and where it was at the last start signal.
+        private double travel;
+        private double travelAtStart = double.NaN;
+        private bool movedSinceStart = true;
 
         public WhistleDirector()
         {
@@ -474,6 +502,10 @@ namespace AIEngineer.Core.Driving
             lastStartAt = double.NegativeInfinity;
             lastAnnouncedStation = null;
             leftStationAt = double.NaN;
+            lastTickAt = double.NaN;
+            travel = 0;
+            travelAtStart = double.NaN;
+            movedSinceStart = true;
             recentCrossingNext = 0;
             for (var i = 0; i < RecentCrossingsCapacity; i++)
             {
@@ -501,6 +533,20 @@ namespace AIEngineer.Core.Driving
                     lastAnnouncedStation = ctx.CurrentStation;
             }
 
+            // Where the train has got to: signed, so creeping back and forth at a stall nets out.
+            if (!double.IsNaN(lastTickAt))
+            {
+                var dt = ctx.Now - lastTickAt;
+                if (dt > 0)
+                {
+                    travel += ctx.Speed * Math.Min(dt, MaxTickSeconds);
+                    leftStationRun += absSpeed * Math.Min(dt, MaxTickSeconds);
+                }
+            }
+            lastTickAt = ctx.Now;
+            if (!movedSinceStart && Math.Abs(travel - travelAtStart) >= StartRearmMeters)
+                movedSinceStart = true;
+
             // Track standing settlement and stop arming.
             if (absSpeed >= ArmStopSpeed)
                 armedStop = true;
@@ -527,8 +573,12 @@ namespace AIEngineer.Core.Driving
             else if (lastAnnouncedStation != null)
             {
                 if (double.IsNaN(leftStationAt))
+                {
                     leftStationAt = ctx.Now;
+                    leftStationRun = 0;
+                }
                 else if (ctx.Now - leftStationAt >= StationRearmMainlineSeconds
+                    && leftStationRun >= StationRearmMeters
                     && (!ctx.HasStationAhead || !string.Equals(ctx.StationAhead, lastAnnouncedStation, StringComparison.Ordinal)))
                 {
                     lastAnnouncedStation = null;
@@ -541,31 +591,43 @@ namespace AIEngineer.Core.Driving
                 && ctx.CrossingDistance < ctx.ToStop - 5.0)
             {
                 var lead = Clamp(absSpeed * 9.5, 60.0, 240.0);
-                if (ctx.CrossingDistance <= lead && !WasCrossingRecentlySounded(ctx.CrossingId, ctx.Now))
+                var cooldown = ctx.OnYardTrack ? YardCrossingRepeatCooldownSeconds : CrossingRepeatCooldownSeconds;
+                if (ctx.CrossingDistance <= lead && !WasCrossingRecentlySounded(ctx.CrossingId, ctx.Now, cooldown))
                 {
                     RememberCrossing(ctx.CrossingId, ctx.Now);
                     return DrivingSignal.Crossing;
                 }
             }
 
-            // 2. Stopping (once per stop, after moving at speed).
+            // 2. Stopping (once per stop, after moving at speed); not on a yard or
+            // station track, where it would add a blast to every shunting move (#248).
             if (armedStop && ctx.Stopping && absSpeed <= StopBlowSpeed)
             {
                 armedStop = false;
-                return DrivingSignal.Stop;
+                if (!ctx.OnYardTrack)
+                    return DrivingSignal.Stop;
             }
 
             // 3. Starting off forward (two long) or backing up (three short).
             if (wasStanding && ctx.Starting && absSpeed < 1.0)
             {
+                // Once per start: the same direction sounds again only after the
+                // train has really moved, so a start that stalls or slips doesn't
+                // repeat; in a yard, starts are spaced whichever way they go (#248).
                 var directionChanged = lastStartForward.HasValue && lastStartForward.Value != ctx.MovingForward;
-                if (directionChanged || ctx.Now - lastStartAt >= StartCooldownSeconds)
+                var sinceLast = ctx.Now - lastStartAt;
+                var allowed = directionChanged || (movedSinceStart && sinceLast >= StartCooldownSeconds);
+                if (ctx.OnYardTrack && sinceLast < YardStartGapSeconds)
+                    allowed = false;
+                if (allowed)
                 {
                     wasStanding = false;
                     standingSince = double.NaN;
                     armedStop = false;
                     lastStartForward = ctx.MovingForward;
                     lastStartAt = ctx.Now;
+                    travelAtStart = travel;
+                    movedSinceStart = false;
                     return ctx.MovingForward ? DrivingSignal.ForwardStart : DrivingSignal.BackStart;
                 }
                 wasStanding = false;
@@ -587,11 +649,11 @@ namespace AIEngineer.Core.Driving
             return null;
         }
 
-        private bool WasCrossingRecentlySounded(int crossingId, double now)
+        private bool WasCrossingRecentlySounded(int crossingId, double now, double cooldown)
         {
             for (var i = 0; i < RecentCrossingsCapacity; i++)
             {
-                if (recentCrossingIds[i] == crossingId && now - recentCrossingAt[i] < CrossingRepeatCooldownSeconds)
+                if (recentCrossingIds[i] == crossingId && now - recentCrossingAt[i] < cooldown)
                     return true;
             }
             return false;

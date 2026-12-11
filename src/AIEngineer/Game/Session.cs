@@ -848,6 +848,10 @@ namespace AIEngineer.Game
                 SetHandbrakes(output.SetHandbrakes);
             if (output.ReleaseHandbrakes)
                 ReleaseHandbrakes();
+            // With its train brake off, any loco on the train it doesn't work (not MU-linked) gives up its
+            // independent brake: that loco's cylinders count in the release wait, so this must come first.
+            if (output.ReleaseHandbrakes || output.Controls.TrainBrake < 0.05)
+                ReleaseIdleLocoBrakes();
             if (output.CoupleAt.HasValue)
                 Couple(output.CoupleAt.Value);
             if (output.Cut.HasValue)
@@ -1282,7 +1286,8 @@ namespace AIEngineer.Game
             // so something holds it (a DE2 and 198 t under Realistic Brakes, 2026-11-19).
             if (cause == CantMove.Power && grade < 0.005)
                 cause = CantMove.Unknown;
-            var why = cause == CantMove.Grip ? $"the wheels slip{(wet ? " on the wet rail" : "")} with {tonnes:F0} t on {on}"
+            var why = cause == CantMove.RailWontHold ? $"the{(wet ? " wet" : "")} rail won't hold {tonnes:F0} t on {on}: starting, the wheels would only slip and the train roll back"
+                : cause == CantMove.Grip ? $"the wheels slip{(wet ? " on the wet rail" : "")} with {tonnes:F0} t on {on}"
                 : cause == CantMove.Power ? $"{tonnes:F0} t is too heavy for it on {on}"
                 : "it won't move under power, so something is holding it: a hand brake on, or a brake that won't come off?";
             var help = cause == CantMove.Unknown ? "" : ", perhaps with fewer cars";
@@ -1450,6 +1455,7 @@ namespace AIEngineer.Game
             var length = 0.0;
             var mass = 0.0;
             var locoMass = 0.0;
+            var gripForce = 0.0;
             var power = 0;
             var hasCars = false;
             var allLocosInMu = true;
@@ -1493,6 +1499,16 @@ namespace AIEngineer.Game
                 if (car.IsLoco)
                 {
                     var slip = car.SimController != null ? car.SimController.wheelslipController : null;
+                    // The rail's grip under the locos this one drives (itself and its MU partners), for a steam start (#251).
+                    if (slip != null && (car == Loco || AreMuLinked(Loco, car)))
+                    {
+                        var held = GripLimit(car, slip);
+                        if (held > 1f)
+                        {
+                            var unsanded = held / Math.Max(1f, slip.SandCoef);
+                            gripForce += unsanded;
+                        }
+                    }
                     if (slip != null)
                     {
                         if (slip.IsWheelslipping)
@@ -1529,17 +1545,22 @@ namespace AIEngineer.Game
                 }
             }
             state.LocoMassShare = mass > 0 ? locoMass / mass : 0;
+            state.TrainMass = mass;
+            state.GripForce = gripForce;
             var wetNow = DV.Globals.G.GameParams.AdhesionInfluencedByWeather ? Weather.WetnessCached() : 0f;
             var wetMult = wetNow > 0f ? 1f - Mathf.Clamp01(wetNow / 0.5f) * 0.5f : 1f;
             state.RailAdhesion = Math.Max(0.2, Math.Min(1.0, (double)wetMult * minEcsSlideScale));
             state.RiseTowardA = length > 1 ? (endA.transform.position.y - endB.transform.position.y) / length : 0;
             state.MotorHeat = Motors != null ? Motors.Temperature : (Gearbox?.ThermalHeat ?? Thermal?.Temperature ?? 0);
             state.MotorAmpsShare = Motors?.AmpsShare ?? 0;
+            state.HasMotorCurrent = Motors != null;
             state.DrivetrainMaxSpeed = Gearbox != null ? Gearbox.MaxSafeSpeedMs : 0;
             var v = endA.train.GetForwardSpeed();
             state.SpeedTowardA = endA.isFrontCoupler ? v : -v;
             state.PowerCut = Gearbox != null && Gearbox.WillCutPower(state.SpeedTowardA, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed);
             state.Steam = Steam != null;
+            state.SteamChest = Steam != null ? Steam.ChestPressure : double.NaN;
+            state.SteamFeed = Steam != null ? Steam.FeedPressure : double.NaN;
             state.Length = length;
             state.CarCount = set.cars.Count;
             state.PowerCars = power;
@@ -1706,12 +1727,15 @@ namespace AIEngineer.Game
         /// it waits, and a tender's cylinder copies its loco's, so it would
         /// read as a brake that never comes off) but not of the hand brakes:
         /// this loco's too, which the player may set after the engineer took over.
+        /// A loco hauled on the train (<see cref="IsIdleLoco"/>) counts in the
+        /// cylinders: its brake drags like a car's, and the engineer releases it.
         /// </summary>
         private void ReadAir(Trainset set, ref TrainState state)
         {
             var any = false;
             var anyAux = false;
             var cylinder = 0.0;
+            var idleCylinder = 0.0;
             var pipe = double.PositiveInfinity;
             var aux = double.PositiveInfinity;
             var handbrakes = 0;
@@ -1724,7 +1748,12 @@ namespace AIEngineer.Game
                 if (brakes.hasHandbrake && brakes.handbrakePosition > 0.01f)
                     handbrakes++;
                 if (IsPower(car))
+                {
+                    // A hauled loco's brake is one the engineer releases (ReleaseIdleLocoBrakes), so it counts.
+                    if (IsIdleLoco(car))
+                        idleCylinder = Math.Max(idleCylinder, brakes.brakeCylinderPressure - 1.0);
                     continue;
+                }
                 any = true;
                 if (brakes.hasHandbrake)
                     handbrakeCars++;
@@ -1743,7 +1772,7 @@ namespace AIEngineer.Game
             // Cars not on the loco's air (no hoses to it) can't be released from the cab: only their hand brakes count.
             var onAir = any && state.Controls.HasTrainBrake;
             state.AirKnown = onAir || handbrakes > 0;
-            state.CarCylinderMax = onAir ? cylinder : 0;
+            state.CarCylinderMax = onAir ? Math.Max(cylinder, idleCylinder) : 0;
             state.CarPipeMin = onAir ? pipe : 5;
             state.AuxKnown = onAir && anyAux;
             state.CarAuxMin = state.AuxKnown ? aux : state.CarPipeMin;
@@ -1784,6 +1813,45 @@ namespace AIEngineer.Game
             }
             if (applied > 0)
                 Main.Log($"{Name}: set {applied} hand brake{(applied == 1 ? "" : "s")} to hold the train while charging");
+        }
+
+        /// <summary>
+        /// A loco on this one's train that it doesn't work: not MU-linked to it, and
+        /// not driven or helping on its own. Its control valve applies its own
+        /// independent lever as well as the train brake (#249).
+        /// </summary>
+        private bool IsIdleLoco(TrainCar car)
+        {
+            if (car == null || !car.IsLoco || car == Loco || AreMuLinked(Loco, car))
+                return false;
+            var other = Host.SessionFor(car, false);
+            return other == null || (other.Helper == null && other.Engineer.Mode == EngineerMode.Off);
+        }
+
+        /// <summary>
+        /// Takes off the independent brake of every loco on the train that this one
+        /// doesn't work (not MU-linked, and not driven or helping on its own): a dead
+        /// loco's main reservoir fills from the train line, and its control valve then
+        /// applies its own independent lever as well as the train brake, so a parked
+        /// loco left with it on drags the whole run unseen (#249: mredinius, "especially
+        /// if one is not running"; the game's BrakeSystem.SimulateLocoControlValve).
+        /// </summary>
+        internal void ReleaseIdleLocoBrakes()
+        {
+            var set = Loco != null ? Loco.trainset : null;
+            if (set == null)
+                return;
+            foreach (var car in set.cars)
+            {
+                if (!IsIdleLoco(car))
+                    continue;
+                var lever = car.SimController != null && car.SimController.controlsOverrider != null ? car.SimController.controlsOverrider.IndependentBrake : null;
+                if (lever == null || lever.Value <= 0.05f)
+                    continue;
+                var was = lever.Value;
+                lever.Set(0f);
+                Main.Log($"{Name}: took off the independent brake on {car.ID} ({was:F2}), a loco on its train it doesn't work");
+            }
         }
 
         /// <summary>Takes the hand brakes off the train's own cars (both those it set to charge and those left on the consist).</summary>

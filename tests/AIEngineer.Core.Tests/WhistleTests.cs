@@ -390,7 +390,7 @@ public class WhistleTests
         ctx.Starting = true;
         Assert.Null(dir.Update(in ctx));
 
-        // After cooldown expires -> fires again.
+        // After the cooldown, but the train never moved: still once per start (#248).
         ctx.Now = 18.0;
         ctx.Starting = false;
         Assert.Null(dir.Update(in ctx));
@@ -398,7 +398,134 @@ public class WhistleTests
         Assert.Null(dir.Update(in ctx));
         ctx.Now = 18.8;
         ctx.Starting = true;
+        Assert.Null(dir.Update(in ctx));
+
+        // Backs up 8 m, stops, and starts back again: a new start, so it sounds.
+        ctx.Starting = false;
+        for (var t = 19.0; t < 27.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = -0.99;
+            Assert.Null(dir.Update(in ctx));
+        }
+        ctx.Now = 27.0;
+        ctx.Speed = 0.0;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 27.6;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 27.8;
+        ctx.Starting = true;
         Assert.Equal(DrivingSignal.BackStart, dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorSoundsOneStartWhileAHeavyTrainStrugglesToGetMoving()
+    {
+        // #248 (and the self-test's grade start): the engineer kept "starting"
+        // a train that crept back and forth at a few cm/s, and two long
+        // sounded every 6 s for minutes.
+        var dir = new WhistleDirector();
+        var ctx = new WhistleContext { Now = 0.0, Active = true, Speed = 0.0, TargetSpeed = 11.0, ToStop = 2000.0, MovingForward = true, Starting = true };
+        var starts = 0;
+        for (var t = 0.0; t < 120.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = Math.Sin(t) * 0.12;
+            // Resting the motors for a while, then trying again.
+            ctx.Starting = t < 30.0 || t > 90.0;
+            if (dir.Update(in ctx) == DrivingSignal.ForwardStart)
+                starts++;
+        }
+        Assert.Equal(1, starts);
+
+        // Once it gets going and stops again later, the next start sounds.
+        for (var t = 120.0; t < 140.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = 5.0;
+            ctx.Starting = false;
+            Assert.Null(dir.Update(in ctx));
+        }
+        ctx.Now = 140.0; ctx.Speed = 0.0;
+        dir.Update(in ctx);
+        ctx.Now = 141.0;
+        dir.Update(in ctx);
+        ctx.Now = 141.2; ctx.Starting = true;
+        Assert.Equal(DrivingSignal.ForwardStart, dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorKeepsShuntingInAYardQuiet()
+    {
+        var dir = new WhistleDirector();
+        var ctx = new WhistleContext { Now = 0.0, Active = true, Speed = 0.0, TargetSpeed = 3.0, ToStop = 80.0, MovingForward = true, Starting = true, OnYardTrack = true, CurrentStation = "HB" };
+
+        // The first move out of a stand sounds.
+        Assert.Equal(DrivingSignal.ForwardStart, dir.Update(in ctx));
+
+        // Pulls 40 m at 3 m/s and brakes to a stop: no one short in a yard.
+        ctx.Starting = false;
+        for (var t = 0.2; t < 14.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = 3.0;
+            Assert.Null(dir.Update(in ctx));
+        }
+        ctx.Now = 14.0; ctx.Speed = 0.5; ctx.Stopping = true;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 14.2; ctx.Speed = 0.0;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Stopping = false;
+
+        // Shoves back 20 s after the first start: inside the yard's 45 s, silent.
+        ctx.Now = 20.0; ctx.MovingForward = false; ctx.Starting = true;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Starting = false;
+        for (var t = 20.2; t < 40.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = -2.0;
+            Assert.Null(dir.Update(in ctx));
+        }
+        ctx.Now = 40.0; ctx.Speed = 0.0;
+        Assert.Null(dir.Update(in ctx));
+        ctx.Now = 41.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // Pulls forward again 50 s after the last signal: sounds.
+        ctx.Now = 50.0; ctx.MovingForward = true; ctx.Starting = true;
+        Assert.Equal(DrivingSignal.ForwardStart, dir.Update(in ctx));
+
+        // The same move on the main line ends in one short.
+        var line = new WhistleDirector();
+        ctx = new WhistleContext { Now = 0.0, Active = true, Speed = 3.0, TargetSpeed = 3.0, ToStop = 20.0, MovingForward = true };
+        Assert.Null(line.Update(in ctx));
+        ctx.Now = 5.0; ctx.Speed = 0.5; ctx.Stopping = true;
+        Assert.Equal(DrivingSignal.Stop, line.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorSoundsAYardCrossingOnceWhileShuntingOverIt()
+    {
+        var dir = new WhistleDirector();
+        var ctx = new WhistleContext
+        {
+            Now = 0.0, Active = true, Speed = 3.0, TargetSpeed = 3.0, ToStop = 300.0, MovingForward = true,
+            OnYardTrack = true, CurrentStation = "HB", HasCrossingAhead = true, CrossingId = 4, CrossingDistance = 50.0,
+        };
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
+
+        // Back over it a minute later (the main line would sound again after 25 s).
+        ctx.Now = 60.0;
+        Assert.Null(dir.Update(in ctx));
+
+        // Two minutes on, it sounds again.
+        ctx.Now = 125.0;
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
+
+        // A different crossing sounds at once.
+        ctx.Now = 126.0; ctx.CrossingId = 5;
+        Assert.Equal(DrivingSignal.Crossing, dir.Update(in ctx));
     }
 
     [Fact]
@@ -524,16 +651,16 @@ public class WhistleTests
         ctx.StationDistance = 150.0;
         Assert.Null(dir.Update(in ctx));
 
-        // After 20+ s on main line away from HB (and not pointing at HB), HB re-arms.
-        ctx.Now = 10.0;
+        // After 20+ s and 500+ m on main line away from HB (and not pointing at HB), HB re-arms.
         ctx.HasStationAhead = false;
         ctx.StationAhead = null;
-        Assert.Null(dir.Update(in ctx));
+        for (var t = 10.0; t < 45.0; t += 0.2)
+        {
+            ctx.Now = t;
+            Assert.Null(dir.Update(in ctx));
+        }
 
-        ctx.Now = 35.0;
-        Assert.Null(dir.Update(in ctx));
-
-        ctx.Now = 40.0;
+        ctx.Now = 45.0;
         ctx.HasStationAhead = true;
         ctx.StationAhead = "HB";
         ctx.StationDistance = 160.0;
@@ -543,5 +670,31 @@ public class WhistleTests
         ctx.Now = 41.0;
         ctx.Active = false;
         Assert.Null(dir.Update(in ctx));
+    }
+
+    [Fact]
+    public void DirectorDoesNotAnnounceAnIndustryAgainWhileShuntingOverItsLead()
+    {
+        // #248: shunting at an industry ran out onto its lead (not one of its
+        // tracks), stood there over 20 s, and came back with one long each time.
+        var dir = new WhistleDirector();
+        var ctx = new WhistleContext { Now = 0.0, Active = true, Speed = 3.0, TargetSpeed = 3.0, ToStop = 300.0, MovingForward = true, OnYardTrack = true, CurrentStation = "OWN" };
+        Assert.Null(dir.Update(in ctx));
+        ctx.OnYardTrack = false; ctx.CurrentStation = null;
+        for (var t = 0.2; t < 20.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = t < 10 ? 3.0 : 0.0;
+            dir.Update(in ctx);
+        }
+        for (var t = 20.0; t < 60.0; t += 0.2)
+        {
+            ctx.Now = t;
+            ctx.Speed = 0.0;
+            dir.Update(in ctx);
+        }
+        ctx.Now = 60.0; ctx.Speed = -3.0; ctx.MovingForward = false;
+        ctx.HasStationAhead = true; ctx.StationAhead = "OWN"; ctx.StationDistance = 100.0; ctx.ToStop = 200.0;
+        Assert.NotEqual(DrivingSignal.Station, dir.Update(in ctx));
     }
 }

@@ -33,6 +33,70 @@ public class MotorHeatAndSteamTests
     public void HotMotorsGetLessThrottle(double heat, double expected) =>
         Assert.Equal(expected, ThrottleAfter(heat), 3);
 
+    private static ControlOutput Traction(SpeedController c, double heat, double amps, double seconds = 20)
+    {
+        var output = new ControlOutput();
+        for (var t = 0.0; t < seconds; t += 0.2)
+            output = c.Update(new ControlInput { Speed = 3.5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, MotorHeat = heat, AmpsShare = amps, MotorCurrentKnown = true }, Light);
+        return output;
+    }
+
+    // #249: traction motors at a steady climb's current (47 % of the generator's limit at a flat
+    // 106 °C, the DE6 under 13 loaded hoppers) get the whole throttle: their heat is the current's,
+    // and the current is the grade's whatever the throttle.
+    [Theory]
+    [InlineData(106, 0.47)]
+    [InlineData(109, 0.56)]
+    public void HotTractionMotorsAtTheCurrentTheClimbNeedsKeepTheThrottle(double heat, double amps)
+    {
+        var output = Traction(new SpeedController(), heat, amps);
+        Assert.Equal(1, output.Throttle, 3);
+        Assert.False(output.HotMotors);
+    }
+
+    [Fact]
+    public void HotTractionMotorsOverTheirLowerCurrentBandGetLess()
+    {
+        // At 110 °C the band is 0.567 to 0.687 of the limit: 0.75 is over it.
+        var c = new SpeedController();
+        Traction(c, 80, 0.5, 10);
+        var output = Traction(c, 110, 0.75, 5);
+        Assert.True(output.Throttle < 0.6, $"throttle {output.Throttle:F2}");
+        Assert.True(output.HotMotors);
+    }
+
+    [Fact]
+    public void HotTractionMotorsInTheirBandHoldTheThrottleWhereItIs()
+    {
+        // 0.62 sits inside the 110 °C band: no more throttle, and no less.
+        var c = new SpeedController();
+        var before = Traction(c, 80, 0.5, 3).Throttle;
+        var output = Traction(c, 110, 0.62, 5);
+        Assert.Equal(before, output.Throttle, 3);
+        Assert.True(output.HotMotors);
+    }
+
+    [Theory]
+    [InlineData(114.5, 0.5)]
+    [InlineData(117, 0.15)]
+    public void TractionMotorsStillHaveAThrottleBackstop(double heat, double expected)
+    {
+        var output = Traction(new SpeedController(), heat, 0.3);
+        Assert.Equal(expected, output.Throttle, 3);
+        Assert.True(output.HotMotors);
+    }
+
+    [Fact]
+    public void ADrivetrainWithoutACurrentReadingKeepsTheThrottleCap()
+    {
+        var c = new SpeedController();
+        ControlOutput output = default;
+        for (var t = 0.0; t < 20; t += 0.2)
+            output = c.Update(new ControlInput { Speed = 3.5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, MotorHeat = 106 }, Light);
+        Assert.Equal(0.6, output.Throttle, 3);
+        Assert.True(output.HotMotors);
+    }
+
     [Fact]
     public void TheThrottleComesBackAsTheMotorsCool()
     {

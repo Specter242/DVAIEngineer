@@ -186,6 +186,81 @@ namespace AIEngineer.Diagnostics
             yield return Caught("motors: BE2", Climb(world, "a BE2 and a loaded hopper on a grade", Long(0.009, 0.022, 500), be2, 1, 300, 300, true));
             yield return Caught("motors: level", Climb(world, "a DE2 and 6 loaded hoppers on the level", level.FirstOrDefault(c => c.Length >= 1500), de2, 6, 1000, 420, true, true));
             yield return Caught("motors: the fuse", FuseLost(world, level.FirstOrDefault(c => c.Length >= 1000)));
+            yield return Caught("motors: dead loco's brake", DeadLocoBrake(world, climbs.FirstOrDefault(c => c.Grade >= 0.009 && c.Grade <= 0.016 && c.Length >= 600)));
+        }
+
+        /// <summary>The dead loco's brake case on its own (<c>--only deadloco</c>).</summary>
+        private static IEnumerator DeadLocoPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            yield return DeadLocoBrake(world, Climbs(world).FirstOrDefault(c => c.Grade >= 0.009 && c.Grade <= 0.016 && c.Length >= 600));
+        }
+
+        /// <summary>
+        /// #249: a DE2 hauling a dead DE2 (coupled on air, not MU'd) whose
+        /// independent brake was left full on, and 3 loaded hoppers, up a grade.
+        /// The dead loco's reservoir charges from the train line, so its brake
+        /// really holds; the engineer has to take it off and climb.
+        /// </summary>
+        private static IEnumerator DeadLocoBrake(World world, Slope slope)
+        {
+            const string name = "motors: a DE2 hauls a dead DE2 left with its independent brake on";
+            const double meters = 300;
+            if (slope == null)
+            {
+                Fail(name, "no such track clear");
+                yield break;
+            }
+            yield return BuildTrain(world, slope, new[] { "LocoDE2", "LocoDE2" }, 3, false, false);
+            var cars = builtCars;
+            if (cars == null)
+            {
+                Fail(name, $"couldn't place the train on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.First(c => c.IsLoco);
+            var dead = cars.FirstOrDefault(c => c.IsLoco && c != loco);
+            var lever = dead?.SimController?.controlsOverrider?.IndependentBrake;
+            // The game plugs the MU cables in as the two couple: unplug the dead one's, as a crew hauling it would.
+            if (dead?.muModule != null)
+            {
+                if (dead.muModule.FrontCable != null && dead.muModule.FrontCable.IsConnected)
+                    dead.muModule.FrontCable.Disconnect();
+                if (dead.muModule.RearCable != null && dead.muModule.RearCable.IsConnected)
+                    dead.muModule.RearCable.Disconnect();
+                yield return new WaitForSeconds(1);
+            }
+            if (lever == null || Session.AreMuLinked(loco, dead))
+            {
+                Fail(name, lever == null ? "the dead DE2 has no independent brake lever" : "the two DE2s came up MU-linked");
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            lever.Set(1f);
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            for (var w = 0; w < 25 && !s.Controls.EngineRunning; w++)
+                yield return new WaitForSeconds(1f);
+            var heldAt = dead.brakeSystem.brakeCylinderPressure - 1f;
+            s.SetRoad(true, 30 / 3.6);
+            double run = 0;
+            float elapsed = 0;
+            while (elapsed < 300 && run < meters && !cars.Any(c => c == null || c.derailed))
+            {
+                yield return new WaitForSeconds(1);
+                elapsed += 1;
+                run += Math.Max(0, loco.GetForwardSpeed());
+                if ((int)elapsed % 15 == 0)
+                    Line(string.Format(CultureInfo.InvariantCulture, "  {0}: t={1:F0} run={2:F0} m throttle={3:F2} dead loco lever={4:F2} cylinder={5:F2} bar | {6}",
+                        name, elapsed, run, s.Controls.Throttle, lever.Value, dead.brakeSystem.brakeCylinderPressure - 1f, s.Engineer.Status));
+            }
+            var detail = string.Format(CultureInfo.InvariantCulture, "{0} {1:P2}: {2:F0} m in {3:F0} s; dead loco's cylinder {4:F2} bar held, {5:F2} bar at the end, lever {6:F2}; status '{7}'",
+                slope.Name, slope.Grade, run, elapsed, heldAt, dead.brakeSystem.brakeCylinderPressure - 1f, lever.Value, s.Engineer.Status);
+            (run >= meters && lever.Value <= 0.05f ? (Action<string, string>)Pass : Fail)(name, detail);
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(3);
+            yield return ClearSpawned(cars);
         }
 
         private static IEnumerator Climb(World world, string name, Slope slope, string[] power, int hoppers, double meters, float seconds, bool fromLowEnd, bool isLevel = false)
@@ -447,6 +522,113 @@ namespace AIEngineer.Diagnostics
             yield return Caught("grade start", GradeStart(world, long185, 0f, new[] { "LocoDE6" }, 9, 0, 300));
             yield return Caught("grade start", GradeStart(world, long185, 0f, new[] { "LocoS282A", "LocoS282B" }, 5, 0, 300));
             SetWetness(0f);
+        }
+
+        /// <summary>
+        /// #251: steam starts on wet rail up a grade, logged closely enough to see
+        /// the steam chest fill against the brakes and what the wheels do at
+        /// breakaway: chest and feed pressure, regulator, cutoff, grip and slip.
+        /// </summary>
+        private static IEnumerator SteamStartPart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            var climbs = Climbs(world);
+            var moderate = climbs.FirstOrDefault(c => c.Grade >= 0.012 && c.Grade <= 0.016 && c.Length >= 600);
+            var steep = climbs.Where(c => c.Grade >= 0.017 && c.Grade <= 0.02 && c.Length >= 600).OrderByDescending(c => c.Length).FirstOrDefault();
+            var gentle = climbs.FirstOrDefault(c => c.Grade >= 0.008 && c.Grade <= 0.012 && c.Length >= 420);
+            yield return Caught("steam start", SteamStart(world, moderate, new[] { "LocoS282A", "LocoS282B" }, 8));
+            yield return Caught("steam start", SteamStart(world, steep, new[] { "LocoS282A", "LocoS282B" }, 5));
+            yield return Caught("steam start", SteamStart(world, gentle, new[] { "LocoS060" }, 3));
+            SetWetness(0f);
+        }
+
+        private static IEnumerator SteamStart(World world, Slope slope, string[] power, int hoppers)
+        {
+            const double meters = 300;
+            var name = string.Format(CultureInfo.InvariantCulture, "steam start: {0} and {1} loaded hoppers, wet rail, {2} {3:P2}", power[0].Replace("Loco", "").Replace("A", ""), hoppers, slope?.Name, slope?.Grade ?? 0);
+            if (slope == null || power.Any(p => Livery(p) == null))
+            {
+                Fail(name, slope == null ? "no such grade clear" : "no such loco");
+                yield break;
+            }
+            SetWetness(1f);
+            yield return BuildTrain(world, slope, power, hoppers, true, false);
+            var cars = builtCars;
+            if (cars == null)
+            {
+                Fail(name, $"couldn't place the train on {slope.Name}");
+                yield break;
+            }
+            var loco = cars.First(c => c.IsLoco);
+            var s = Host.SessionFor(loco, true);
+            yield return HeldOnItsBrakes(s, cars);
+            var steam = s.Steam;
+            if (steam == null)
+            {
+                Fail(name, "no steam crew for the loco");
+                s.Stop(secure: true);
+                yield return ClearSpawned(cars);
+                yield break;
+            }
+            var held = s.Read();
+            var uphill = s.FrontEnd == ConsistEnd.A ? held.RiseTowardA : -held.RiseTowardA;
+            name += string.Format(CultureInfo.InvariantCulture, " (under the train {0:P2})", uphill);
+            Line(string.Format(CultureInfo.InvariantCulture, "  {0}: {1:F0} t, holding it takes {2:F1} kN; the rail holds {3:F1} kN unsanded; chest {4:F2} feed {5:F2} bar",
+                name, held.TrainMass / 1000, held.TrainMass * 9.81 * (Math.Max(0, uphill) + 0.002) / 1000, held.GripForce / 1000, held.SteamChest, held.SteamFeed));
+            var start = loco.transform.position;
+            var ahead = loco.transform.forward;
+            var slipper = loco.SimController.wheelslipController;
+            s.SetRoad(true, 30 / 3.6);
+            double run = 0, least = 0;
+            float elapsed = 0, slipping = 0, firstOpen = -1, breakaway = -1, chestAtBreakaway = float.NaN, regulatorAtBreakaway = 0, cutoffAtBreakaway = float.NaN;
+            float topChestStanding = 0, topGrip = 0;
+            var onsets = 0;
+            var wasSlipping = false;
+            while (elapsed < 600 && run < meters && !cars.Any(c => c == null || c.derailed))
+            {
+                yield return new WaitForSeconds(0.5f);
+                elapsed += 0.5f;
+                var v = loco.GetForwardSpeed();
+                run += Math.Max(0, v) * 0.5;
+                least = Math.Min(least, Vector3.Dot(loco.transform.position - start, ahead));
+                var regulator = s.Controls.Throttle;
+                var chest = steam.ChestPressure;
+                var grip = slipper != null && slipper.TotalForceLimit > 1f && slipper.DrivingForce != null ? Math.Abs(slipper.DrivingForce.generatedForce) / slipper.TotalForceLimit : 0f;
+                var slip = slipper != null && slipper.IsWheelslipping;
+                if (firstOpen < 0 && regulator > 0.02f)
+                    firstOpen = elapsed;
+                if (breakaway < 0 && v > 0.3f)
+                {
+                    breakaway = elapsed;
+                    chestAtBreakaway = chest;
+                    regulatorAtBreakaway = regulator;
+                    cutoffAtBreakaway = steam.Cutoff;
+                }
+                if (breakaway < 0 && !float.IsNaN(chest))
+                    topChestStanding = Mathf.Max(topChestStanding, chest);
+                topGrip = Mathf.Max(topGrip, grip);
+                if (slip)
+                    slipping += 0.5f;
+                if (slip && !wasSlipping)
+                    onsets++;
+                wasSlipping = slip;
+                var close = firstOpen >= 0 && (Math.Abs(v) < 3f || slip) && elapsed - firstOpen < 120;
+                if (close || Mathf.RoundToInt(elapsed * 2) % 10 == 0)
+                    Line(string.Format(CultureInfo.InvariantCulture, "  {0}: t={1:F1} run={2:F0} m v={3:F2} km/h regulator={4:F2} cutoff={5:F2} chest={6:F2} feed={7:F2} boiler={8:F2} grip={9:P0} slip={10} sand={11} | {12}",
+                        name, elapsed, run, v * 3.6f, regulator, steam.Cutoff, chest, steam.FeedPressure, steam.Pressure, grip, slip, s.Controls.Sanding, s.Engineer.Status));
+            }
+            var detail = string.Format(CultureInfo.InvariantCulture,
+                "{0:F0} m in {1:F0} s; regulator first open at {2:F1} s, breakaway at {3:F1} s with chest {4:F2} bar, regulator {5:F2}, cutoff {6:F2}; chest standing at most {7:F2} bar; most grip {8:P0}; slipping {9:F1} s in {10} slips; rolled back at most {11:F1} m; status '{12}'",
+                run, elapsed, firstOpen, breakaway, chestAtBreakaway, regulatorAtBreakaway, cutoffAtBreakaway, topChestStanding, topGrip, slipping, onsets, -least, s.Engineer.Status);
+            var gaveUp = (s.Engineer.Status ?? "").StartsWith("Can't", StringComparison.Ordinal) && (s.LastNote ?? "").StartsWith("can't", StringComparison.Ordinal);
+            if (gaveUp)
+                detail += $"; gave up, saying '{s.LastNote}'";
+            var ranOut = run >= 100 && (s.Engineer.Status ?? "").StartsWith("Stopped", StringComparison.Ordinal);
+            Check(name, (run >= meters || ranOut || gaveUp) && least > -1.5 && !cars.Any(c => c == null || c.derailed), detail);
+            s.Stop(secure: true);
+            yield return new WaitForSeconds(3);
+            yield return ClearSpawned(cars);
         }
 
         // Whether the last GradeStart found the train standing within the grade asked for.
@@ -1324,11 +1506,17 @@ namespace AIEngineer.Diagnostics
                 Check("whistle: DE2 ForwardStart", signals.Contains(DrivingSignal.ForwardStart), $"signals=[{summary}]");
                 Check("whistle: DE2 Crossing", signals.Contains(DrivingSignal.Crossing), $"signals=[{summary}]");
                 Check("whistle: DE2 Station", signals.Contains(DrivingSignal.Station), $"signals=[{summary}] (target {stationName})");
-                Check("whistle: DE2 Stop", signals.Contains(DrivingSignal.Stop), $"signals=[{summary}]");
+                // It stops on a yard track, where the one short is left out (#248).
+                Check("whistle: DE2 no Stop in the yard", !signals.Contains(DrivingSignal.Stop), $"signals=[{summary}]");
                 Check("whistle: DE2 HornControl sounded and released", peakHorn > 0.8f && !s.WhistleActive && Helper.Sounding(horn) < 0.05f,
                     $"peak={peakHorn:F2}, active={s.WhistleActive}, now={Helper.Sounding(horn):F2}");
 
                 // Backing up -> BackStart, then Stop() mid-signal must release horn immediately.
+                // In a yard, starts are spaced by WhistleDirector.YardStartGapSeconds (#248).
+                var lastStart = s.WhistleHistoryForTest.Where(x => x.Signal == DrivingSignal.ForwardStart).Select(x => x.Time).DefaultIfEmpty(Time.time).Max();
+                var gapLeft = (float)WhistleDirector.YardStartGapSeconds + 1f - (Time.time - lastStart);
+                if (gapLeft > 0f)
+                    yield return new WaitForSeconds(gapLeft);
                 var beforeBack = s.WhistleHistoryForTest.Count;
                 var backPeak = 0f;
                 s.SetYard(false, 40.0);
