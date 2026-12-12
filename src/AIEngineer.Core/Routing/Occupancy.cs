@@ -143,6 +143,8 @@ namespace AIEngineer.Core.Routing
             stampStale = true;
         }
 
+        public bool IsMoving(int owner) => moving.Contains(owner);
+
         /// <summary>Whether cars at rest, not <paramref name="ignoreOwner"/>'s, stand within a stretch of a track.</summary>
         public bool IsStanding(int track, double from, double to, int ignoreOwner)
         {

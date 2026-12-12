@@ -897,10 +897,7 @@ namespace AIEngineer.UI.Tablet
 
         private static void Give(Session s, Waypoint wp)
         {
-            if (after)
-                s.Engineer.Enqueue(wp);
-            else
-                s.Engineer.GoTo(wp);
+            s.GiveOrder(wp, after);
         }
 
         private static void PickCar(World world, TrainCar car, TrackPosition p)

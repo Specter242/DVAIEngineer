@@ -1,6 +1,9 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
+using DV.Utils;
+using Newtonsoft.Json.Linq;
 
 namespace AIEngineer.Game
 {
@@ -8,6 +11,7 @@ namespace AIEngineer.Game
     {
         private static bool looked;
         private static FieldInfo suspendedByStation;
+        private static FieldInfo suspendedCars;
         private static FieldInfo resuming;
         private static FieldInfo suspending;
         private static MethodInfo resume;
@@ -34,6 +38,7 @@ namespace AIEngineer.Game
                     return;
                 const BindingFlags any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
                 suspendedByStation = type.GetField("StationIDtoSuspendedCarGUID", any);
+                suspendedCars = type.GetField("SuspendedCarObjects", any);
                 resuming = type.GetField("ResumeCoroRunning", any);
                 suspending = type.GetField("SuspendCoroRunning", any);
                 resume = type.GetMethod("ResumeCarsInStation", any, null, new[] { typeof(string), typeof(Action<bool>) }, null);
@@ -66,6 +71,45 @@ namespace AIEngineer.Game
                 return false;
             }
         }
+
+        /// <summary>
+        /// Fills <paramref name="tracks"/> with the network's tracks that cars suspended at
+        /// <paramref name="yardId"/> stood on, from their save data (a bogie's track is its place
+        /// in the game's ordered list). False if they can't be read: they could then be anywhere in the yard.
+        /// </summary>
+        public static bool SuspendedTracks(string yardId, Network network, HashSet<int> tracks)
+        {
+            tracks.Clear();
+            if (string.IsNullOrEmpty(yardId) || !Present || suspendedCars == null)
+                return false;
+            try
+            {
+                var ordered = SingletonBehaviour<RailTrackRegistryBase>.Instance.OrderedRailtracks;
+                if (ordered == null || !(suspendedCars.GetValue(null) is IDictionary cars) || !(suspendedByStation.GetValue(null) is IDictionary map)
+                    || !(map[yardId.Trim().ToUpperInvariant()] is IEnumerable guids))
+                    return false;
+                foreach (var guid in guids)
+                {
+                    if (!(cars[guid] is JObject car))
+                        return false;
+                    foreach (var key in BogieTracks)
+                    {
+                        var at = (int?)car[key] ?? -1;
+                        if (at < 0 || at >= ordered.Length)
+                            return false;
+                        if (ordered[at] != null && network.TryGetTrack(ordered[at], out var track))
+                            tracks.Add(track);
+                    }
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        private static readonly string[] BogieTracks = { "bog1TrackChildInd", "bog2TrackChildInd" };
 
         /// <summary>Whether it is suspending or bringing back cars right now.</summary>
         public static bool Busy

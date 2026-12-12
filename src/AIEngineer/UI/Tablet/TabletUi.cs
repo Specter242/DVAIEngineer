@@ -45,7 +45,9 @@ namespace AIEngineer.UI.Tablet
         private static readonly List<TrainCar> engineers = new List<TrainCar>();
         private static float nextList;
         private static string lastOrder;
+        private static int messageNumber;
         private static Action undo;
+        private static Func<bool> canUndo;
         private static bool chosenOnce;
 
         public static IReadOnlyList<TrainCar> Engineers => engineers;
@@ -74,6 +76,7 @@ namespace AIEngineer.UI.Tablet
             nextList = 0f;
             lastOrder = null;
             undo = null;
+            canUndo = null;
         }
 
         /// <summary>A pass of the screen: the tab bar, then the page.</summary>
@@ -350,10 +353,8 @@ namespace AIEngineer.UI.Tablet
         // ---- Orders, and the strip that shows the last with Undo ----
 
         /// <summary>
-        /// Gives the chosen loco an order, putting an engineer on it first if
-        /// it has none. Undo puts its orders back as they were (and hands
-        /// back an engineer the order put on); an order given while it was
-        /// working jobs can't be undone, the jobs being given up.
+        /// Appends can be removed without disturbing earlier orders. Replacements
+        /// can restore pending work only while the replacement is still reversible.
         /// </summary>
         public static void Order(string what, bool after, Action<Session> give)
         {
@@ -364,33 +365,35 @@ namespace AIEngineer.UI.Tablet
             var session = Host.SessionFor(loco, true);
             if (session == null)
                 return;
-            var hadEngineer = session.Engineer.Mode != EngineerMode.Off;
-            var before = session.Engineer.Queue.ToList();
-            var hadJobs = session.Jobs != null || session.Sort != null;
+            var engineer = session.Engineer;
+            var wasOff = engineer.Mode == EngineerMode.Off;
+            var reversible = session.Jobs == null && session.Sort == null && session.Helper == null
+                && (after || engineer.CanRestoreQueue);
+            var before = reversible && !after ? engineer.Queue.ToList() : null;
+            var oldCount = engineer.Queue.Count;
+            var previousMessage = messageNumber;
             give(session);
-            Said($"{loco.ID}: {what}{(after ? ", after its orders" : "")}", hadJobs ? (Action)null : () =>
+            // A rejected job or sort may already have explained why it could not start.
+            if (previousMessage != messageNumber)
+                return;
+            Said($"{loco.ID}: {what}{(after ? ", after its orders" : "")}");
+            if (!reversible || session.Jobs != null || session.Sort != null)
+                return;
+            var yard = engineer.Mode == EngineerMode.Yard;
+            if (!yard && (engineer.Queue.Count == 0 || (after && engineer.Queue.Count <= oldCount)))
+                return;
+            var issued = yard ? null : engineer.Queue[engineer.Queue.Count - 1];
+            canUndo = () => session.Loco != null && session.Jobs == null && session.Sort == null
+                && (yard ? engineer.Mode == EngineerMode.Yard : engineer.CanUndo(issued, after));
+            undo = () =>
             {
-                if (session.Loco == null)
+                if (yard)
+                    engineer.SetWaypoints();
+                else if (!engineer.Undo(issued, before))
                     return;
-                if (session.Jobs != null)
-                {
-                    session.Jobs.Cancel(session, "you undid it");
-                    session.Jobs = null;
-                }
-                if (session.Sort != null)
-                {
-                    session.Sort.Cancel(session, "you undid it");
-                    session.Sort = null;
-                }
-                session.Engineer.ClearQueue();
-                if (!hadEngineer)
+                if (wasOff && engineer.Queue.Count == 0)
                     session.Stop(secure: true);
-                else if (before.Count == 0)
-                    session.StopHere();
-                else
-                    foreach (var wp in before)
-                        session.Engineer.Enqueue(wp);
-            });
+            };
         }
 
         /// <summary>Sends a loco for fuel or service at the nearest station that has it; says so if none is known.</summary>
@@ -409,39 +412,35 @@ namespace AIEngineer.UI.Tablet
                 lastOrder = $"{loco.ID}: to {done}";
         }
 
-        /// <summary>Shows what was done in the strip; with an undo, Undo takes it back.</summary>
-        public static void Said(string text, Action undoIt = null)
+        /// <summary>A new message replaces the previous order and its Undo button.</summary>
+        public static void Said(string text)
         {
+            messageNumber++;
             lastOrder = text;
-            undo = undoIt;
+            undo = null;
+            canUndo = null;
+        }
+
+        private static bool Undo()
+        {
+            if (canUndo?.Invoke() != true)
+                return false;
+            var apply = undo;
+            Said("Undone.");
+            apply();
+            return true;
         }
 
 #if !PUBLIC_RELEASE
-        /// <summary>Presses Undo, as on the strip; returns whether there was something to undo.</summary>
-        public static bool UndoForTest()
-        {
-            if (undo == null)
-                return false;
-            var u = undo;
-            undo = null;
-            lastOrder = "Undone.";
-            u();
-            return true;
-        }
+        public static bool UndoForTest() => Undo();
 #endif
 
         public static void DrawLast(Rect r)
         {
             Box(r, Strip);
             Label(new Rect(r.x + 14, r.y, r.width - 160, r.height), lastOrder ?? Tint("The last order you gave shows here, with Undo.", Dim), Small);
-            if (Button(new Rect(r.xMax - 130, r.y, 130, r.height), "Undo", Plate, undo != null))
-            {
-                var u = undo;
-                undo = null;
-                lastOrder = "Undone.";
-                u();
+            if (Button(new Rect(r.xMax - 130, r.y, 130, r.height), "Undo", Plate, canUndo?.Invoke() == true) && Undo())
                 Changed();
-            }
         }
 
         /// <summary>

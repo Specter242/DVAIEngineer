@@ -6,6 +6,18 @@ using Xunit.Abstractions;
 
 namespace AIEngineer.Core.Tests;
 
+/// <summary>Missing optional data is a visible skip. An explicitly configured bad path fails the test.</summary>
+public sealed class MapExportFactAttribute : FactAttribute
+{
+    public MapExportFactAttribute(bool booklet = false)
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")))
+            Skip = "Set AIE_NETWORK_JSON to the self-test network export.";
+        else if (booklet && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AIE_BOOKLET_JSON")))
+            Skip = "Set AIE_BOOKLET_JSON to the matching booklet export.";
+    }
+}
+
 /// <summary>
 /// Checks against a network exported from the game by the self-test
 /// (selftest-network.json). Runs only when AIE_NETWORK_JSON names such a
@@ -16,15 +28,6 @@ public class RealNetworkTests
     private readonly ITestOutputHelper output;
 
     public RealNetworkTests(ITestOutputHelper output) => this.output = output;
-
-    private static string? ExportPath
-    {
-        get
-        {
-            var path = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON");
-            return path != null && File.Exists(path) ? path : null;
-        }
-    }
 
     /// <summary>Each track's line: its points where the export has them (from 2026-11-16), else its two ends.</summary>
     public static MapPoint[][] LoadLines(string path)
@@ -86,12 +89,10 @@ public class RealNetworkTests
         return (b.Build(), names.ToArray(), selected.ToArray());
     }
 
-    [Fact]
+    [MapExportFact]
     public void TheNetworkIsMostlyConnectedAndRoutable()
     {
-        var path = ExportPath;
-        if (path == null)
-            return;
+        var path = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")!;
         var (g, names, _) = Load(path);
         // Connected components over track ends and links, ignoring switch settings.
         var component = Enumerable.Repeat(-1, g.TrackCount).ToArray();
@@ -165,12 +166,10 @@ public class RealNetworkTests
     /// penalty keeps them off the car tracks of yards they pass, at no more
     /// than a kilometer's extra running each.
     /// </summary>
-    [Fact]
+    [MapExportFact]
     public void ThroughRoutesKeepOffTheCarTracksOfYardsTheyPass()
     {
-        var path = ExportPath;
-        if (path == null)
-            return;
+        var path = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")!;
         var (g, names, _) = Load(path);
         var router = new Router(g);
         var mainLine = Enumerable.Range(0, g.TrackCount).Where(t => g.YardOf(t) < 0 && g.Length(t) > 150).ToArray();
@@ -228,12 +227,10 @@ public class RealNetworkTests
     }
 
     /// <summary>The router's cost on the real map is the meters the train runs, its reversals, and its shoving, each counted once.</summary>
-    [Fact]
+    [MapExportFact]
     public void TheSearchPricesShovingAsTheTrainRunsIt()
     {
-        var path = ExportPath;
-        if (path == null)
-            return;
+        var path = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")!;
         var (g, _, _) = Load(path);
         var router = new Router(g);
         var candidates = Enumerable.Range(0, g.TrackCount).Where(t => g.Length(t) > 180).ToArray();
@@ -281,12 +278,10 @@ public class RealNetworkTests
     /// at the goal the right way round. A third of the trains start
     /// across joints and switches, as trains in a yard do.
     /// </summary>
-    [Fact]
+    [MapExportFact]
     public void RandomRoutesAreDrivable()
     {
-        var path = ExportPath;
-        if (path == null)
-            return;
+        var path = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")!;
         var (g, names, selected) = Load(path);
         var router = new Router(g);
         var standingCars = new OccupancyIndex();

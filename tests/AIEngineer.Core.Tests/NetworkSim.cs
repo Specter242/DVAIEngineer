@@ -75,6 +75,7 @@ public sealed class NetworkTrain
     public SimTrain Physics { get; } = new();
     public double SpeedTowardA { get; private set; }
     public int CarCount { get; set; } = 6;
+    public ConsistEnd? LastCoupledEnd { get; private set; }
 
     public TrainState State(bool hasTrainBrake = true) => new()
     {
@@ -106,6 +107,7 @@ public sealed class NetworkTrain
     /// <summary>Couples a cut onto the given end: the train grows by its length, that end moving out.</summary>
     public void CoupleOn(ConsistEnd end, double length, int cars)
     {
+        LastCoupledEnd = end;
         Length += length;
         CarCount += cars;
         if (end == ConsistEnd.A)
@@ -209,7 +211,10 @@ public static class Drive
                 if (state != null)
                     now = state(now);
                 output = engineer.Tick(tick, now, world);
+                var before = train.CarCount;
                 onOutput?.Invoke(output);
+                if (output.CoupleAt.HasValue && train.CarCount > before && train.LastCoupledEnd == output.CoupleAt)
+                    engineer.ConfirmCoupling();
                 if (output.Toward.HasValue)
                 {
                     // A real reverser only changes when stopped; the engineer stops before reversing.

@@ -1,5 +1,16 @@
 # AI Engineer: changelog
 
+## 0.19.4 (2026-12-12)
+
+- Fixed: with Persistent Jobs, trains no longer stop on the road when a distant destination yard's cars are suspended.
+- Fixed: picking up several cuts on one track goes straight to the next cut instead of pulling out and backing in again.
+- Fixed: pickups couple only to the cut you chose, and cars in the way no longer count as arriving.
+- Fixed: Undo on the tablet no longer repeats a finished order.
+- Fixed: orders added after a job or yard sort wait until it finishes.
+- Fixed: giving a helper a new order, or stopping it, ends helping cleanly.
+- Fixed: loaded trains no longer slide past their stop on snowy downgrades with the stock brakes.
+- Idle engineers use less frame time.
+
 ## 0.19.3 (2026-12-11)
 
 - Fixed: less horn/whistle spam while shunting in yards and across crossings.

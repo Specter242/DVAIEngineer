@@ -109,7 +109,7 @@ namespace AIEngineer.Game
         // The run's orders whose ending it hasn't looked at yet, in the order given.
         private readonly List<Waypoint> issued = new List<Waypoint>();
         // Orders the player queued behind the run's own while it worked: they wait for it.
-        private readonly HashSet<Waypoint> later = new HashSet<Waypoint>();
+        public DeferredOrders Later { get; } = new DeferredOrders();
         private readonly Dictionary<string, int> couplingsFailed = new Dictionary<string, int>();
         // Jobs added to the queue while this run worked: the next run, begun when this one ends.
         private readonly List<Job> then = new List<Job>();
@@ -215,6 +215,7 @@ namespace AIEngineer.Game
                 session.Sort.Cancel(session, "it was handed jobs");
                 session.Sort = null;
             }
+            session.LeaveHelper();
             var run = new JobRun(world, usable, facing);
             if (queue)
             {
@@ -227,6 +228,7 @@ namespace AIEngineer.Game
             }
             session.Engineer.SetWaypoints();
             session.Jobs = run;
+            Host.Wake(session);
             Main.Log($"jobs: {session.Name}: handed {run.Ids}" + (problems.Count > 0 ? "; left out: " + string.Join("; ", problems) : ""));
             if (run.before.Count > 0)
             {
@@ -346,17 +348,10 @@ namespace AIEngineer.Game
                     return;
                 if (mine.Contains(head))
                 {
-                    // Orders the player has added behind the run's own wait their turn after it.
-                    for (var i = 1; i < engineer.Queue.Count; i++)
-                    {
-                        var order = engineer.Queue[i];
-                        if (!mine.Contains(order) && !before.Contains(order))
-                            later.Add(order);
-                    }
                     WatchForNoRoute(session, head);
                     return;
                 }
-                if (!later.Contains(head))
+                if (!Later.AtHead(engineer))
                 {
                     // Put ahead of the run, or in place of its orders: the player wants this first.
                     Cancel(session, "other orders came first");
@@ -782,7 +777,7 @@ namespace AIEngineer.Game
                             home[car] = cut.Home;
                     }
                     var label = last ? cut.Label + (p.Riders > 0 ? $", {p.Riders} riding along" : "") : $"{cut.Label}, in the way";
-                    var waypoint = CoupleTo(cut.Ends[r.End], label, first && light ? facing : Arrival.CarsFirst,
+                    var waypoint = CoupleTo(set.id, cut.Ends[r.End], label, first && light ? facing : Arrival.CarsFirst,
                         last && p.Keep < set.cars.Count ? (Func<int>)(() => StrangersAtFarEnd(session)) : null);
                     Queue(session.Engineer, waypoint);
                     pullOrders.Add(waypoint);
@@ -944,7 +939,7 @@ namespace AIEngineer.Game
                 var plan = OrderGoals.ShoveIn(world.Graph, track, length, standing, movable: Movable, entryOnly: entry);
                 if (plan == null)
                     continue;
-                var reach = RouteCost(state, OrderGoals.ToCouple(world.Graph, new[] { plan.Value.CoupleTo[0] }, world.SelectedBranchFunc), carsFirst: true);
+                var reach = RouteCost(state, OrderGoals.CoupleOnward(world.Graph, state, plan.Value.CoupleTo[0], world.SelectedBranchFunc), carsFirst: true);
                 // One a route can't reach still stands, as before, when it's the only one.
                 if (best == null || reach < cost)
                 {
@@ -1030,7 +1025,7 @@ namespace AIEngineer.Game
                 foreach (var c in set.cars)
                     group.Add(c);
                 theirs += set.cars.Count;
-                couples.Add(CoupleTo(plan.CoupleTo[k], $"the {set.cars.Count} car{(set.cars.Count == 1 ? "" : "s")} on {Name(track)}", Arrival.CarsFirst, null));
+                couples.Add(CoupleTo(set.id, plan.CoupleTo[k], $"the {set.cars.Count} car{(set.cars.Count == 1 ? "" : "s")} on {Name(track)}", Arrival.CarsFirst, null));
             }
             foreach (var w in couples)
                 Queue(session.Engineer, w);
@@ -1159,17 +1154,10 @@ namespace AIEngineer.Game
         }
 
         /// <summary>A coupling to a cut's end, aimed afresh as it starts: across the gap when the cut stands just beyond the train.</summary>
-        private Waypoint CoupleTo(CutEnd end, string label, Arrival arrival, Func<int> cutAfter)
+        private Waypoint CoupleTo(int owner, CutEnd end, string label, Arrival arrival, Func<int> cutAfter)
         {
-            var graph = world.Graph;
-            var branch = world.SelectedBranchFunc;
-            return new Waypoint(OrderGoals.ToCouple(graph, new[] { end }, branch), WaypointAction.Couple)
-            {
-                Label = label,
-                Arrival = arrival,
-                CutAfterCoupling = cutAfter,
-                GoalsFor = train => OrderGoals.CoupleOnward(graph, train, end, branch),
-            };
+            return OrderGoals.PickUpEnd(world.Graph, end, owner, world.SelectedBranchFunc, arrival, label,
+                arrivalRequired: false, cutAfter: cutAfter);
         }
 
         /// <summary>How many cars at the train's far end are of <paramref name="group"/>: the cut, counted from the cars as it is made.</summary>
@@ -1190,16 +1178,7 @@ namespace AIEngineer.Game
         {
             mine.Add(waypoint);
             issued.Add(waypoint);
-            var queue = engineer.Queue;
-            for (var i = 0; i < queue.Count; i++)
-            {
-                if (later.Contains(queue[i]))
-                {
-                    engineer.InsertAt(i, waypoint);
-                    return;
-                }
-            }
-            engineer.Enqueue(waypoint);
+            Later.InsertBefore(engineer, waypoint);
         }
 
         /// <summary>

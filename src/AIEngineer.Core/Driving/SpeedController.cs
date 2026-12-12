@@ -13,6 +13,22 @@ namespace AIEngineer.Core.Driving
         /// <summary>Whether to sand the rails: the wheels are slipping, or just were.</summary>
         public bool Sand;
 
+        /// <summary>Finish a snowy stop with the measured brake force through the stock low-speed taper.</summary>
+        public bool FinishGradeStop;
+
+        /// <summary>
+        /// Signed impulse lost to the stock low-speed brake taper, in N·s.
+        /// Count at most one normal driving tick and never reverse the axle.
+        /// </summary>
+        public float GradeStopImpulse(float speed, float mass, float brakeForce, float dt)
+        {
+            var v = Math.Abs(speed);
+            if (!FinishGradeStop || !(v > 0.001f && v < 0.1f && mass > 0 && brakeForce > 0 && dt > 0))
+                return 0;
+            var missing = brakeForce * (1f - v / 0.1f) * Math.Min(dt, 0.2f);
+            return -Math.Sign(speed) * Math.Min(mass * v, missing);
+        }
+
         /// <summary>
         /// Under Realistic Brakes, whether to bail off the engine's automatic
         /// brake application while the train's brakes stay applied (moving on a
@@ -696,6 +712,16 @@ namespace AIEngineer.Core.Driving
         public double SnowGradeFrom = 0.01;
 
         /// <summary>
+        /// Stock air takes up 0.3 bar of a 1.5 bar reduction before braking.
+        /// Above that deadband, allow 0.13 handle per percent of grade and
+        /// trim by 0.15 per m/s of speed error.
+        /// </summary>
+        public double SnowGradeBrake = 13;
+        public double SnowBrakeGain = 0.15;
+        public double SnowSpeedBand = 0.15;
+        public double SnowSandedIndependent = 0.71;
+
+        /// <summary>
         /// On snow, the least wheel slide that counts as one: the game reports any slide over zero,
         /// and on snow the train brake gives flickers of a few thousandths that each cut the brake
         /// (it held 0.27 down Road 86 and ran to 68 km/h, 2026-12-04).
@@ -1094,6 +1120,9 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public const double SnowAdhesion = 0.35;
 
+        /// <summary>Below this grip, loaded cars can slide even at the brake setting needed to hold speed.</summary>
+        internal const double DeepSnowAdhesion = 0.25;
+
         // Whether hot motors held the power back on this tick.
         private bool hotLimited;
 
@@ -1155,7 +1184,8 @@ namespace AIEngineer.Core.Driving
             var probed = Math.Min(probeTop, cap + capProbe);
             // Down a snowy grade, over the target and still gaining, once a slide has shown where the rail
             // gives: a little past it, sliding partly, rather than backing off and letting the train run on.
-            if (slideLevel < 1 && input.Uphill <= -Tuning.SnowGradeFrom && acceleration > -0.02 && wanted > probed + 0.01)
+            var slowing = adhesion < DeepSnowAdhesion && input.Speed > input.Target + Tuning.SnowSpeedBand ? 0.05 : 0.02;
+            if (slideLevel < 1 && input.Uphill <= -Tuning.SnowGradeFrom && acceleration > -slowing && wanted > probed + 0.01)
                 return Math.Min(1.0, Math.Max(probed, slideLevel + Tuning.SnowGradeSlideMargin));
             var feeling = wanted > probed + 0.01 && !input.WheelSliding && clock >= slideUntil;
             if (feeling && cap + capProbe < probeTop)
@@ -1224,6 +1254,17 @@ namespace AIEngineer.Core.Driving
             }
             var adhesion = input.RailAdhesion > 0 ? Clamp(input.RailAdhesion, 0.2, 1.0) : 1.0;
             var adhesionBrakeCap = adhesion >= 0.99 ? 1.0 : Clamp(0.15 + 0.85 * adhesion, 0.30, 1.0);
+            var snowDescent = adhesion < SnowAdhesion && input.Uphill <= -t.SnowGradeFrom
+                && caps.HasTrainBrake && !caps.SlowAir && !caps.PreferIndependent;
+            // At 0.30 adhesion the seventh DE2 notch holds a loaded train
+            // on 3%. The eighth can lock the unsanded cars. On worse rail
+            // the grade itself can take more than the cars have in grip.
+            var snowHolding = 0.20 - t.SnowGradeBrake * input.Uphill;
+            var snowLimit = Math.Max(0.20 + 1.45 * adhesion, Math.Min(0.55, snowHolding));
+            var needSandBrake = snowDescent && (snowHolding > snowLimit || adhesion < DeepSnowAdhesion && overNow > 0.3)
+                && !input.LocoWheelSliding
+                && (!input.SandLevel.HasValue || input.SandLevel.Value >= t.SandLowShare);
+            var urgent = input.ToStop <= 0 || speed - input.Target > 3.0;
             var slowFirstSet = adhesion < 0.75 ? Math.Max(0.22, t.AirFirstSet * (0.4 + 0.6 * adhesion)) : t.AirFirstSet;
             var slowMaxSet = adhesion < 0.75 && input.ToStop > 0 ? Math.Max(slowFirstSet, adhesionBrakeCap) : 1.0;
 
@@ -1280,6 +1321,16 @@ namespace AIEngineer.Core.Driving
                 waitCreepMeters = 0;
                 var held = HoldStopped(caps, speed, input.Uphill);
                 var heldLowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
+                // At 0.3 m/s the stock bogies are still rolling. Full hold can
+                // lock every axle and leave the train sliding past the mark.
+                if (snowDescent && !input.Hold && speed >= Engineer.StandingSpeed)
+                {
+                    held.TrainBrake = snowLimit;
+                    held.LocoBrake = input.LocoWheelSliding || heldLowSand ? snowLimit : 1.0;
+                    held.Sand = input.WheelSliding || !heldLowSand;
+                    held.FinishGradeStop = speed < 0.1 && !input.WheelSliding && !input.Slipping;
+                    return held;
+                }
                 if (Math.Abs(speed) > t.StandingBelow
                     && (input.WheelSliding || (!heldLowSand && adhesion < t.BrakeSandAdhesion)))
                     held.Sand = true;
@@ -1466,10 +1517,11 @@ namespace AIEngineer.Core.Driving
                 sandBurstUntil = double.NegativeInfinity;
                 var rawFinal = slow ? (caps.HasTrainBrake ? t.LocoBrakeWithCars : 1.0)
                     : caps.HasTrainBrake && !caps.PreferIndependent ? (behindTheCurve ? 1.0 : t.FinalTrainBrakeWithCars) : 1.0;
+                if (snowDescent && !urgent && speed >= t.StandingBelow)
+                    rawFinal = Math.Min(rawFinal, snowLimit);
                 UpdateSlideLimit(input, rawFinal, adhesion, Math.Abs(speed));
-                var urgentBrake = input.ToStop <= 0 || speed - input.Target > 3.0;
                 var rollingCap = Math.Abs(speed) >= t.StandingBelow
-                    ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgentBrake, rawFinal)
+                    ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgent, rawFinal)
                     : 1.0;
                 if (slow)
                 {
@@ -1494,7 +1546,7 @@ namespace AIEngineer.Core.Driving
                     }
                 }
                 output.TrainBrake = slow ? airSet
-                    : caps.HasTrainBrake && !caps.PreferIndependent ? Math.Min(behindTheCurve ? 1 : t.FinalTrainBrakeWithCars, rollingCap) : airSet;
+                    : caps.HasTrainBrake && !caps.PreferIndependent ? Math.Min(rawFinal, rollingCap) : airSet;
                 // Independent-only safety backup:
                 // - Short cut with cars behind (PreferIndependent && HasTrainBrake): engage automatic if full independent can't meet neededDecel.
                 // - Light engine (!HasTrainBrake && HasBackupTrainBrake): every axle is already on the independent, so automatic is strictly a
@@ -1597,6 +1649,8 @@ namespace AIEngineer.Core.Driving
                     if (input.LocoWheelSliding)
                         output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);
                 }
+                if (needSandBrake)
+                    output.LocoBrake = Math.Max(output.LocoBrake, t.SnowSandedIndependent);
                 output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
                 return output;
             }
@@ -1605,6 +1659,11 @@ namespace AIEngineer.Core.Driving
             var shortfall = target - speed;
             var brakeOn = input.Tight ? t.TightBrakeOnOverspeed : t.BrakeOnOverspeed;
             var brakeOff = input.Tight ? t.TightBrakeOffOverspeed : t.BrakeOffOverspeed;
+            if (snowDescent)
+            {
+                brakeOn = t.SnowSpeedBand;
+                brakeOff = -t.SnowSpeedBand;
+            }
             var steepDown = slow && input.Uphill < -t.AirGradeFrom && target > 0.01;
             var gradeFirstSet = steepDown
                 ? Math.Min(slowMaxSet, Clamp(t.AirFirstSet + (-input.Uphill - t.AirGradeFrom) * t.AirGradeSetPerSlope, t.AirFirstSet, t.AirGradeFirstMax))
@@ -1985,14 +2044,19 @@ namespace AIEngineer.Core.Driving
             throttle = 0;
             integral = 0;
             var brake = Clamp(t.BrakeBase + t.BrakeGain * (-shortfall - brakeOff), 0, 1);
+            if (snowDescent && !urgent)
+            {
+                // Counter gravity before adding the speed correction. Waiting
+                // for overspeed alone leaves little room to stop on a grade.
+                brake = Math.Min(snowLimit, snowHolding - t.SnowBrakeGain * shortfall);
+            }
             // Finishing a stop to 0 km/h (Road 0 / Halt): don't let proportional braking taper
             // so low that a fluid-coupler loco's idle creep balances it above HoldStopped.
             if (target <= 0.01 && speed < 2.0)
                 brake = Math.Max(brake, t.FinalTrainBrakeWithCars);
             UpdateSlideLimit(input, brake, adhesion, Math.Abs(speed));
-            var urgentProp = input.ToStop <= 0 || speed - input.Target > 3.0;
             var brakeCap = Math.Abs(speed) >= t.StandingBelow
-                ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgentProp, brake)
+                ? RollingBrakeCap(input, adhesion, adhesionBrakeCap, urgent, brake)
                 : 1.0;
             brake = Math.Min(brake, brakeCap);
             if (slow)
@@ -2097,6 +2161,10 @@ namespace AIEngineer.Core.Driving
                     independentSaturatedFor = 0;
                 }
             }
+            // On a steep enough drift the cars cannot hold the speed alone.
+            // Use the extra grip at the sanded locomotive while it is rolling.
+            if (needSandBrake && speed > target)
+                output.LocoBrake = Math.Max(output.LocoBrake, t.SnowSandedIndependent);
             if (input.LocoWheelSliding && Math.Abs(speed) >= t.StandingBelow)
             {
                 output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);

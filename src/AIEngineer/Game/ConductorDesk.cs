@@ -81,6 +81,7 @@ namespace AIEngineer.Game
             switch (session.Conductor.Execute(session.Read(), world))
             {
                 case ConductorExecution.Started:
+                    Host.Wake(session);
                     return $"Conductor at work, bound for {session.Conductor.Destination.Label}";
                 case ConductorExecution.RouteChanged:
                     return "The route has changed: look it over and press Execute again";

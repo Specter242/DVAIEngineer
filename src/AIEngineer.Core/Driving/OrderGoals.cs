@@ -235,18 +235,41 @@ namespace AIEngineer.Core.Driving
                 IntoDeadEnd = graph.Links(track, TrackEnd.Start).Length == 0 || graph.Links(track, TrackEnd.End).Length == 0,
             };
 
+        /// <summary>A job or sort has already chosen which end to approach.</summary>
+        public static Waypoint PickUpEnd(TrackGraph graph, CutEnd end, int owner, Func<int, int> selectedBranch,
+            Arrival arrival, string label, bool arrivalRequired, Func<int> cutAfter)
+        {
+            var order = PickUp(graph, new[] { end }, owner, null, null, selectedBranch, arrival, label);
+            order.ArrivalRequired = arrivalRequired;
+            order.CutAfterCoupling = cutAfter;
+            return order;
+        }
+
+        /// <summary>Recalculate the approach when this pickup reaches the head, after any earlier cuts have joined.</summary>
+        public static Waypoint PickUp(TrackGraph graph, CutEnd[] ends, int owner, int? preferred, string[] names,
+            Func<int, int> selectedBranch, Arrival arrival, string label)
+        {
+            List<WaypointGoal> Goals(TrainState? train) => preferred.HasValue
+                ? ToCouple(graph, ends, preferred.Value, names, selectedBranch, train)
+                : ToCouple(graph, ends, selectedBranch, train);
+            return new Waypoint(Goals(null), WaypointAction.Couple)
+            {
+                PickupOwner = owner,
+                GoalsFor = train => Goals(train),
+                Arrival = arrival,
+                Label = label,
+            };
+        }
+
         /// <summary>
         /// Goals for coupling to a cut: short of each end, arriving toward
         /// the cut, so a Couple order runs in from whichever end is nearer.
         /// </summary>
-        public static List<WaypointGoal> ToCouple(TrackGraph graph, IEnumerable<CutEnd> ends, Func<int, int> selectedBranch)
+        public static List<WaypointGoal> ToCouple(TrackGraph graph, IEnumerable<CutEnd> ends, Func<int, int> selectedBranch, TrainState? train = null)
         {
             var goals = new List<WaypointGoal>();
             foreach (var end in ends)
-            {
-                var at = TrackWalker.Advance(graph, end.Position, end.Outward, ShortOfCut, selectedBranch, out var outward);
-                goals.Add(new WaypointGoal(at, outward.Reverse()));
-            }
+                goals.Add(CouplingGoal(graph, train, end, selectedBranch));
             return goals;
         }
 
@@ -255,25 +278,35 @@ namespace AIEngineer.Core.Driving
         /// the train's ends, as when a pull through a line of cuts meets the
         /// next, or a loco cut off from cars couples back on: the usual goal,
         /// short of the cut, would lie under the train or behind it. When the
-        /// cut's end is less than <see cref="ShortOfCut"/> on from the far
+        /// cut's end is at most <see cref="ShortOfCut"/> on from the far
         /// end (either end, running light), the goal is halfway across the
         /// gap; otherwise the usual goals.
         /// </summary>
         public static List<WaypointGoal> CoupleOnward(TrackGraph graph, TrainState train, CutEnd target, Func<int, int> selectedBranch)
         {
-            var ends = train.LightEngine ? new[] { ConsistEnd.A, ConsistEnd.B } : new[] { train.LocoEnd.Other() };
-            foreach (var end in ends)
+            return new List<WaypointGoal> { CouplingGoal(graph, train, target, selectedBranch) };
+        }
+
+        private static WaypointGoal CouplingGoal(TrackGraph graph, TrainState? current, CutEnd target, Func<int, int> selectedBranch)
+        {
+            for (var i = 0; current.HasValue && i < 2; i++)
             {
+                var train = current.Value;
+                var end = (ConsistEnd)i;
+                if (!train.LightEngine && end == train.LocoEnd)
+                    continue;
                 var at = end == ConsistEnd.A ? train.EndA : train.EndB;
                 var outward = end == ConsistEnd.A ? train.OutwardA : train.OutwardB;
                 var walk = TrackWalker.Walk(graph, at, outward, ShortOfCut + 5, selectedBranch, end, out _);
-                if (walk.TryLocate(target.Position, 0, 0.5, out var gap, out _) && gap < ShortOfCut)
+                if (walk.TryLocate(target.Position, 0, 0.5, out var gap, out var piece) && gap <= ShortOfCut
+                    && walk.Pieces[piece].Direction == target.Outward.Reverse())
                 {
                     var goal = TrackWalker.Advance(graph, at, outward, Math.Max(0.05, gap / 2), selectedBranch, out var direction);
-                    return new List<WaypointGoal> { new WaypointGoal(goal, direction) };
+                    return new WaypointGoal(goal, direction);
                 }
             }
-            return ToCouple(graph, new[] { target }, selectedBranch);
+            var approach = TrackWalker.Advance(graph, target.Position, target.Outward, ShortOfCut, selectedBranch, out var dir);
+            return new WaypointGoal(approach, dir.Reverse());
         }
 
         /// <summary>
@@ -281,9 +314,9 @@ namespace AIEngineer.Core.Driving
         /// the other end is a second choice, taken (and said) only when the
         /// first can't be reached.
         /// </summary>
-        public static List<WaypointGoal> ToCouple(TrackGraph graph, IList<CutEnd> ends, int preferred, IList<string> names, Func<int, int> selectedBranch)
+        public static List<WaypointGoal> ToCouple(TrackGraph graph, IList<CutEnd> ends, int preferred, IList<string> names, Func<int, int> selectedBranch, TrainState? train = null)
         {
-            var goals = ToCouple(graph, ends, selectedBranch);
+            var goals = ToCouple(graph, ends, selectedBranch, train);
             var other = 1 - preferred;
             return new List<WaypointGoal>
             {

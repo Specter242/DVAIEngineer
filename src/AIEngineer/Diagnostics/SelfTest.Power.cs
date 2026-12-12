@@ -95,6 +95,36 @@ namespace AIEngineer.Diagnostics
         // What BuildTrain made, for the step after it.
         private static List<TrainCar> builtCars;
 
+        // Strict spawning advances from the track origin by at most 800 points.
+        // Seek directly for long tracks so a downhill run begins at the intended end.
+        private static List<TrainCar> SpawnTestTrain(List<TrainCarLivery> liveries, RailTrack track, double start, bool flip)
+        {
+            var points = track.GetKinkedPointSet();
+            if (points.GetPointIndexForSpan(start) < 800)
+                return CarSpawner.Instance.SpawnCarTypesOnTrackStrict(liveries, track, false, true, start, flip);
+
+            var cursor = new DV.PointSet.PointSetTraveller(points);
+            var data = new CarSpawner.CarSpawnData[liveries.Count];
+            var at = start;
+            for (var i = 0; i < data.Length; i++)
+            {
+                var index = flip ? i : data.Length - 1 - i;
+                var prefab = liveries[index].prefab;
+                var bounds = prefab.GetComponent<TrainCar>().Bounds;
+                if (at + bounds.size.z > points.span)
+                    return null;
+                cursor.MoveToSpan(at + bounds.extents.z);
+                var position = (Vector3)cursor.worldPosition + WorldMover.currentMove;
+                var forward = flip ? -cursor.worldForward : cursor.worldForward;
+                if (CarSpawner.IsBoxOverlapping(position, bounds.extents, Quaternion.LookRotation(forward)))
+                    return null;
+                data[index] = new CarSpawner.CarSpawnData(prefab, bounds, position, forward, false);
+                at += bounds.size.z;
+            }
+            var spawn = new CarSpawner.SpawnData(track, (float)(at - start), 0f, CarSpawner.SpawnDataResult.OK, data, flip);
+            return CarSpawner.Instance.SpawnCars(spawn, false, true);
+        }
+
         /// <summary>
         /// A train with its loco leading, front first, uphill on a slope (from
         /// its low end if <paramref name="fromLowEnd"/>), loaded, coupled,
@@ -118,7 +148,7 @@ namespace AIEngineer.Diagnostics
                     var list = power.Select(Livery).Concat(Enumerable.Repeat(hopper, hoppers + emptyHoppers)).ToList();
                     if (reversed)
                         list.Reverse();
-                    var cars = CarSpawner.Instance.SpawnCarTypesOnTrackStrict(list, track, false, true, start, flip);
+                    var cars = SpawnTestTrain(list, track, start, flip);
                     if (cars == null || cars.Count < list.Count)
                     {
                         if (cars != null)
@@ -2416,24 +2446,40 @@ namespace AIEngineer.Diagnostics
             var wet = Weather.Wetness();
             Check("icy: winter rail wetness active", wet >= 0.40f, $"wetness={wet:F2} ({seasonInfo})");
 
-            var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
-            yield return Caught("icy: DE2 winter stop", RunIcyStop(world, "icy: DE2 winter stop", level, hoppers: 0, ecsScale: 1.0f, runMeters: 620, maxOvershoot: 6.0));
-            yield return Caught("icy: DE2 + 3 hoppers winter + snowdrift", RunIcyStop(world, "icy: DE2 + 3 hoppers winter + snowdrift", level, hoppers: 3, ecsScale: 0.55f, runMeters: 620, maxOvershoot: 10.0));
-            // Down a gentle grade on snowdrift rail, where the brake can hold the train without its
-            // wheels sliding: the stop as strict as on the level.
-            var gentle = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.012 && c.Grade <= 0.015)
-                ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.011 && c.Grade <= 0.016);
-            yield return Caught("icy: DE2 + 3 hoppers snowdrift, gentle downgrade", RunIcyStop(world, "icy: DE2 + 3 hoppers snowdrift, gentle downgrade", gentle, hoppers: 3, ecsScale: 0.55f, runMeters: 600, maxOvershoot: 15.0, downhill: true));
-            // Down Road 86 (2.1 %, steeper near the top) on snowdrift rail: no brake setting holds this train
-            // there without some sliding (a locked wheel brakes at 40 % of its force), so brief slides are
-            // allowed; the train mustn't run away (0.19.0 ran 720 to 784 m past, 2026-12-04).
-            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.018 && c.Grade <= 0.025)
-                ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.016);
-            yield return Caught("icy: DE2 + 3 hoppers snowdrift, downgrade", RunIcyStop(world, "icy: DE2 + 3 hoppers snowdrift, downgrade", grade, hoppers: 3, ecsScale: 0.55f, runMeters: 600, maxOvershoot: 100.0, downhill: true, slidesAllowed: true, maxWheelLoss: 0.05f));
+            if (Part("icy"))
+            {
+                var level = LevelTracks(world).FirstOrDefault(c => c.Length >= 900) ?? LevelTracks(world).FirstOrDefault();
+                yield return Caught("icy: DE2 winter stop", RunIcyStop(world, "icy: DE2 winter stop", level, hoppers: 0, ecsScale: 1.0f, runMeters: 620, maxOvershoot: 6.0));
+                yield return Caught("icy: DE2 + 3 hoppers winter + snowdrift", RunIcyStop(world, "icy: DE2 + 3 hoppers winter + snowdrift", level, hoppers: 3, ecsScale: 0.55f, runMeters: 620, maxOvershoot: 10.0));
+            }
+            if (Part("icy") || Part("icygrades") || Part("icygentle"))
+            {
+                var gentle = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.012 && c.Grade <= 0.015)
+                    ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.011 && c.Grade <= 0.016);
+                yield return Caught("icy: DE2 + 3 hoppers snowdrift, gentle downgrade", RunIcyStop(world, "icy: DE2 + 3 hoppers snowdrift, gentle downgrade", gentle, hoppers: 3, ecsScale: 0.55f, runMeters: 600, maxOvershoot: 5.0, downhill: true));
+            }
+            if (Part("icy") || Part("icygrades"))
+                yield return IcySteepGrade(world, 0.55f);
+            // Reproduce the extra reduction from two successive snowdrifts in #280
+            // independently of test order or which cars the game reuses.
+            if (Part("icydeep"))
+                yield return IcySteepGrade(world, 0.55f * 0.55f);
 
             if (!usedSeasons)
                 SetWetness(0f);
         }
+
+        private static IEnumerator IcySteepGrade(World world, float scale)
+        {
+            var grade = Climbs(world).FirstOrDefault(c => c.Length >= 450 && c.Grade >= 0.018 && c.Grade <= 0.025)
+                ?? Climbs(world).FirstOrDefault(c => c.Length >= 400 && c.Grade >= 0.016);
+            var name = $"icy: DE2 + 3 hoppers snowdrift, downgrade ({scale:F3})";
+            return Caught(name, RunIcyStop(world, name, grade, hoppers: 3, ecsScale: scale, runMeters: 600,
+                maxOvershoot: 5.0, downhill: true, slidesAllowed: true, maxWheelLoss: 0.05f));
+        }
+
+        internal static bool IcyStopHeld(bool completed, float finalSpeed, float drift) =>
+            completed && finalSpeed < 0.1f && drift <= 0.2f;
 
         private static IEnumerator RunIcyStop(World world, string name, Slope slope, int hoppers, float ecsScale, double runMeters, double maxOvershoot, bool downhill = false, bool slidesAllowed = false, float maxWheelLoss = 0.01f)
         {
@@ -2476,7 +2522,10 @@ namespace AIEngineer.Diagnostics
                 LogIcyStartSample(tag, "start-wait", w + 1, s, loco);
             }
 
-            // Optionally apply a snowdrift-like ECS StaticAdhesionCalculationData scaling on every car.
+            // A despawned car can return with the last case's ECS coefficients.
+            // Apply one snowdrift relative to the livery and restore before despawn.
+            var initialAdhesion = s.Read().RailAdhesion;
+            var originalGrip = new List<(TrainCar car, DV.ECS.Train.AdhesionControllerSystem.StaticAdhesionCalculationData data)>();
             if (ecsScale < 0.99f)
             {
                 foreach (var c in cars)
@@ -2484,8 +2533,9 @@ namespace AIEngineer.Diagnostics
                     var ent = c?.entity;
                     if (ent != null && ent.IsConverted && ent.TryGetComponentData<DV.ECS.Train.AdhesionControllerSystem.StaticAdhesionCalculationData>().IsSome(out var adh))
                     {
-                        adh.wheelSlideFrictionCoef *= ecsScale;
-                        adh.wheelslipFrictionCoef *= ecsScale;
+                        originalGrip.Add((c, adh));
+                        adh.wheelSlideFrictionCoef = c.carLivery.parentType.WheelSlideFrictionCoef * ecsScale;
+                        adh.wheelslipFrictionCoef = c.carLivery.parentType.WheelslipFrictionCoef * ecsScale;
                         ent.SetComponentData(adh);
                     }
                 }
@@ -2500,14 +2550,24 @@ namespace AIEngineer.Diagnostics
                 frontPos.Offset + runMeters * (int)frontOut));
             var plannedRun = Math.Abs(goalOffset - frontPos.Offset);
             var goalPos = new TrackPosition(frontPos.Track, goalOffset);
+            // Don't require overspeed to pass. The local grade at the top
+            // of Road 86 limits the train to 15 km/h for most of this run.
+            var descent = startPos.LocoFront == ConsistEnd.A ? -startPos.RiseTowardA : startPos.RiseTowardA;
+            var minPeak = downhill ? Math.Min(20, 3.6 * Engineer.SnowDowngradeSpeed(startPos.RailAdhesion, descent)) : 20;
+            var furthestPast = 0.0;
+            Line($"{name}: start {frontPos}, mark {goalPos}, planned {plannedRun:F1} m, adhesion {initialAdhesion:F2} to {startPos.RailAdhesion:F2}");
 
             s.Engineer.SetWaypoints();
-            s.Engineer.Enqueue(new Waypoint(goalPos, WaypointAction.Stop) { Label = "icy mark" });
+            var mark = new Waypoint(goalPos, WaypointAction.Stop) { Label = "icy mark" };
+            s.Engineer.Enqueue(mark);
+            var completed = false;
 
             var minAdhesion = 1.0;
             var peakSpeed = 0f;
             var peakSlide = 0f;
             var slidingSeconds = 0f;
+            var standingSlide = 0f;
+            var underway = false;
             var brakingSandSeen = false;
             var derailed = false;
             var elapsed = 0f;
@@ -2520,9 +2580,16 @@ namespace AIEngineer.Diagnostics
                 yield return new WaitForSeconds(0.25f);
                 elapsed += 0.25f;
                 var st = s.State;
+                var front = st.LocoFront == ConsistEnd.A ? st.EndA : st.EndB;
+                if (downhill && st.OnTrack)
+                    furthestPast = front.Track == goalPos.Track
+                        ? Math.Max(furthestPast, (front.Offset - goalPos.Offset) * (int)frontOut)
+                        : double.PositiveInfinity;
                 if (st.RailAdhesion > 0 && st.RailAdhesion < minAdhesion)
                     minAdhesion = st.RailAdhesion;
                 var v = Mathf.Abs(loco.GetForwardSpeed());
+                if (v >= Engineer.StandingSpeed)
+                    underway = true;
                 if (v > peakSpeed)
                     peakSpeed = v;
                 if (v * 3.6f > 60f && spikeLogs < 8)
@@ -2556,6 +2623,11 @@ namespace AIEngineer.Diagnostics
                 if (slide > 0.05f)
                 {
                     slidingSeconds += 0.25f;
+                    // At departure individual cars shift as their hand brakes
+                    // release. Count every slide after the first movement,
+                    // including any creep or wheel lock at the destination.
+                    if (!underway)
+                        standingSlide += 0.25f;
                     if (slideLogs < 60)
                     {
                         // Every slide sample: when, how fast, on which brake, loco or cars.
@@ -2575,40 +2647,57 @@ namespace AIEngineer.Diagnostics
                     lastBrakeTrace = secNow;
                     var ov = loco.SimController?.controlsOverrider;
                     Line(string.Format(CultureInfo.InvariantCulture,
-                        "  {0} [brk t={1}s]: v={2:F1} target={3:F1} km/h toStop={4:F0} m train={5:F2} loco={6:F2} thr={7:F2} sand={8} adh={9:F2} slideLoco={10:F2} slideCars={11:F2} status='{12}'",
+                        "  {0} [brk t={1}s]: v={2:F1} target={3:F1} km/h toStop={4:F0} m train={5:F2} loco={6:F2} thr={7:F2} sand={8} adh={9:F2} slideLoco={10:F2} slideCars={11:F2} grade={13:F2}% status='{12}'",
                         tag, secNow, v * 3.6f, s.Engineer.TargetSpeed * 3.6, s.Engineer.StopAt - s.Engineer.Progress,
                         ov?.Brake != null ? ov.Brake.Value : -1f, ov?.IndependentBrake != null ? ov.IndependentBrake.Value : -1f,
                         s.Controls.Throttle, s.Controls.Sanding, s.State.RailAdhesion,
-                        loco.adhesionController != null ? loco.adhesionController.wheelSlide : -1f, carSlide, s.Engineer.Status));
+                        loco.adhesionController != null ? loco.adhesionController.wheelSlide : -1f, carSlide, s.Engineer.Status,
+                        s.State.RiseTowardA * (s.State.LocoFront == ConsistEnd.A ? 100 : -100)));
                 }
                 if (derailed)
                     break;
                 if (s.Engineer.Queue.Count == 0 && v < 0.1f)
+                {
+                    completed = mark.Outcome == OrderOutcome.Done;
                     break;
+                }
             }
+            var atRest = Abs(loco);
             yield return new WaitForSeconds(2f);
 
             var endState = s.Read();
+            var finalSpeed = Mathf.Abs(loco.GetForwardSpeed());
+            var drift = Vector3.Distance(atRest, Abs(loco));
             var endFront = endState.LocoFront == ConsistEnd.A ? endState.EndA : endState.EndB;
             var overshoot = endFront.Track == goalPos.Track
                 ? (endFront.Offset - goalPos.Offset) * (int)frontOut
                 : double.NaN;
             var wheelLoss = wheels != null ? wheelBefore - wheels.HealthPercentage : 0f;
             var expectedMaxAdhesion = ecsScale < 0.99f ? 0.40 : 0.65;
-            var ok = !derailed
+            var ok = !derailed && endState.OnTrack && IcyStopHeld(completed, finalSpeed, drift)
+                && frontPos.Track == slope.Track && Math.Abs(plannedRun - runMeters) < 1
+                && (ecsScale >= 0.99f || originalGrip.Count == cars.Count)
                 && minAdhesion <= expectedMaxAdhesion
-                && peakSpeed * 3.6f >= 20f
+                && peakSpeed * 3.6f >= minPeak
                 && brakingSandSeen
                 && !double.IsNaN(overshoot)
-                && overshoot >= -15.0
+                && overshoot >= (downhill ? -5.0 : -15.0)
+                && furthestPast <= maxOvershoot
                 && overshoot <= maxOvershoot
-                && (slidesAllowed || slidingSeconds <= 3.0f)
+                && (slidesAllowed || (downhill
+                    ? standingSlide <= 4.0f && slidingSeconds - standingSlide <= 1.0f
+                    : slidingSeconds <= 3.0f))
                 && wheelLoss <= maxWheelLoss;
             var detail = string.Format(CultureInfo.InvariantCulture,
                 "{0} ({1:F0} m): minAdhesion={2:F2}, peak={3:F1} km/h, overshoot={4:F1} m, peakSlide={5:F2}, sliding={6:F2} s, brakeSand={7}, wheelLoss={8:P2}, derailed={9}, status='{10}'",
                 slope.Name, plannedRun, minAdhesion, peakSpeed * 3.6f, overshoot, peakSlide, slidingSeconds, brakingSandSeen, wheelLoss, derailed, s.Engineer.Status);
-            Check(name, ok, detail);
+            if (downhill)
+                detail += $", minPeak={minPeak:F1} km/h, furthestPast={furthestPast:F1} m, slideWhileStandingAtStart={standingSlide:F2} s";
+            Check(name, ok, detail + $", completed={completed}, outcome={mark.Outcome}, elapsed={elapsed:F1}s, final={finalSpeed:F2} m/s, drift={drift:F2} m");
 
+            foreach (var pair in originalGrip)
+                if (pair.car != null && pair.car.entity != null && pair.car.entity.IsConverted)
+                    pair.car.entity.SetComponentData(pair.data);
             s.Stop(secure: true);
             yield return new WaitForSeconds(2f);
             yield return ClearSpawned(cars);

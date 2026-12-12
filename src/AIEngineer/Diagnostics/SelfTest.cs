@@ -352,6 +352,10 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("dispatcher", Dispatcher(session));
             if (Part("couplecars"))
                 yield return RunPart("couplecars", CoupleCarsPart(session));
+            if (Part("samecut"))
+                yield return RunPart("samecut", Caught("samecut", SameTrackPickups(session)));
+            if (only != null && only.Contains("jobgap"))
+                yield return RunPart("jobgap", Caught("jobgap", SameTrackPickups(session, job: true)));
             if (Part("tablet") || Part("windows"))
                 yield return RunPart("tablet", TabletPart(session));
             if (Part("steam"))
@@ -406,9 +410,12 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("downhill_restart", Caught("downhill_restart", DownhillRestartPart()));
             if (only != null && only.Contains("downhill_restart_ind"))
                 yield return RunPart("downhill_restart_ind", Caught("downhill_restart_ind", DownhillRestartIndPart()));
-            if (only != null && only.Contains("icy"))
+            if (only != null && only.Contains("idle"))
+                yield return RunPart("idle", Caught("idle", IdleCrews()));
+            if (only != null && (only.Contains("icy") || only.Contains("icygrades") || only.Contains("icydeep") || only.Contains("icygentle")))
                 yield return RunPart("icy", Caught("icy", IcyRailsPart()));
 
+            Line($"slowest host update {Host.SlowestUpdateMs:F2} ms including scans, controls and reads, slowest scheduled car scan {Host.SlowestScanMs:F2} ms");
             Line($"slowest engineer tick {Session.SlowestTickMs:F2} ms; slowest job-run tick {Session.SlowestJobsTickMs:F2} ms; total sand {Session.SandSecondsForTest:F1} s");
             Finish();
         }
@@ -997,13 +1004,23 @@ namespace AIEngineer.Diagnostics
                         $"t1={t1:F2}, t2={t2:F2}, cut1={cut1:F1}, cut2={cut2:F1}");
 
                     lc.Throttle.Set(0f);
-                    s1.Stop(secure: true);
+                    s1.StopHere();
                     yield return new WaitForSeconds(1);
                     var rCut1 = d1.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
                     var rCut2 = d2.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
                     Check("helper mu group: brake cutouts restored on stop",
-                        rCut1 > 0.9f && rCut2 > 0.9f,
-                        $"restored cut1={rCut1:F1}, cut2={rCut2:F1}");
+                        rCut1 > 0.9f && rCut2 > 0.9f && s1.Helper == null && s1.Engineer.Mode == EngineerMode.Off,
+                        $"restored cut1={rCut1:F1}, cut2={rCut2:F1}, mode={s1.Engineer.Mode}");
+                    var rejoined = s1.SetHelper(lead) == null;
+                    yield return new WaitForSeconds(1);
+                    var order = new Waypoint(s1.Read().EndA);
+                    s1.GiveOrder(order, false);
+                    Check("helper mu group: independent order releases helper and partner",
+                        rejoined && s1.Helper == null && s1.Engineer.Mode == EngineerMode.Waypoints
+                        && s1.Engineer.Queue.Count == 1 && s1.Engineer.Queue[0] == order
+                        && d2.SimController.controlsOverrider.BrakeCutout.Value > 0.9f,
+                        $"rejoined={rejoined}, mode={s1.Engineer.Mode}, helperNull={s1.Helper == null}");
+                    s1.Stop(secure: true);
                 }
             }
             yield return ClearSpawned(cars2);
@@ -2423,6 +2440,70 @@ namespace AIEngineer.Diagnostics
         }
 
         private static Vector3 Abs(TrainCar car) => car.transform.position - WorldMover.currentMove;
+
+        // Use the same twenty stationary DE2s in every sample so only the crew count changes.
+        private static IEnumerator IdleCrews()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            var level = LevelTracks(world).FirstOrDefault();
+            if (level == null)
+            {
+                Fail("idle setup", "no free level track");
+                yield break;
+            }
+            // Stock strict spawning walks at most 800 half-meter points from the track start.
+            // Beyond that, different offsets can land on the same point.
+            var center = world.Network.WorldPointAt(new TrackPosition(level.Track, 200));
+            PlayerManager.TeleportPlayer(center + Vector3.right * 12 + Vector3.up * 3, Quaternion.identity, null, useRotation: false);
+            yield return new WaitForSecondsRealtime(10);
+            var locos = new List<TrainCar>();
+            var de2 = new List<TrainCarLivery> { Livery("LocoDE2") };
+            for (var i = 0; i < 20; i++)
+            {
+                var cars = CarSpawner.Instance.SpawnCarTypesOnTrackStrict(de2, world.Network.Tracks[level.Track],
+                    true, true, 20 + i * 18);
+                if (cars == null || cars.Count != 1)
+                    break;
+                locos.Add(cars[0]);
+                yield return null;
+            }
+            yield return new WaitForSeconds(3);
+            var crews = locos.Select(l => Host.SessionFor(l, true)).ToList();
+            if (crews.Count != 20 || crews.Any(s => s == null || s.Loco.trainset?.cars.Count != 1))
+            {
+                Fail("idle setup", $"couldn't get 20 DE2 sessions on {level.Name}, spawned {locos.Count}");
+                yield return ClearSpawned(locos);
+                yield break;
+            }
+            foreach (var loco in locos)
+                DV.Simulation.Controllers.StartupHelper.Startup(loco);
+            yield return new WaitForSeconds(8);
+            foreach (var count in new[] { 0, 1, 20 })
+            {
+                foreach (var s in crews.Take(count))
+                {
+                    s.Engineer.SetWaypoints();
+                    Host.Wake(s);
+                }
+                yield return new WaitForSeconds(4);
+                var ms = Host.UpdateMs;
+                var frames = Host.Updates;
+                var scans = Host.ScheduledScans;
+                var ticks = Host.IdleTicks;
+                yield return new WaitForSeconds(6);
+                ms = Host.UpdateMs - ms;
+                frames = Host.Updates - frames;
+                scans = Host.ScheduledScans - scans;
+                ticks = Host.IdleTicks - ticks;
+                Check($"idle: {count} standing engineers", crews.Count(s => s.Idle) == count && frames > 0
+                    && scans == 0 && ticks >= 4 * count && ticks <= 7 * count,
+                    $"{frames} frames, {ticks} idle ticks, {scans} scheduled scans, mean host update {ms * 1000 / frames:F2} us");
+            }
+            foreach (var s in crews)
+                s.Stop(secure: true);
+            yield return ClearSpawned(locos);
+        }
 
         private static IEnumerator MeasureFrames(float seconds, Action<float> result)
         {

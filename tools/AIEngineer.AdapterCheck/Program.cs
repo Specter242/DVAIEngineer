@@ -44,11 +44,18 @@ namespace AIEngineer.AdapterCheck
             AppDomain.CurrentDomain.AssemblyResolve += Resolve;
             CheckLoads(AccessTools.DeclaredMethod(typeof(StartingItemsController), "InstantiateItem"), "the game's saved-item loader");
             CheckLoads(AccessTools.EnumeratorMoveNext(AccessTools.DeclaredMethod(typeof(GlobalShopController), "InstantiatePurchasedItems")), "the game's purchased-item loader");
+            CheckFrameSchedule();
             CheckSettingsFile();
             CheckFiremanBinding();
             CheckGivenKey();
 #if PUBLIC_RELEASE
             CheckNoDeveloperTools();
+#else
+            Check(Diagnostics.SelfTest.IcyStopHeld(true, 0.01f, 0.02f)
+                && !Diagnostics.SelfTest.IcyStopHeld(false, 0f, 0f)
+                && !Diagnostics.SelfTest.IcyStopHeld(true, 0.15f, 0f)
+                && !Diagnostics.SelfTest.IcyStopHeld(true, 0f, 0.3f),
+                "icy stop requires completion before timeout, a stop and a steady hold");
 #endif
 
             foreach (var path in args)
@@ -329,6 +336,43 @@ namespace AIEngineer.AdapterCheck
         /// Mod Manager uses: the player's values kept, and in the public release the developer fields
         /// ignored (their fixed values in force) and not written back.
         /// </summary>
+        private static void CheckFrameSchedule()
+        {
+            foreach (var count in new[] { 0, 1, 20 })
+            {
+                var schedule = new FrameSchedule<int>();
+                var visits = 0;
+                var reviews = 0;
+                for (var frame = 0; frame < 600; frame++)
+                {
+                    var now = frame / 60f;
+                    if (schedule.BeginReview(now))
+                    {
+                        reviews++;
+                        for (var i = 0; i < count; i++)
+                        {
+                            visits++;
+                            if (schedule.Needed(now, true, true, now + 1, false))
+                                schedule.Active.Add(i);
+                        }
+                    }
+                    visits += schedule.Active.Count;
+                }
+                Check(reviews == 10 && visits == count * 10,
+                    $"{count} sleeping engineers over 600 frames: {reviews} roster checks, {visits} visits");
+            }
+
+            var mixed = new FrameSchedule<int>();
+            mixed.BeginReview(1);
+            Check(!mixed.Needed(1, false, false, 0, false) && !mixed.Needed(1, true, true, 1.5f, false)
+                && mixed.Needed(1, true, true, 2, true) && mixed.Needed(1, true, false, 1.2f, false),
+                "off and resting crews sleep while signals and driving stay active");
+            Check(!mixed.BeginReview(1.4f) && mixed.BeginReview(1.5f) && mixed.Needed(1.5f, true, true, 1.5f, false),
+                "the earliest idle check runs on time");
+            mixed.Invalidate();
+            Check(mixed.BeginReview(1.6f), "a command wakes the schedule before the idle deadline");
+        }
+
         private static void CheckSettingsFile()
         {
             Settings loaded = null;

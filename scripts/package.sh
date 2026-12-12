@@ -35,6 +35,14 @@ if [[ -z "${AIE_PACKAGE_LOCKED:-}" ]]; then
 fi
 
 echo "Packaging AI Engineer $version"
+# Release verification includes the real map. Resolve paths before dotnet changes directories.
+for input in AIE_NETWORK_JSON AIE_BOOKLET_JSON; do
+    if [[ ! -f "${!input:-}" || ! -r "${!input:-}" ]]; then
+        echo "Set $input to a readable stock-map export written by the in-game self-test." >&2
+        exit 1
+    fi
+    export "$input=$(realpath -- "${!input}")"
+done
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Info.json's version $version is not three parts: a release can't be built from it" >&2
     exit 1

@@ -193,10 +193,7 @@ namespace AIEngineer.UI
                     CarCount = CarsOf(order),
                     Label = network?.Describe(pointedTrack.Value.Track),
                 };
-                if (order == Order.Go || order == Order.CoupleGo)
-                    session.Engineer.GoTo(waypoint);
-                else
-                    session.Engineer.Enqueue(waypoint);
+                session.GiveOrder(waypoint, order != Order.Go && order != Order.CoupleGo);
                 Tablet.TabletUi.Touch(session.Loco);
                 Main.Notify($"AI engineer: {session.Name}: {ActionLabel(waypoint)} at {waypoint.Label} ({session.Engineer.Queue.Count} in queue).");
             }

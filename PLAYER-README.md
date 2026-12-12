@@ -44,10 +44,13 @@ train, and carries on by itself once you've put that right.
     cut of cars, or a loco: its orders come up at the bottom (Go to, cars
     first or loco first, or Stop here; Couple on either end; Work a job its cars belong
     to; Back or Ahead by car lengths), Now or After its orders.
+    For several cuts on one track, queue them in order from the near end.
+    The engineer continues to the next reachable cut along the track.
   - **Engineers:** your own locos, those with engineers, and the loco
     you're on with those coupled to it (a button at the top gives it
     orders); what each is doing and its orders, each with ✕; Give
-    orders, Stop, Hand back; **Fuel** sends it to the nearest service
+    orders, Stop, Hand back. **Hand back** clears pending orders and
+    returns control to you. **Fuel** sends it to the nearest service
     station selling what it runs on (diesel, coal or water, charge), and
     **Service** to the nearest that repairs, loco end first, stopped over
     the station's spot.
@@ -81,7 +84,9 @@ train, and carries on by itself once you've put that right.
     needs the cars first. Picking up cars, a loco turns to face away from
     them only if that's less than about 1 km out of its way; otherwise it
     couples on facing them.
-  - Under every page, the last order you gave, with **Undo**.
+  - Under every page, the last order you gave, with **Undo** while the
+    order can still be reversed. Undo removes a queued waypoint without
+    repeating work the engineer has already finished.
   - **With the Comms Tablet installed,** these pages are its **Engineers**
     app instead, on the Comms Tablet's home screen, and the engineer's
     tablet is not given, sold, or put in front of you by F9; one you saved
@@ -115,6 +120,8 @@ train, and carries on by itself once you've put that right.
     Your brake handle works the whole train; its automatic brake valve (and any
     MU-linked partners') is cut out while it helps. **Helping** on its card,
     uncoupling it, or connecting MU between it and your lead stops it cleanly.
+    **Stop** on a helper shuts it off and brakes it, leaving you in charge of
+    the train brake. An independent order ends helper duty before it starts.
 - **Comms Radio, AI ENGINEER mode** (also in VR). Point at a loco and click
   to take it. Then point at track; the radio's arrow buttons choose the
   order (GO HERE, ADD STOP, GO COUPLE, ADD COUPLE, ADD LEAVE 1/2/3/5, HAND

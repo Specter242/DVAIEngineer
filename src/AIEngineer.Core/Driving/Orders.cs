@@ -212,6 +212,8 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public int? KeepCars { get; set; }
 
+        public int? PickupOwner { get; set; }
+
         /// <summary>
         /// For <see cref="WaypointAction.Couple"/>, asked once coupled: how
         /// many cars to cut off the far end again, where they stand, hand
@@ -259,6 +261,37 @@ namespace AIEngineer.Core.Driving
         }
 
         public override string ToString() => $"{Action} at {Label ?? Position.ToString()}";
+    }
+
+    /// <summary>
+    /// Orders explicitly appended after a job or sort. Keep them visible in the
+    /// queue, even while the run has no move of its own ready to put ahead of them.
+    /// </summary>
+    public sealed class DeferredOrders
+    {
+        private readonly HashSet<Waypoint> orders = new HashSet<Waypoint>();
+
+        public void Append(Engineer engineer, Waypoint order)
+        {
+            orders.Add(order);
+            engineer.Enqueue(order);
+        }
+
+        public bool AtHead(Engineer engineer) => engineer.Queue.Count > 0 && orders.Contains(engineer.Queue[0]);
+
+        public void InsertBefore(Engineer engineer, Waypoint move)
+        {
+            var queue = engineer.Queue;
+            for (var i = 0; i < queue.Count; i++)
+            {
+                if (orders.Contains(queue[i]))
+                {
+                    engineer.InsertAt(i, move);
+                    return;
+                }
+            }
+            engineer.Enqueue(move);
+        }
     }
 
     /// <summary>A cut the game side is asked to make: cars counted from the end of the consist away from the loco.</summary>

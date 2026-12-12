@@ -156,10 +156,7 @@ namespace AIEngineer.Game
             };
             var label = $"{(fuel ? "fuel" : "service")} at {station.Where}";
             var waypoint = new Waypoint(goals) { Label = label, Arrival = Arrival.LocoFirst };
-            if (queue)
-                session.Engineer.Enqueue(waypoint);
-            else
-                session.Engineer.GoTo(waypoint);
+            session.GiveOrder(waypoint, queue);
             var km = (station.Center - (loco.transform.position - WorldMover.currentMove)).magnitude / 1000;
             Main.Log($"service: {session.Name}: {(queue ? "queued" : "sent")} to {label} ({km:F1} km), track {world.Network.Describe(t)}; it sells {string.Join(", ", station.Offers)}");
             return $"{label}, {km:F1} km away";

@@ -8,10 +8,43 @@ using UnityEngine.SceneManagement;
 namespace AIEngineer
 {
     /// <summary>
-    /// Runs the engineers from Unity's update loop. Idle, it costs a key
-    /// check a frame (the tablet key): the network is built when first
-    /// needed, cars are scanned only while an engineer is driving, and
-    /// engineers tick a few times a second, spread across frames.
+    /// Only crews with work or a signal in progress need frame updates.
+    /// Revisit the roster at the earliest idle deadline, on a new command,
+    /// or once a second to collect vanished locomotives.
+    /// </summary>
+    internal sealed class FrameSchedule<T>
+    {
+        internal readonly List<T> Active = new List<T>();
+        private float reviewAt;
+
+        internal void Invalidate() => reviewAt = 0;
+
+        internal bool BeginReview(float now)
+        {
+            if (now < reviewAt)
+                return false;
+            Active.Clear();
+            reviewAt = now + 1f;
+            return true;
+        }
+
+        internal bool Needed(float now, bool working, bool idle, float nextTick, bool signaling)
+        {
+            if (signaling)
+                return true;
+            if (!working)
+                return false;
+            if (!idle || nextTick <= now)
+                return true;
+            reviewAt = Math.Min(reviewAt, nextTick);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Runs crews from Unity's update loop. Idle frames check the tablet
+    /// key and the roster deadline. Driving and conducting crews share
+    /// car scans and tick a few times a second, spread across frames.
     /// </summary>
     internal sealed class Host : MonoBehaviour
     {
@@ -21,8 +54,24 @@ namespace AIEngineer
         private static float nextBuildAttempt;
         private static World world;
         private static readonly List<Session> sessions = new List<Session>();
+        private static readonly FrameSchedule<Session> schedule = new FrameSchedule<Session>();
         private float nextScan;
         private int tickCursor;
+
+        internal static void Wake(Session session)
+        {
+            session.NextTick = Time.time;
+            schedule.Invalidate();
+        }
+
+#if !PUBLIC_RELEASE
+        internal static double SlowestUpdateMs { get; private set; }
+        internal static double SlowestScanMs { get; private set; }
+        internal static double UpdateMs { get; private set; }
+        internal static int Updates { get; private set; }
+        internal static int ScheduledScans { get; private set; }
+        internal static int IdleTicks { get; private set; }
+#endif
 
         public static Host Instance { get; private set; }
 
@@ -184,6 +233,8 @@ namespace AIEngineer
                 }
             }
             sessions.Clear();
+            schedule.Active.Clear();
+            schedule.Invalidate();
         }
 
         private static bool EnsureWorld()
@@ -239,6 +290,7 @@ namespace AIEngineer
                 NextTick = Time.time,
             };
             sessions.Add(session);
+            schedule.Invalidate();
             return session;
         }
 
@@ -299,6 +351,9 @@ namespace AIEngineer
 
         private void Update()
         {
+#if !PUBLIC_RELEASE
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             try
             {
                 if (!updating)
@@ -325,45 +380,75 @@ namespace AIEngineer
 #endif
                 if (sessions.Count == 0)
                     return;
-                // A helper hears the lead's whistle every frame: a short blast can be a fifth of a second.
-                // A driving engineer mid-signal pulses its horn every frame so a spring-back steam cord can't cut a blast short; quiet engineers do nothing.
-                for (var i = 0; i < sessions.Count; i++)
-                {
-                    var s = sessions[i];
-                    s.Helper?.Listen(Time.time);
-                    if (s.WhistleActive)
-                        s.TickWhistle(Time.time);
-                }
                 Run(Time.time);
             }
             catch (Exception e)
             {
                 Main.Error("Engineer update failed", e);
             }
+#if !PUBLIC_RELEASE
+            finally
+            {
+                var elapsed = ElapsedMs(started);
+                SlowestUpdateMs = Math.Max(SlowestUpdateMs, elapsed);
+                UpdateMs += elapsed;
+                Updates++;
+            }
+#endif
         }
+
+#if !PUBLIC_RELEASE
+        private static double ElapsedMs(long started) =>
+            (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+#endif
 
         private void Run(float now)
         {
+            var active = schedule.Active;
+            if (schedule.BeginReview(now))
+            {
+                for (var i = sessions.Count - 1; i >= 0; i--)
+                {
+                    var s = sessions[i];
+                    if (s.Loco == null)
+                    {
+                        sessions.RemoveAt(i);
+                        s.Dispose();
+                        continue;
+                    }
+                    if (schedule.Needed(now, s.Engineer.Mode != EngineerMode.Off || s.ConductorWorking, s.Idle, s.NextTick, s.WhistleActive))
+                        active.Add(s);
+                }
+            }
+
+            if (active.Count == 0)
+                return;
             var anyDriving = false;
             var anyOn = false;
-            for (var i = sessions.Count - 1; i >= 0; i--)
+            for (var i = active.Count - 1; i >= 0; i--)
             {
-                var s = sessions[i];
+                var s = active[i];
                 if (s.Loco == null)
                 {
-                    s.Dispose();
-                    sessions.RemoveAt(i);
+                    active.RemoveAt(i);
+                    schedule.Invalidate();
                     continue;
                 }
-                // One crew on a train: an engineer put on it relieves the conductor.
-                if (s.ConductorWorking && EngineerOn(s.Loco.trainset))
-                    s.StandConductorDown("an engineer has the train");
-                if (s.Engineer.Mode == EngineerMode.Off && !s.ConductorWorking)
+                // A helper must hear even a short blast. Keep a final signal playing through a stop.
+                s.Helper?.Listen(now);
+                if (s.WhistleActive)
+                    s.TickWhistle(now);
+                var working = s.Engineer.Mode != EngineerMode.Off || s.ConductorWorking;
+                var idle = s.Idle;
+                if (!schedule.Needed(now, working, idle, s.NextTick, s.WhistleActive))
+                {
+                    active.RemoveAt(i);
+                    continue;
+                }
+                if (!working)
                     continue;
                 anyOn = true;
-                // Standing with no orders it needs no car scan, and only a look now and then
-                // (for the player's hand on a lever, or the train rolling off).
-                if (!s.Idle)
+                if (!idle)
                     anyDriving = true;
             }
             if (!anyOn || world == null)
@@ -371,27 +456,41 @@ namespace AIEngineer
             if (anyDriving && now >= nextScan)
             {
                 nextScan = now + ScanInterval;
+#if !PUBLIC_RELEASE
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                 world.ScanCars();
+#if !PUBLIC_RELEASE
+                SlowestScanMs = Math.Max(SlowestScanMs, ElapsedMs(started));
+                ScheduledScans++;
+#endif
                 // A scan is this frame's work; engineers tick on the next.
                 return;
             }
             // At most two engineers a frame, round robin, each at its own rate.
             var interval = 1f / Mathf.Clamp(Main.Settings.TickRate, 1, 20);
             var budget = 2;
-            for (var k = 0; k < sessions.Count && budget > 0; k++)
+            for (var k = 0; k < active.Count && budget > 0; k++)
             {
-                tickCursor = (tickCursor + 1) % sessions.Count;
-                var s = sessions[tickCursor];
-                var conducting = s.Engineer.Mode == EngineerMode.Off;
-                if (conducting && !s.ConductorWorking)
-                    continue;
+                tickCursor = (tickCursor + 1) % active.Count;
+                var s = active[tickCursor];
                 var idle = s.Idle;
-                // Given work while idle: at once, not at its next look.
+                // An idle check can discover a rolling train or a warehouse ready to resume.
                 if (!idle && s.NextTick > now + interval)
                     s.NextTick = now;
                 if (now < s.NextTick)
                     continue;
+                // A conductor must yield even to a resting engineer on another loco.
+                if (s.ConductorWorking && EngineerOn(s.Loco.trainset))
+                    s.StandConductorDown("an engineer has the train");
+                var conducting = s.Engineer.Mode == EngineerMode.Off;
+                if (conducting && !s.ConductorWorking)
+                    continue;
                 s.NextTick = now + (idle ? IdleInterval : interval);
+#if !PUBLIC_RELEASE
+                if (idle)
+                    IdleTicks++;
+#endif
                 budget--;
                 if (conducting)
                 {

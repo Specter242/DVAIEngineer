@@ -464,6 +464,8 @@ public class JobTests
         Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0, onOutput: output =>
         {
             cut ??= output.Cut;
+            if (output.Cut.HasValue)
+                train.CarCount -= output.Cut.Value.Cars;
             note ??= engineer.Note;
             if (output.CoupleAt == ConsistEnd.A && train.CarCount == 1 && train.EndA.Track == 2 && 300 - train.EndA.Offset <= 1.5)
             {
@@ -519,6 +521,8 @@ public class JobTests
         Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0, onOutput: output =>
         {
             cut ??= output.Cut;
+            if (output.Cut.HasValue)
+                train.CarCount -= output.Cut.Value.Cars;
             if (output.CoupleAt == ConsistEnd.A && train.CarCount == 1 && train.EndA.Track == 2 && 300 - train.EndA.Offset <= 1.5)
             {
                 world.Occupancy.Clear();

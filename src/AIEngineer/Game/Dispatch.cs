@@ -475,14 +475,8 @@ namespace AIEngineer.Game
         {
             var end = EndOf(world, cut, side, TrainLength(session), out var why);
             // The end asked for, or the other when it can't be reached (said so); else whichever is reached first.
-            var goals = end.HasValue
-                ? OrderGoals.ToCouple(world.Graph, cut.Ends, end.Value, cut.EndNames, world.SelectedBranchFunc)
-                : OrderGoals.ToCouple(world.Graph, cut.Ends, world.SelectedBranchFunc);
-            var waypoint = new Waypoint(goals, WaypointAction.Couple)
-            {
-                Label = end.HasValue ? $"{cut.Short}, {cut.EndNames[end.Value]} end" : cut.Short,
-                Arrival = facing,
-            };
+            var waypoint = OrderGoals.PickUp(world.Graph, cut.Ends, cut.Set.id, end, cut.EndNames, world.SelectedBranchFunc,
+                facing, end.HasValue ? $"{cut.Short}, {cut.EndNames[end.Value]} end" : cut.Short);
             if (why != null)
                 Main.Log($"dispatch: {session.Name}: {why}");
             Give(session, waypoint, queue);
@@ -530,10 +524,7 @@ namespace AIEngineer.Game
 
         private static void Give(Session session, Waypoint waypoint, bool queue)
         {
-            if (queue)
-                session.Engineer.Enqueue(waypoint);
-            else
-                session.Engineer.GoTo(waypoint);
+            session.GiveOrder(waypoint, queue);
             Main.Log($"dispatch: {session.Name}: {(queue ? "queued" : "sent")} {waypoint}");
         }
     }

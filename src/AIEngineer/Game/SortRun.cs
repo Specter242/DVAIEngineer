@@ -51,7 +51,7 @@ namespace AIEngineer.Game
         private readonly Dictionary<int, string> trackNames = new Dictionary<int, string>();
         private readonly HashSet<Waypoint> mine = new HashSet<Waypoint>();
         private readonly HashSet<Waypoint> before = new HashSet<Waypoint>();
-        private readonly HashSet<Waypoint> later = new HashSet<Waypoint>();
+        public DeferredOrders Later { get; } = new DeferredOrders();
         private readonly List<Waypoint> issued = new List<Waypoint>();
         private readonly List<OccupiedSpan> standing = new List<OccupiedSpan>();
         private readonly HashSet<Waypoint> clearTried = new HashSet<Waypoint>();
@@ -380,6 +380,7 @@ namespace AIEngineer.Game
                 session.Sort.Cancel(session, "it was given another yard to sort");
                 session.Sort = null;
             }
+            session.LeaveHelper();
             var run = new SortRun(world, bowl, mode);
             if (queue)
             {
@@ -392,6 +393,7 @@ namespace AIEngineer.Game
             }
             session.Engineer.SetWaypoints();
             session.Sort = run;
+            Host.Wake(session);
             Main.Log($"sort: {session.Name}: ordered to sort {bowl.Name} ({ModeLabel(mode)})");
             if (run.before.Count > 0)
             {
@@ -659,16 +661,10 @@ namespace AIEngineer.Game
                         PlanNextMove(session);
                         return;
                     }
-                    for (var i = 1; i < engineer.Queue.Count; i++)
-                    {
-                        var order = engineer.Queue[i];
-                        if (!mine.Contains(order) && !before.Contains(order))
-                            later.Add(order);
-                    }
                     WatchForNoRoute(session, head);
                     return;
                 }
-                if (!later.Contains(head))
+                if (!Later.AtHead(engineer))
                 {
                     Cancel(session, "other orders came first");
                     session.Sort = null;
@@ -795,7 +791,7 @@ namespace AIEngineer.Game
                 var last = k == action.PullCuts.Count - 1;
                 var label = $"{Name(action.Track)} ({cut.CarsInnerToOuter.Count} car{(cut.CarsInnerToOuter.Count == 1 ? "" : "s")})";
                 Func<int> cutAfter = last && leaveBehind.Count > 0 ? () => LeaveAtFarEnd(session, leaveBehind) : (Func<int>)null;
-                var wp = CoupleTo(cut.OuterEnd, label, k == 0 && light ? Arrival.BackFirst : Arrival.CarsFirst, cutAfter);
+                var wp = CoupleTo(cut.Owner, cut.OuterEnd, label, k == 0 && light ? Arrival.BackFirst : Arrival.CarsFirst, cutAfter);
                 Queue(session.Engineer, wp);
             }
             Status = Capitalize(action.Reason);
@@ -932,7 +928,7 @@ namespace AIEngineer.Game
                 foreach (var c in set.cars)
                     group.Add(c);
                 theirs += set.cars.Count;
-                couples.Add(CoupleTo(plan.CoupleTo[k], $"the {set.cars.Count} car{(set.cars.Count == 1 ? "" : "s")} on {Name(track)}", Arrival.CarsFirst, null));
+                couples.Add(CoupleTo(set.id, plan.CoupleTo[k], $"the {set.cars.Count} car{(set.cars.Count == 1 ? "" : "s")} on {Name(track)}", Arrival.CarsFirst, null));
             }
             foreach (var w in couples)
                 Queue(session.Engineer, w);
@@ -978,7 +974,7 @@ namespace AIEngineer.Game
                 foreach (var c in set.cars)
                     group.Add(c);
                 var first = i == ts.CutsInnerToOuter.Count - 1;
-                couples.Add(CoupleTo(cut.OuterEnd, $"cut on {ts.Track.Name}", first ? Arrival.BackFirst : Arrival.CarsFirst, null));
+                couples.Add(CoupleTo(cut.Owner, cut.OuterEnd, $"cut on {ts.Track.Name}", first ? Arrival.BackFirst : Arrival.CarsFirst, null));
             }
             foreach (var w in couples)
                 Queue(session.Engineer, w);
@@ -1315,36 +1311,17 @@ namespace AIEngineer.Game
 
         // ---- Order plumbing & failure handling ----
 
-        private Waypoint CoupleTo(CutEnd end, string label, Arrival arrival, Func<int> cutAfter)
+        private Waypoint CoupleTo(int owner, CutEnd end, string label, Arrival arrival, Func<int> cutAfter)
         {
-            var graph = world.Graph;
-            var branch = world.SelectedBranchFunc;
-            return new Waypoint(OrderGoals.ToCouple(graph, new[] { end }, branch), WaypointAction.Couple)
-            {
-                Label = label,
-                Arrival = arrival,
-                // Extending an already-loaded hook, shoving in, or consolidating MUST arrive cars-first;
-                // loco-first would couple to the wrong side of the switcher and invert the consist.
-                ArrivalRequired = arrival == Arrival.CarsFirst,
-                CutAfterCoupling = cutAfter,
-                GoalsFor = train => OrderGoals.CoupleOnward(graph, train, end, branch),
-            };
+            return OrderGoals.PickUpEnd(world.Graph, end, owner, world.SelectedBranchFunc, arrival, label,
+                arrivalRequired: arrival == Arrival.CarsFirst, cutAfter: cutAfter);
         }
 
         private void Queue(Engineer engineer, Waypoint waypoint)
         {
             mine.Add(waypoint);
             issued.Add(waypoint);
-            var queue = engineer.Queue;
-            for (var i = 0; i < queue.Count; i++)
-            {
-                if (later.Contains(queue[i]))
-                {
-                    engineer.InsertAt(i, waypoint);
-                    return;
-                }
-            }
-            engineer.Enqueue(waypoint);
+            Later.InsertBefore(engineer, waypoint);
         }
 
         private bool ReadOutcomes(Session session)

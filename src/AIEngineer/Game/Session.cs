@@ -193,6 +193,7 @@ namespace AIEngineer.Game
                 helperMuGroup[i]?.SimController?.controlsOverrider?.Handbrake?.Set(0f);
             Helper = helper;
             Engineer.SetHelper(helper.Status);
+            Host.Wake(this);
             Main.Notify($"AI engineer: {Name} is your helper on {lead.ID}'s train: two long to go, one short to stop, three short (standing) to back up; it answers two short.");
             Main.Log($"{Name}: helper to {lead.ID}, {(Vector3.Dot(Loco.transform.forward, lead.transform.forward) > 0 ? "facing the same way" : "facing the other way")}; {(helperMuGroup.Count > 1 ? $"MU group of {helperMuGroup.Count}; " : "")}whistle/horn heard from {helper.HeardFrom}");
             return null;
@@ -247,7 +248,7 @@ namespace AIEngineer.Game
         /// machine. It is then looked in on once a second, and the cars
         /// aren't scanned on its account.
         /// </summary>
-        public bool Idle => standing && Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count == 0
+        public bool Idle => standing && Engineer.Mode == EngineerMode.Waypoints && (Engineer.Queue.Count == 0 || DeferredHead)
             && (Jobs == null || Jobs.WaitingOnPlayer) && Sort == null;
 
         /// <summary>The player at this loco's controls: aboard its train (or in the helper's own cab while helping), or holding a remote paired to it.</summary>
@@ -278,6 +279,12 @@ namespace AIEngineer.Game
         /// </summary>
         public void StopHere()
         {
+            if (Helper != null)
+            {
+                // The player still owns the lead's automatic brake.
+                LeaveHelper();
+                return;
+            }
             if (Jobs != null)
             {
                 Jobs.Cancel(this, "you stopped it");
@@ -292,6 +299,35 @@ namespace AIEngineer.Game
             if (Engineer.Mode != EngineerMode.Off)
                 Engineer.SetWaypoints();
         }
+
+        /// <summary>Release the helper and its MU cutouts before any independent driving mode.</summary>
+        public void LeaveHelper()
+        {
+            if (Helper != null)
+                Stop(secure: true);
+        }
+
+        /// <summary>All player waypoint commands, including radio and service orders.</summary>
+        public void GiveOrder(Waypoint order, bool after)
+        {
+            Host.Wake(this);
+            nextKeepPickups = 0;
+            LeaveHelper();
+            if (!after)
+            {
+                if (Jobs != null || Sort != null)
+                    StopHere();
+                Engineer.GoTo(order);
+                return;
+            }
+            var deferred = Jobs?.Later ?? Sort?.Later;
+            if (deferred != null)
+                deferred.Append(Engineer, order);
+            else
+                Engineer.Enqueue(order);
+        }
+
+        private bool DeferredHead => (Jobs?.Later ?? Sort?.Later)?.AtHead(Engineer) == true;
 
         /// <summary>Removes one order; if a job or sort run put it there, the run ends with it (it can't carry on round a hole in its plan).</summary>
         public void RemoveOrder(int index)
@@ -385,8 +421,10 @@ namespace AIEngineer.Game
         /// <summary>Runs at a set speed toward the loco's front, or its back.</summary>
         public void SetRoad(bool forward, double speed)
         {
+            LeaveHelper();
             MoveForward = forward;
             Engineer.SetRoad(forward ? FrontEnd : FrontEnd.Other(), speed);
+            Host.Wake(this);
         }
 
         /// <summary>One car length for Yard moves, as Railroader counts it (40 ft), m.</summary>
@@ -395,8 +433,10 @@ namespace AIEngineer.Game
         /// <summary>Moves a distance toward the loco's front, or its back.</summary>
         public void SetYard(bool forward, double distance)
         {
+            LeaveHelper();
             MoveForward = forward;
             Engineer.SetYard(forward ? FrontEnd : FrontEnd.Other(), distance);
+            Host.Wake(this);
         }
 
         /// <summary>
@@ -521,6 +561,7 @@ namespace AIEngineer.Game
             {
                 CarProtection.Release(Loco);
                 ReleaseKept();
+                ReleaseKeptPickups();
             }
         }
 
@@ -528,8 +569,11 @@ namespace AIEngineer.Game
         // Persistent Jobs takes the standing cuts at stations far from the player out of the world,
         // and the game's clean-up deletes cars of no job far from the player: an engineer sent to
         // couple to such a cut found nothing there (2026-11-21). The cars on the current order's
-        // track are kept (preventDelete, which both leave alone) while the order lasts, and a yard
-        // whose cars Persistent Jobs holds suspended is asked for them back first.
+        // track are kept (preventDelete, which both leave alone) while the order lasts, and cars
+        // Persistent Jobs holds suspended on the tracks still to run are asked back as the train
+        // comes near them. Cars elsewhere in the yard don't matter: not kept, they are suspended
+        // again and again while the player is far off, and minding them stopped trains on the road
+        // each time (#303).
 
 #if !PUBLIC_RELEASE
         /// <summary>How many times an order's cars were brought back from Persistent Jobs (the self-test's).</summary>
@@ -541,6 +585,11 @@ namespace AIEngineer.Game
         private float nextKeep;
         private float nextResume;
         private string bringingBack;
+        private float nextAwayLook;
+        private bool broughtForOrder;
+        private readonly SuspendedCars suspendedCars = new SuspendedCars();
+        private readonly HashSet<int> awayTracks = new HashSet<int>();
+        private Func<int, bool> isAway;
 
         /// <summary>The hold while Persistent Jobs brings back an order's yard's cars, or null.</summary>
         private string KeepTheOrdersCars(float now)
@@ -552,6 +601,8 @@ namespace AIEngineer.Game
                 keptFor = wp;
                 nextKeep = 0;
                 nextResume = 0;
+                nextAwayLook = 0;
+                broughtForOrder = false;
             }
             if (wp == null)
                 return null;
@@ -569,35 +620,90 @@ namespace AIEngineer.Game
                 return null;
             }
             var yard = logic?.ID != null && !logic.ID.IsGeneric() ? logic.ID.yardId : null;
-            if (yard != null && PersistentJobs.Suspended(yard))
-            {
-                if (now >= nextResume)
-                {
-                    nextResume = now + 5f;
-                    if (PersistentJobs.Resume(yard))
-                        Main.Log($"{Name}: asked Persistent Jobs to bring back the cars at {yard} for {wp.Label ?? "its order"}");
-                }
-                bringingBack = yard;
-                return $"Waiting for Persistent Jobs to bring back the cars at {yard}";
-            }
-            if (bringingBack != null)
-            {
-                if (PersistentJobs.Busy)
-                    return $"Waiting for Persistent Jobs to bring back the cars at {bringingBack}";
-                Main.Log($"{Name}: the cars at {bringingBack} are back; planning again");
-#if !PUBLIC_RELEASE
-                BroughtBack++;
-#endif
-                bringingBack = null;
-                Engineer.Replan();
-                nextKeep = 0;
-            }
+            var hold = yard != null ? BringBack(now, wp, yard, network) : null;
+            if (hold != null)
+                return hold;
             if (logic != null && now >= nextKeep)
             {
                 nextKeep = now + 2f;
                 KeepCarsOn(logic);
             }
             return null;
+        }
+
+        /// <summary>
+        /// Asks Persistent Jobs for the yard's suspended cars on the way, once near; the hold, if
+        /// the train can go no nearer without them. When they are back it plans again, running or not.
+        /// </summary>
+        private string BringBack(float now, Waypoint wp, string yard, Network network)
+        {
+            var stopping = Engineer.StoppingDistance;
+            var onTheWay = false;
+            if (PersistentJobs.Suspended(yard) && (bringingBack != null || SuspendedCars.InReach(ToTheOrder(wp, network), stopping)))
+            {
+                if (now >= nextAwayLook)
+                {
+                    nextAwayLook = now + 1f;
+                    if (!PersistentJobs.SuspendedTracks(yard, network, awayTracks))
+                        awayTracks.Add(wp.Position.Track);
+                }
+                var step = suspendedCars.Next(ToAwayCars(wp, network), stopping);
+                onTheWay = step != SuspendedCarsStep.RunOn;
+                if (onTheWay)
+                {
+                    bringingBack = yard;
+                    if (now >= nextResume)
+                    {
+                        nextResume = now + 5f;
+                        if (PersistentJobs.Resume(yard))
+                            Main.Log($"{Name}: asked Persistent Jobs to bring back the cars at {yard} for {wp.Label ?? "its order"}");
+                    }
+                }
+            }
+            if (bringingBack == null)
+                return null;
+            if (onTheWay || PersistentJobs.Busy)
+            {
+                if (!onTheWay)
+                    suspendedCars.Next(ToAwayCars(wp, network), stopping);
+                return suspendedCars.Holding ? $"Waiting for Persistent Jobs to bring back the cars at {bringingBack}" : null;
+            }
+            Main.Log($"{Name}: the cars at {bringingBack} are back; planning again");
+#if !PUBLIC_RELEASE
+            BroughtBack++;
+#endif
+            bringingBack = null;
+            broughtForOrder = true;
+            suspendedCars.Reset();
+            awayTracks.Clear();
+            nextAwayLook = 0;
+            Engineer.Replan();
+            nextKeep = 0;
+            return null;
+        }
+
+        /// <summary>How far the order is, m: along the route, or before there is one, in a straight line.</summary>
+        private double ToTheOrder(Waypoint wp, Network network)
+        {
+            var route = Engineer.Route;
+            if (route != null)
+                return SuspendedCars.Remaining(route, Engineer.LegIndex, Engineer.Progress);
+            return State.OnTrack ? Vector2.Distance(network.MapPointAt(State.EndA), network.MapPointAt(wp.Position)) : 0;
+        }
+
+        /// <summary>
+        /// How far the train has to run to the suspended cars on its way, m. Before there is a
+        /// route, an order near by waits for any in the yard (its goals depend on what stands
+        /// there), but once only: after that, for those on its own track.
+        /// </summary>
+        private double ToAwayCars(Waypoint wp, Network network)
+        {
+            var route = Engineer.Route;
+            if (route != null)
+                return SuspendedCars.DistanceTo(route, Engineer.LegIndex, Engineer.Progress, isAway ?? (isAway = awayTracks.Contains));
+            return awayTracks.Count > 0 && (!broughtForOrder || awayTracks.Contains(wp.Position.Track)) && SuspendedCars.InReach(ToTheOrder(wp, network), 0)
+                ? 0
+                : double.PositiveInfinity;
         }
 
         private void KeepCarsOn(DV.Logic.Job.Track logic)
@@ -633,6 +739,56 @@ namespace AIEngineer.Game
             }
         }
 
+        // A pickup names its cut by trainset id, and cars Persistent Jobs brings back are a new
+        // trainset: a cut picked up later in the queue, suspended meanwhile, would never be taken.
+        private readonly HashSet<TrainCar> keptForPickups = new HashSet<TrainCar>();
+        private readonly HashSet<TrainCar> stillForPickups = new HashSet<TrainCar>();
+        private float nextKeepPickups;
+
+        /// <summary>Keeps the cars of every pickup in the queue, whatever the engineer waits for now.</summary>
+        private void KeepQueuedPickups(float now)
+        {
+            if (now < nextKeepPickups)
+                return;
+            nextKeepPickups = now + 2f;
+            stillForPickups.Clear();
+            if (Engineer.Mode == EngineerMode.Waypoints)
+            {
+                for (var i = 0; i < Engineer.Queue.Count; i++)
+                {
+                    var owner = Engineer.Queue[i].PickupOwner;
+                    if (!owner.HasValue || (Loco.trainset != null && Loco.trainset.id == owner.Value))
+                        continue;
+                    foreach (var set in Trainset.allSets)
+                    {
+                        if (set == null || set.id != owner.Value)
+                            continue;
+                        foreach (var car in set.cars)
+                            if (car != null)
+                                stillForPickups.Add(car);
+                        break;
+                    }
+                }
+            }
+            foreach (var car in stillForPickups)
+                if (keptForPickups.Add(car))
+                    CarProtection.Acquire(car);
+            if (keptForPickups.Count == stillForPickups.Count)
+                return;
+            foreach (var car in keptForPickups)
+                if (!stillForPickups.Contains(car))
+                    CarProtection.Release(car);
+            keptForPickups.IntersectWith(stillForPickups);
+        }
+
+        private void ReleaseKeptPickups()
+        {
+            foreach (var car in keptForPickups)
+                CarProtection.Release(car);
+            keptForPickups.Clear();
+            nextKeepPickups = 0;
+        }
+
         /// <summary>The cars kept for an order go back to as they were.</summary>
         private void ReleaseKept()
         {
@@ -640,6 +796,8 @@ namespace AIEngineer.Game
                 CarProtection.Release(car);
             kept.Clear();
             bringingBack = null;
+            suspendedCars.Reset();
+            awayTracks.Clear();
         }
 
         public void Tick(float now)
@@ -707,6 +865,7 @@ namespace AIEngineer.Game
                 }
             }
             Keep(true);
+            KeepQueuedPickups(now);
             // Road and Yard moves keep their way relative to the loco, whichever end is A.
             if (Engineer.Mode == EngineerMode.Road || Engineer.Mode == EngineerMode.Yard)
                 Engineer.SetToward(MoveForward ? FrontEnd : FrontEnd.Other());
@@ -763,6 +922,7 @@ namespace AIEngineer.Game
                 : Gearbox != null && Gearbox.Faulted ? "Gearbox shift didn't confirm: holding power off"
                 : Jobs != null && Jobs.Planning ? "Planning the jobs' next moves"
                 : Sort != null && Sort.HoldingReason != null ? Sort.HoldingReason
+                : DeferredHead ? "Waiting for the current run to finish"
                 : KeepTheOrdersCars(now) ?? Steam?.Waiting(standing);
             if (Steam != null && !steamNoted)
             {
@@ -832,6 +992,8 @@ namespace AIEngineer.Game
             if (output.Toward.HasValue)
                 forward = output.Toward.Value == FrontEnd;
             Controls.Apply(output.Controls, forward, Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed, now, state.SpeedTowardA, state.Slipping);
+            if (output.Controls.FinishGradeStop && state.OnTrack && !state.WheelSliding)
+                FinishGradeStop(output.Controls, dt);
 #if !PUBLIC_RELEASE
             if (output.Controls.Sand && dt > 0f)
                 SandSecondsForTest += dt;
@@ -853,7 +1015,7 @@ namespace AIEngineer.Game
             if (output.ReleaseHandbrakes || output.Controls.TrainBrake < 0.05)
                 ReleaseIdleLocoBrakes();
             if (output.CoupleAt.HasValue)
-                Couple(output.CoupleAt.Value);
+                Couple(output.CoupleAt.Value, output.CoupleOwner);
             if (output.Cut.HasValue)
                 Cut(output.Cut.Value);
             if (Jobs != null)
@@ -1363,7 +1525,7 @@ namespace AIEngineer.Game
             var head = Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count > 0 ? Engineer.Queue[0] : null;
             var status = Engineer.Status ?? "";
             // A wait the order itself asks for ("At X; waiting 240 s") isn't trouble.
-            if (head == null || !standing || status.StartsWith("At ", StringComparison.Ordinal))
+            if (head == null || !standing || DeferredHead || status.StartsWith("At ", StringComparison.Ordinal))
             {
                 stoodOn = null;
                 return;
@@ -1780,6 +1942,30 @@ namespace AIEngineer.Game
             state.HandbrakeCars = handbrakeCars;
         }
 
+        // Stock Bogie.FixedUpdate tapers brake force below 0.1 m/s. On a
+        // snowy 3% grade the train can balance gravity at 0.07 m/s, above
+        // the bogie's static hold threshold. Restore only the missing share
+        // of the actual rolling brake over this tick, never reverse a bogie.
+        private void FinishGradeStop(ControlOutput controls, float dt)
+        {
+            foreach (var car in Loco.trainset.cars)
+            {
+                if (car == null || car.brakeSystem == null || car.brakeSystem.brakingFactor <= 0.5f || car.Bogies == null)
+                    continue;
+                foreach (var bogie in car.Bogies)
+                {
+                    var body = bogie != null ? bogie.rb : null;
+                    if (body == null || body.isKinematic || bogie.isStoppedOnSlope)
+                        continue;
+                    var axis = bogie.transform.forward;
+                    var speed = Vector3.Dot(body.velocity, axis);
+                    var impulse = controls.GradeStopImpulse(speed, body.mass, bogie.brakingForce, dt);
+                    if (impulse != 0)
+                        body.AddForce(axis * impulse, ForceMode.Impulse);
+                }
+            }
+        }
+
         // Freight cars whose hand brakes this session set to hold the train while charging on a grade.
         private readonly HashSet<TrainCar> holdHandbrakes = new HashSet<TrainCar>();
 
@@ -1897,16 +2083,22 @@ namespace AIEngineer.Game
             return set != null ? set.GetEndmost(end == ConsistEnd.A) : null;
         }
 
-        private void Couple(ConsistEnd end)
+        private void Couple(ConsistEnd end, int targetOwner)
         {
             var set = Loco != null ? Loco.trainset : null;
             var coupler = EndCoupler(end);
             if (set == null || coupler == null || coupler.IsCoupled())
                 return;
+            // The scan can be half a second old. Check the actual coupler before the
+            // stock call, which also takes the hand brakes off the cars it joins.
+            var target = coupler.GetFirstCouplerInRange(1.5f);
+            if (target == null || target.train.trainset?.id != targetOwner || Mathf.Abs(target.train.GetForwardSpeed()) > World.MovingSpeed)
+                return;
             var was = set.id;
             CouplerLogic.CoupleFirstInRange(coupler, 1.5f, releaseHandbrakesOnCoupledCars: true);
-            if (!coupler.IsCoupled())
+            if (coupler.coupledTo != target)
                 return;
+            Engineer.ConfirmCoupling();
             // As the game's own couplings do: a loco coupled on is linked for multiple-unit
             // working (the levers then follow this loco's; linking moves them, so what the
             // engineer last set is forgotten).
@@ -1959,12 +2151,18 @@ namespace AIEngineer.Game
                 var inner = c.GetOppositeCoupler();
                 if (inner.coupledTo == null)
                     break;
-                if (i == cut.Cars - 1 || inner.coupledTo.train == Loco)
+                if (i == cut.Cars - 1)
                 {
                     Uncouple(inner);
                     break;
                 }
                 c = inner.coupledTo;
+            }
+            if (cars.Count != cut.Cars || cars[0].trainset == Loco.trainset)
+            {
+                Main.Warn($"{Name}: couldn't confirm detaching {cut.Cars} cars");
+                TrainChanged(was);
+                return;
             }
             if (cut.SetHandbrakes)
             {

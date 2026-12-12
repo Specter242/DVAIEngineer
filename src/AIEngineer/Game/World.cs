@@ -16,7 +16,7 @@ namespace AIEngineer.Game
     internal sealed class World : IEngineerWorld
     {
         /// <summary>A consist faster than this (m/s) counts as moving.</summary>
-        private const float MovingSpeed = 0.3f;
+        internal const float MovingSpeed = 0.3f;
 
         private readonly OccupancyIndex occupancy = new OccupancyIndex();
         // Who holds each switch, and whether it may be thrown: the rules are the Core's, so a

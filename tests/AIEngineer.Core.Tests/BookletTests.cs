@@ -460,21 +460,11 @@ public class BookletTests
         Assert.Equal(0, book.SetOf("XX", 9));
     }
 
-    private static (string Booklet, string Network)? RealPaths
-    {
-        get
-        {
-            var b = Environment.GetEnvironmentVariable("AIE_BOOKLET_JSON");
-            var n = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON");
-            return b != null && n != null && File.Exists(b) && File.Exists(n) ? (b, n) : null;
-        }
-    }
-
-    [Fact]
+    [MapExportFact(booklet: true)]
     public void EveryPageOfTheRealBookletIsReadAsTrack()
     {
-        if (RealPaths is not var (bookletPath, networkPath))
-            return;
+        var bookletPath = Environment.GetEnvironmentVariable("AIE_BOOKLET_JSON")!;
+        var networkPath = Environment.GetEnvironmentVariable("AIE_NETWORK_JSON")!;
         var sources = LoadSources(bookletPath);
         var (graph, names, _) = RealNetworkTests.Load(networkPath);
         var watch = Stopwatch.StartNew();

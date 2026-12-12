@@ -216,6 +216,7 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>Set when the engineer wants to couple to what its leading end touches.</summary>
         public ConsistEnd? CoupleAt;
+        public int CoupleOwner;
 
         /// <summary>Whether the engineer has hold of the controls at all.</summary>
         public bool Active;
@@ -352,6 +353,8 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The Couple order at the head of the queue has coupled: it finishes where the train stands.</summary>
         private bool coupledHere;
+        private int? expectedCarsAfterCut;
+
         private bool actionIssued;
         private double waypointAt;
         private double couplingSince = double.NaN;
@@ -443,15 +446,22 @@ namespace AIEngineer.Core.Driving
 
         public double TargetSpeed { get; private set; }
 
+        /// <summary>How far the train takes to stop from its speed now, as planned for, m (Waypoints mode).</summary>
+        public double StoppingDistance { get; private set; }
+
         public string Status { get; private set; } = "Off";
 
         // ---- Orders ----
+
+        /// <summary>The adapter verified that the requested couplers actually joined.</summary>
+        public void ConfirmCoupling() => coupledHere = true;
 
         public void SetOff()
         {
             Mode = EngineerMode.Off;
             lastToward = null;
-            ClearRoute();
+            // A cut can already have happened while its order is still waiting for confirmation.
+            ClearQueue();
             Status = "Off";
         }
 
@@ -564,6 +574,29 @@ namespace AIEngineer.Core.Driving
             queue.Insert(index, waypoint);
         }
 
+        /// <summary>Once a coupling or cut has taken effect, replaying the head is unsafe.</summary>
+        public bool CanRestoreQueue => !actionIssued && !coupledHere && (queue.Count == 0 || queue[0].Outcome == OrderOutcome.None);
+
+        public bool CanUndo(Waypoint order, bool appended)
+        {
+            if (Mode != EngineerMode.Waypoints || order == null || order.Outcome != OrderOutcome.None)
+                return false;
+            var index = queue.IndexOf(order);
+            return index >= 0 && (index > 0 || CanRestoreQueue) && (appended || queue.Count == 1);
+        }
+
+        /// <summary>Undo an append by identity. Only a replacement can restore previous pending orders.</summary>
+        public bool Undo(Waypoint order, IReadOnlyList<Waypoint> replaced)
+        {
+            if (!CanUndo(order, replaced == null))
+                return false;
+            RemoveAt(queue.IndexOf(order));
+            if (replaced != null)
+                for (var i = 0; i < replaced.Count; i++)
+                    Enqueue(replaced[i]);
+            return true;
+        }
+
         public void RemoveAt(int index)
         {
             if (index < 0 || index >= queue.Count)
@@ -600,6 +633,7 @@ namespace AIEngineer.Core.Driving
             waitUntil = double.NaN;
             carsAtOrderStart = -1;
             coupledHere = false;
+            expectedCarsAfterCut = null;
             actionIssued = false;
             couplingSince = double.NaN;
             planFailures = 0;
@@ -799,9 +833,17 @@ namespace AIEngineer.Core.Driving
             if (carsAtOrderStart < 0)
                 carsAtOrderStart = train.CarCount;
 
-            if (wp.Action == WaypointAction.Couple && !wp.Here && (coupledHere || train.CarCount > carsAtOrderStart))
+            // Joining can move the far end beyond the route. Finish only the requested
+            // coupling, before locating the new end. Other consist changes invalidate the route.
+            if (wp.Action == WaypointAction.Couple && !wp.Here && !coupledHere && train.CarCount != carsAtOrderStart)
             {
-                coupledHere = true;
+                ClearRoute();
+                output.Controls = Hold(train);
+                Status = "Train changed; replanning pickup";
+                return;
+            }
+            if (wp.Action == WaypointAction.Couple && !wp.Here && coupledHere)
+            {
                 output.Controls = Hold(train);
                 couplingSince = double.NaN;
                 if (Math.Abs(train.SpeedTowardA) < StandingSpeed)
@@ -892,7 +934,8 @@ namespace AIEngineer.Core.Driving
             var speed = leader == ConsistEnd.A ? train.SpeedTowardA : -train.SpeedTowardA;
             if (MovingTheWrongWay(leader, speed, train, ref output))
                 return;
-            var braking = Braking(train);
+            var braking = Braking(train, leader);
+            StoppingDistance = braking.DistanceToSlow(Math.Max(speed, 0), 0);
             var lastLeg = legIndex == route.Legs.Count - 1;
             var coupling = lastLeg && wp.Action == WaypointAction.Couple;
             var legEnd = lastLeg ? waypointAt : leg.Length;
@@ -940,8 +983,10 @@ namespace AIEngineer.Core.Driving
 
             // Cars ahead: stop short of them, unless they're the cut to couple to.
             var range = coupling ? Math.Max(lookahead, leg.Length - progress + 1) : lookahead;
-            var obstacle = world.Occupancy.FirstAhead(leg, progress, pieceHint, range, owner, out _);
-            var target = coupling && !double.IsPositiveInfinity(obstacle) && obstacle >= waypointAt - CoupleReachBack;
+            var obstacle = world.Occupancy.FirstAhead(leg, progress, pieceHint, range, owner, out var obstacleOwner);
+            var target = coupling && !double.IsPositiveInfinity(obstacle) && obstacle >= waypointAt - CoupleReachBack
+                && !world.Occupancy.IsMoving(obstacleOwner)
+                && (!wp.PickupOwner.HasValue || wp.PickupOwner.Value == obstacleOwner);
             if (!target && obstacle - Settings.CarGap < stopAt)
             {
                 stopAt = obstacle - Settings.CarGap;
@@ -965,7 +1010,7 @@ namespace AIEngineer.Core.Driving
             }
             if (target)
             {
-                TickCoupling(dt, train, wp, speed, progress, obstacle, cap, braking, ref output);
+                TickCoupling(dt, train, wp, speed, progress, obstacle, obstacleOwner, cap, braking, ref output);
                 return;
             }
 
@@ -1020,8 +1065,8 @@ namespace AIEngineer.Core.Driving
             var stopped = Math.Abs(speed) < 0.05;
             var atStop = stopAt - progress <= Math.Max(2, controller.Tuning.FinalStopDistance + 0.5);
             // Cars standing on the waypoint, or just past it: alongside them is as near as it gets.
-            var carsAtWaypoint = lastLeg && reason == "cars ahead"
-                && (obstacle >= legEnd - 1 || world.Occupancy.IsOccupied(wp.Position.Track, wp.Position.Offset - 1, wp.Position.Offset + 1, owner));
+            var carsAtWaypoint = lastLeg && !coupling && reason == "cars ahead" && !world.Occupancy.IsMoving(obstacleOwner)
+                && (obstacle >= legEnd - 1 || world.Occupancy.IsOccupiedBy(wp.Position.Track, wp.Position.Offset - 1, wp.Position.Offset + 1, obstacleOwner));
             if (stopped && atStop && (stopAt >= legEnd - 0.01 || carsAtWaypoint))
             {
                 blockedSince = double.NaN;
@@ -1031,6 +1076,7 @@ namespace AIEngineer.Core.Driving
                 if (legIndex < route.Legs.Count)
                 {
                     var next = route.Legs[legIndex];
+                    Progress = next.StartOverlap;
                     planner = BuildPlanner(world.Graph, next, train.Length);
                     AddLimitsUnderTrain(planner, world, next.Leader == ConsistEnd.A ? train.EndA : train.EndB,
                         next.Leader == ConsistEnd.A ? train.OutwardA : train.OutwardB, train.Length);
@@ -1075,20 +1121,10 @@ namespace AIEngineer.Core.Driving
         /// asking the game side to couple once they're in reach.
         /// </summary>
         private void TickCoupling(double dt, TrainState train, Waypoint wp, double speed, double progress, double obstacle,
-            double cap, BrakingModel braking, ref EngineerOutput output)
+            int obstacleOwner, double cap, BrakingModel braking, ref EngineerOutput output)
         {
             var gap = obstacle - progress;
             StopAt = obstacle;
-            if (train.CarCount > carsAtOrderStart)
-            {
-                legIndex = route.Legs.Count;
-                couplingSince = double.NaN;
-                Status = "Coupled";
-                output.Controls = Hold(train);
-                return;
-            }
-            if (gap <= CoupleReach)
-                output.CoupleAt = output.Toward;
             // Down the braking curve to a fast walk for the run in, and to coupling speed a few
             // meters short of the cars; then on at that speed into them, held closely to it.
             var slowest = Math.Min(Settings.CouplingSpeed, cap);
@@ -1161,6 +1197,8 @@ namespace AIEngineer.Core.Driving
             }
             else
             {
+                output.CoupleAt = output.Toward;
+                output.CoupleOwner = obstacleOwner;
                 if (double.IsNaN(couplingSince))
                     couplingSince = clock;
                 if (clock - couplingSince > CouplingTimeout)
@@ -1169,6 +1207,7 @@ namespace AIEngineer.Core.Driving
                     legIndex = route.Legs.Count;
                     couplingSince = double.NaN;
                     Status = "Couldn't couple at " + (wp.Label ?? "the waypoint");
+                    output.CoupleAt = null;
                     wp.Outcome = OrderOutcome.NotCoupled;
                     Note = "couldn't couple at " + (wp.Label ?? "the waypoint") + ": the couplers met and wouldn't take";
                     output.Controls = Hold(train);
@@ -1183,7 +1222,13 @@ namespace AIEngineer.Core.Driving
 
         private void ArriveAt(Waypoint wp, TrainState train, ref EngineerOutput output)
         {
-            if (wp.Action == WaypointAction.Couple && (wp.CutAfterCoupling != null || wp.KeepCars.HasValue) && !actionIssued && carsAtOrderStart >= 0)
+            if (wp.Action == WaypointAction.Couple && !coupledHere && wp.Outcome == OrderOutcome.None)
+            {
+                // Running past the end of the search is a stop, never proof of contact.
+                wp.Outcome = OrderOutcome.NotCoupled;
+                Note = "couldn't confirm coupling at " + (wp.Label ?? "the waypoint");
+            }
+            if (coupledHere && wp.Action == WaypointAction.Couple && (wp.CutAfterCoupling != null || wp.KeepCars.HasValue) && !actionIssued && carsAtOrderStart >= 0)
             {
                 // Coupled to more than the order wants: cut the rest off again where they stand.
                 var coupled = train.CarCount - carsAtOrderStart;
@@ -1192,6 +1237,7 @@ namespace AIEngineer.Core.Driving
                 actionIssued = true;
                 if (coupled > 0 && extra > 0)
                 {
+                    expectedCarsAfterCut = train.CarCount - extra;
                     output.Cut = new CutRequest(extra, setHandbrakes: true);
                     waitUntil = clock + Math.Max(2, wp.WaitSeconds);
                     Status = $"Leaving the {extra} car{(extra == 1 ? "" : "s")} it doesn't need";
@@ -1212,6 +1258,7 @@ namespace AIEngineer.Core.Driving
                     Status = queue.Count == 0 ? "Waiting for orders" : "Next order";
                     return;
                 }
+                expectedCarsAfterCut = train.CarCount - cars;
                 output.Cut = new CutRequest(cars, wp.SetHandbrakes);
                 waitUntil = clock + Math.Max(2, wp.WaitSeconds);
                 Status = $"Cutting off {cars} car{(cars == 1 ? "" : "s")}";
@@ -1224,6 +1271,11 @@ namespace AIEngineer.Core.Driving
                 if (wp.WaitSeconds > 0)
                     Status = $"At {wp.Label ?? "waypoint"}; waiting {waitUntil - clock:F0} s";
                 return;
+            }
+            if (expectedCarsAfterCut.HasValue && train.CarCount != expectedCarsAfterCut.Value)
+            {
+                wp.Outcome = OrderOutcome.NothingCut;
+                Note = "couldn't confirm the cut at " + (wp.Label ?? "the waypoint");
             }
             // Done with this order (a coupling that found nothing has said so already).
             if (wp.Outcome == OrderOutcome.None)
@@ -1468,7 +1520,7 @@ namespace AIEngineer.Core.Driving
             var speed = leader == ConsistEnd.A ? train.SpeedTowardA : -train.SpeedTowardA;
             if (MovingTheWrongWay(leader, speed, train, ref output))
                 return;
-            var braking = Braking(train);
+            var braking = Braking(train, leader);
             var cap = Mode == EngineerMode.Road ? RoadSpeed : Math.Min(Settings.YardSpeed, Settings.MaxSpeed);
             if (train.DrivetrainMaxSpeed > 0)
                 cap = Math.Min(cap, train.DrivetrainMaxSpeed);
@@ -1781,7 +1833,7 @@ namespace AIEngineer.Core.Driving
             return Math.Max(0.05, baseFinal * adhesion);
         }
 
-        private BrakingModel Braking(TrainState train)
+        private BrakingModel Braking(TrainState train, ConsistEnd leader)
         {
             var adhesion = Adhesion(train);
             if (!train.Controls.HasTrainBrake)
@@ -1799,9 +1851,14 @@ namespace AIEngineer.Core.Driving
                     new BrakingModel(Math.Max(0.05, Math.Min(Settings.TrainBraking.Deceleration, Settings.LightBraking.Deceleration * 0.65 * train.LocoMassShare)),
                         Math.Max(Settings.LightBraking.Delay, 3.0)),
                     adhesion);
-            return train.Controls.SlowAir
-                ? ScaleForAdhesion(SlowAirModel(Settings.SlowAirBraking, controller.AirHolding), adhesion, slowAir: true)
-                : ScaleForAdhesion(Settings.TrainBraking, adhesion);
+            if (train.Controls.SlowAir)
+                return ScaleForAdhesion(SlowAirModel(Settings.SlowAirBraking, controller.AirHolding), adhesion, slowAir: true);
+            var service = ScaleForAdhesion(Settings.TrainBraking, adhesion);
+            // Near the adhesion floor most of the cars' usable braking goes
+            // into holding the descent. Leave room to slow on the engine.
+            if (adhesion < SpeedController.DeepSnowAdhesion && Downhill(train, leader) >= controller.Tuning.SnowGradeFrom)
+                return new BrakingModel(Math.Min(service.Deceleration, 0.025), service.Delay);
+            return service;
         }
 
         /// <summary>
