@@ -36,9 +36,9 @@ namespace AIEngineer.Core.Routing
         }
 
         /// <summary>The same holds, reading the cars from <paramref name="occupancy"/> (a copy of this one's).</summary>
-        public Interlocking Copy(OccupancyIndex occupancy)
+        public Interlocking Copy(OccupancyIndex occupancy, TrackGraph updatedGraph = null)
         {
-            var copy = new Interlocking(graph, occupancy);
+            var copy = new Interlocking(updatedGraph ?? graph, occupancy);
             foreach (var hold in holds)
                 copy.holds[hold.Key] = hold.Value;
             return copy;

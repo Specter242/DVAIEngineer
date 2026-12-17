@@ -187,6 +187,8 @@ namespace AIEngineer.Game
             if (!helper.HasWhistle)
                 return $"{lead.ID} has no whistle or horn it can hear";
             Stop(secure: false);
+            if (Conductor.State != ConductorState.None)
+                StandConductorDown("this locomotive is now the helper. Plan from the lead cab");
             // Release handbrakes on the helper and any MU'd partner locos behind it so they don't drag.
             MultipleUnitLink.CollectGroup(Loco, helperMuGroup);
             for (var i = 0; i < helperMuGroup.Count; i++)
@@ -479,6 +481,7 @@ namespace AIEngineer.Game
                 ReleaseStarter();
                 Controls.Release();
                 Keep(false);
+                pickupAir = null;
                 prepared = false;
                 standing = false;
                 startAttempts = 0;
@@ -519,7 +522,7 @@ namespace AIEngineer.Game
 
             public static void Release(TrainCar car)
             {
-                if (car == null || !holds.TryGetValue(car, out var count))
+                if (ReferenceEquals(car, null) || !holds.TryGetValue(car, out var count))
                     return;
                 count--;
                 if (count <= 0)
@@ -528,7 +531,8 @@ namespace AIEngineer.Game
                     if (original.TryGetValue(car, out var was))
                     {
                         original.Remove(car);
-                        car.preventDelete = was;
+                        if (car != null)
+                            car.preventDelete = was;
                     }
                 }
                 else
@@ -811,6 +815,7 @@ namespace AIEngineer.Game
                 CancelWhistle();
                 whistleDirector.Reset();
                 Keep(false);
+                pickupAir = null;
                 prepared = false;
                 return;
             }
@@ -874,6 +879,18 @@ namespace AIEngineer.Game
             State = state;
             HasState = true;
             standing = Math.Abs(state.SpeedTowardA) < Engineer.StandingSpeed;
+            if (pickupAir is { } pickup)
+            {
+                if (Engineer.Mode != EngineerMode.Waypoints || Engineer.Queue.Count == 0
+                    || Engineer.Queue[0] != pickup.Order || pickup.Joint == null || pickup.Mate == null
+                    || pickup.Joint.coupledTo != pickup.Mate)
+                    pickupAir = null;
+                else if (standing)
+                {
+                    pickupAir = null;
+                    ConnectPickupAir(pickup.Joint, pickup.Count);
+                }
+            }
             if (state.CanMove)
             {
                 if (!float.IsNegativeInfinity(crankingUntil))
@@ -1094,7 +1111,18 @@ namespace AIEngineer.Game
         public static double SlowestJobsTickMs { get; private set; }
 
         /// <summary>The jobs this loco was handed, while it works them; null otherwise.</summary>
-        public JobRun Jobs { get; set; }
+        public JobRun Jobs
+        {
+            get => jobs;
+            set
+            {
+                if (ReferenceEquals(jobs, value))
+                    return;
+                jobs?.ReleaseCars();
+                jobs = value;
+            }
+        }
+        private JobRun jobs;
 
         /// <summary>The yard this loco is sorting, while it sorts it; null otherwise.</summary>
         public SortRun Sort { get; set; }
@@ -1661,15 +1689,13 @@ namespace AIEngineer.Game
                 if (car.IsLoco)
                 {
                     var slip = car.SimController != null ? car.SimController.wheelslipController : null;
-                    // The rail's grip under the locos this one drives (itself and its MU partners), for a steam start (#251).
-                    if (slip != null && (car == Loco || AreMuLinked(Loco, car)))
+                    // Only the lead and its MU partners contribute grip and power. All cars contribute mass.
+                    if (car == Loco || AreMuLinked(Loco, car))
                     {
-                        var held = GripLimit(car, slip);
-                        if (held > 1f)
-                        {
-                            var unsanded = held / Math.Max(1f, slip.SandCoef);
-                            gripForce += unsanded;
-                        }
+                        var held = slip != null ? GripLimit(car, slip) : 0;
+                        var unsandedGrip = held > 1f ? held / Math.Max(1f, slip.SandCoef) : 0;
+                        gripForce += unsandedGrip;
+                        state.WheelPower += WheelPower(car, unsandedGrip);
                     }
                     if (slip != null)
                     {
@@ -1813,6 +1839,24 @@ namespace AIEngineer.Game
             if (r != null && (r == loco || (r.IsLoco && AreMuLinked(loco, r))))
                 return true;
             return false;
+        }
+
+        private static double WheelPower(TrainCar car, double grip)
+        {
+            var components = car.SimController?.simFlow?.OrderedSimComps;
+            if (components != null)
+            {
+                for (var i = 0; i < components.Count; i++)
+                {
+                    var component = components[i];
+                    var watts = component is DieselEnginePowerSource source ? source.maxPower
+                        : component is DieselEngineDirect direct ? direct.engineMaxPowerReadOut.Value : 0;
+                    if (watts > 0)
+                        return watts * 0.8; // Approximate transmission and auxiliary losses.
+                }
+            }
+            // Steam and custom drives without a rating: assume full grip to 5 m/s.
+            return grip * 5;
         }
 
         /// <summary>
@@ -2083,6 +2127,52 @@ namespace AIEngineer.Game
             return set != null ? set.GetEndmost(end == ConsistEnd.A) : null;
         }
 
+        // CoupleTo makes the new joint, but a mechanically linked cut can
+        // have gaps in its own air line. Check once at the first stand after
+        // merging, before the engineer can finish the pickup or trim the cut.
+        private (Waypoint Order, Coupler Joint, Coupler Mate, int Count)? pickupAir;
+
+        internal enum AirJoint { Leave, Connect, Open, Conflict }
+
+        internal static AirJoint PickupAirAction(DV.Simulation.Brake.HoseAndCock a, DV.Simulation.Brake.HoseAndCock b)
+        {
+            if (a == null || b == null || ReferenceEquals(a, b))
+                return AirJoint.Conflict;
+            if (!a.IsHoseConnected && !b.IsHoseConnected)
+                return AirJoint.Connect;
+            if (a.connectedTo != b || b.connectedTo != a)
+                return AirJoint.Conflict;
+            return a.IsFullyConnected ? AirJoint.Leave : AirJoint.Open;
+        }
+
+        private void ConnectPickupAir(Coupler joint, int count)
+        {
+            for (var i = 0; i < count && joint != null; i++)
+            {
+                var mate = joint.coupledTo;
+                if (mate == null || mate.coupledTo != joint || joint.train.trainset != Loco.trainset
+                    || mate.train.trainset != Loco.trainset)
+                    break;
+                var action = PickupAirAction(joint.hoseAndCock, mate.hoseAndCock);
+                if (action == AirJoint.Connect)
+                {
+                    joint.ConnectAirHose(mate, playAudio: true);
+                    action = PickupAirAction(joint.hoseAndCock, mate.hoseAndCock);
+                }
+                if (action == AirJoint.Open)
+                {
+                    joint.IsCockOpen = true;
+                    mate.IsCockOpen = true;
+                }
+                else if (action != AirJoint.Leave)
+                {
+                    Tell($"couldn't connect the air between {joint.train.ID} and {mate.train.ID}. Check their hoses");
+                    break;
+                }
+                joint = mate.GetOppositeCoupler();
+            }
+        }
+
         private void Couple(ConsistEnd end, int targetOwner)
         {
             var set = Loco != null ? Loco.trainset : null;
@@ -2094,11 +2184,14 @@ namespace AIEngineer.Game
             var target = coupler.GetFirstCouplerInRange(1.5f);
             if (target == null || target.train.trainset?.id != targetOwner || Mathf.Abs(target.train.GetForwardSpeed()) > World.MovingSpeed)
                 return;
+            var pickedUp = target.train.trainset.cars.Count;
             var was = set.id;
             CouplerLogic.CoupleFirstInRange(coupler, 1.5f, releaseHandbrakesOnCoupledCars: true);
             if (coupler.coupledTo != target)
                 return;
             Engineer.ConfirmCoupling();
+            if (Engineer.Queue.Count > 0)
+                pickupAir = (Engineer.Queue[0], coupler, target, pickedUp);
             // As the game's own couplings do: a loco coupled on is linked for multiple-unit
             // working (the levers then follow this loco's; linking moves them, so what the
             // engineer last set is forgotten).

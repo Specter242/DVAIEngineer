@@ -1,5 +1,25 @@
 # AI Engineer: changelog
 
+## 0.20.0 (2026-12-16)
+
+- Engineers load and unload their jobs' cars at warehouse machines. Turn this off in settings to work the machines yourself.
+- Trains keep to the main line rather than passing sidings, keep right on double track, and no longer reverse just to avoid a yard's car track.
+- Heavy trains can take a longer, easier route instead of crawling or stalling on a climb.
+- Routes can cross a turntable already lined up at both ends. You still turn the bridge.
+- Engineers keep to the speed limits a custom map posts on its tracks.
+- When two AI trains meet head-on, one gives way and the other waits.
+- Job deliveries stop on an empty through track on the first pass instead of backing in.
+- The tablet shortcut (F9) equips your tablet, including the Comms Tablet, and is always shown in the mod settings.
+- The conductor can plan a route while a whistle helper is working.
+- The locomotive list skips demonstrators until they are restored and serviced.
+- The tablet explains more order failures.
+- Fixed: air hoses between picked-up cars are connected, so sorts and shunting jobs no longer wait for air.
+- Fixed: a stall with Persistent Jobs when you left a station while the engineer was assembling a train.
+- Fixed: with Persistent Jobs, an engineer no longer waits for good behind cars that come back onto its way. It plans the trip again.
+- Fixed: a warehouse job counted a loaded car as empty after Persistent Jobs suspended it.
+- Fixed: with Realistic Firing's coal fireboxes off, steam engineers feed water through its injectors (needs Realistic Firing 1.35.0).
+- Fixed: AI trains closing head-on no longer run into each other.
+
 ## 0.19.4 (2026-12-12)
 
 - Fixed: with Persistent Jobs, trains no longer stop on the road when a distant destination yard's cars are suspended.

@@ -46,6 +46,7 @@
     <Reference Include="DV.UI" HintPath="$(DvManagedDir)/DV.UI.dll" Private="false" />
     <Reference Include="DV.UserManagement" HintPath="$(DvManagedDir)/DV.UserManagement.dll" Private="false" />
     <Reference Include="DV.UIFramework" HintPath="$(DvManagedDir)/DV.UIFramework.dll" Private="false" />
+    <Reference Include="DV.Inventory" HintPath="$(DvManagedDir)/DV.Inventory.dll" Private="false" />
     <Reference Include="DV.Utils" HintPath="$(DvManagedDir)/DV.Utils.dll" Private="false" />
     <Reference Include="DV.Utils.ECS" HintPath="$(DvManagedDir)/DV.Utils.ECS.dll" Private="false" />
     <Reference Include="net.smkd.vector3d" HintPath="$(DvManagedDir)/net.smkd.vector3d.dll" Private="false" />

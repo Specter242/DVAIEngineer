@@ -18,6 +18,8 @@ namespace AIEngineer.Core.Routing
         /// <summary>Coupler to coupler, in meters.</summary>
         public double TrainLength;
 
+        public ClimbCost Climb;
+
         /// <summary>Where the leading end stops.</summary>
         public TrackPosition Goal;
 
@@ -72,6 +74,15 @@ namespace AIEngineer.Core.Routing
         /// extra. 0 for none.
         /// </summary>
         public double SidingPenalty = Router.SidingPenalty;
+
+        /// <summary>
+        /// The extra cost, in meters, of running through a whole passing
+        /// siding beside the main line (part of one, its share). 0 for none.
+        /// </summary>
+        public double PassingSidingPenalty = Router.PassingSidingPenalty;
+
+        /// <summary>The extra cost, in meters, of each double-track section's track run on the left. 0 for none.</summary>
+        public double WrongHandPenalty = Router.WrongHandPenalty;
 
         /// <summary>Whether a switch may be set to a branch (not locked under another train). Null for all.</summary>
         public Func<int, int, bool> CanSetJunction;
@@ -139,7 +150,23 @@ namespace AIEngineer.Core.Routing
         /// <summary>How many tracks back from an end the train's own cars are followed for a pull clear of a switch they stand across.</summary>
         private const int MaxUnderTrain = 64;
 
-        public const double SidingPenalty = 1000;
+        public const double SidingPenalty = 350;
+
+        /// <summary>
+        /// What running through a passing siding costs beyond its length
+        /// (<see cref="RouteRequest.PassingSidingPenalty"/>): more than any
+        /// main line is longer than its siding, switches counted; less than
+        /// a reversal, so it never sends a train back or far round.
+        /// </summary>
+        public const double PassingSidingPenalty = 200;
+
+        /// <summary>
+        /// What each track of a double-track section costs beyond its length
+        /// run on the left (<see cref="RouteRequest.WrongHandPenalty"/>):
+        /// enough to cross over for, and less than a reversal for the three
+        /// tracks of the longest section.
+        /// </summary>
+        public const double WrongHandPenalty = 100;
 
         /// <summary>The least track past a switch's points a train's tail is pulled onto before going back through it, m.</summary>
         private const double MinPullClear = 5;
@@ -238,6 +265,12 @@ namespace AIEngineer.Core.Routing
                 return Math.Min(p.DistanceTo(goalStart) + goalFromStart, p.DistanceTo(goalEnd) + goalFromEnd);
             }
 
+            double Running(ConsistEnd leader, int track, double from, double to)
+            {
+                var distance = Math.Abs(to - from);
+                return distance + Shove(leader, distance) + request.Climb.Extra(graph, track, from, to);
+            }
+
             void Relax(int node, double cost, int parent, StepKind kind, ConsistEnd startEnd, TrackLink link)
             {
                 if (double.IsNaN(cost) || double.IsInfinity(cost))
@@ -267,12 +300,11 @@ namespace AIEngineer.Core.Routing
                     && (!request.LastLeader.HasValue || request.LastLeader.Value == end)
                     && (Math.Abs(request.Goal.Offset - p.Offset) <= StartMargin || !ApproachBlocked(p.Track, ahead)))
                 {
-                    var direct = Math.Abs(request.Goal.Offset - p.Offset);
-                    Relax(goalNode, direct + Shove(end, direct), -1, StepKind.Start, end, default);
+                    Relax(goalNode, Running(end, p.Track, p.Offset, request.Goal.Offset), -1, StepKind.Start, end, default);
                 }
                 // The node for this start: the leading end at the exit of its track.
                 if (!barred)
-                    Relax(Node(p.Track, exit, end), toExit + Shove(end, toExit), -1, StepKind.Start, end, default);
+                    Relax(Node(p.Track, exit, end), Running(end, p.Track, p.Offset, exitOffset), -1, StepKind.Start, end, default);
             }
             if (!anyStart)
             {
@@ -429,14 +461,16 @@ namespace AIEngineer.Core.Routing
                         penalty += request.JunctionPenalty(link.Junction, link.Branch);
                     var entry = graph.OffsetOf(link.Track, link.End);
                     var inward = link.End.DirectionInto();
+                    // Running the track through, not just pulling onto it to reverse.
+                    var through = penalty + runs.LineCost(link.Track, inward);
 
                     if (link.Track == goalTrack && (!request.GoalDirection.HasValue || request.GoalDirection.Value == inward)
                         && (!request.LastLeader.HasValue || request.LastLeader.Value == leader)
                         && !ApproachBlocked(link.Track, entry))
-                        Relax(goalNode, state.Cost + Math.Abs(request.Goal.Offset - entry) + Shove(leader, Math.Abs(request.Goal.Offset - entry)) + penalty, node, StepKind.Traverse, default, link);
+                        Relax(goalNode, state.Cost + Running(leader, link.Track, entry, request.Goal.Offset) + penalty, node, StepKind.Traverse, default, link);
 
                     if (blocked == null || !blocked(link.Track, 0, graph.Length(link.Track)))
-                        Relax(Node(link.Track, link.End.Other(), leader), state.Cost + graph.Length(link.Track) + Shove(leader, graph.Length(link.Track)) + penalty, node, StepKind.Traverse, default, link);
+                        Relax(Node(link.Track, link.End.Other(), leader), state.Cost + Running(leader, link.Track, entry, graph.OffsetOf(link.Track, link.End.Other())) + through, node, StepKind.Traverse, default, link);
 
                     if (!request.AllowReversals)
                         continue;
@@ -519,6 +553,14 @@ namespace AIEngineer.Core.Routing
                 yardA = graph.YardOf(trackA);
                 yardB = graph.YardOf(trackB);
             }
+
+            /// <summary>
+            /// The extra cost of running a track through this way: a passing
+            /// siding beside the main line, or double track on the left.
+            /// </summary>
+            public double LineCost(int track, TrackDirection direction) =>
+                Request.PassingSidingPenalty * graph.Preference.SidingShare(track)
+                + (graph.Preference.WrongHand(track, direction) ? Request.WrongHandPenalty : 0);
 
             /// <summary>
             /// The extra cost of running onto a track: the request's own

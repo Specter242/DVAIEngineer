@@ -17,6 +17,7 @@ public sealed class FakeWorld : IEngineerWorld
     public TrackGraph Graph { get; }
     public Router Router { get; }
     public OccupancyIndex Occupancy { get; } = new();
+    public MeetBoard Meets { get; } = new();
     public int[] Selected { get; }
     public HashSet<int> Locked { get; } = new();
 
@@ -30,10 +31,23 @@ public sealed class FakeWorld : IEngineerWorld
     public int ThrownUnderTheTrain { get; private set; }
     public List<(int Junction, int Branch)> Throws { get; } = new();
 
+    public Func<int, int, bool>? CarsAtPoints { get; set; }
+
+    /// <summary>The clock for switch holds, s; tests with one train leave it at 0.</summary>
+    public double Now { get; set; }
+
+    /// <summary>Who holds each switch and when they last asked: the game's 8 s hold, so two engineers don't fight.</summary>
+    public Dictionary<int, (int Owner, double At)> Holds { get; } = new();
+
+    private bool HeldByAnother(int junction, int owner) =>
+        Holds.TryGetValue(junction, out var h) && h.Owner != owner && Now - h.At < 8;
+
     public int SelectedBranch(int junction) => Selected[junction];
-    public bool CanThrow(int junction, int owner) => !Locked.Contains(junction) && !JammedSwitches.Contains(junction);
+    public bool CanThrow(int junction, int owner) => !Locked.Contains(junction) && !JammedSwitches.Contains(junction)
+        && !(CarsAtPoints?.Invoke(junction, owner) ?? false) && !HeldByAnother(junction, owner);
     public bool Jammed(int junction, int owner) => JammedSwitches.Contains(junction);
-    public bool PointsOccupied(int junction) => JammedSwitches.Contains(junction) || (OwnCarsAcross?.Invoke(junction) ?? false);
+    public bool PointsOccupied(int junction) => JammedSwitches.Contains(junction) || (OwnCarsAcross?.Invoke(junction) ?? false)
+        || (CarsAtPoints?.Invoke(junction, int.MinValue) ?? false);
 
     public void Throw(int junction, int branch, int owner)
     {
@@ -41,9 +55,14 @@ public sealed class FakeWorld : IEngineerWorld
             ThrownUnderTheTrain++;
         Selected[junction] = branch;
         Throws.Add((junction, branch));
+        Holds[junction] = (owner, Now);
     }
 
-    public void Reserve(int junction, int owner) { }
+    public void Reserve(int junction, int owner)
+    {
+        if (!HeldByAnother(junction, owner))
+            Holds[junction] = (owner, Now);
+    }
 }
 
 /// <summary>
@@ -75,6 +94,7 @@ public sealed class NetworkTrain
     public SimTrain Physics { get; } = new();
     public double SpeedTowardA { get; private set; }
     public int CarCount { get; set; } = 6;
+    public int Owner { get; set; } = 1;
     public ConsistEnd? LastCoupledEnd { get; private set; }
 
     public TrainState State(bool hasTrainBrake = true) => new()
@@ -86,7 +106,7 @@ public sealed class NetworkTrain
         Length = Length,
         SpeedTowardA = SpeedTowardA,
         CarCount = CarCount,
-        Owner = 1,
+        Owner = Owner,
         OnTrack = !Derailed,
         CanMove = true,
         Controls = new ControlCapabilities { HasTrainBrake = hasTrainBrake },
@@ -118,6 +138,42 @@ public sealed class NetworkTrain
         {
             (EndB, OutwardB) = Walk(EndB, OutwardB, length, force: false);
         }
+    }
+
+    /// <summary>Marks where the train stands in the occupancy index, end A to end B along the switches as set.</summary>
+    public void Scan(OccupancyIndex occupancy, bool markMoving = true)
+    {
+        var g = world.Graph;
+        var track = EndA.Track;
+        var offset = EndA.Offset;
+        var dir = OutwardA.Reverse();
+        var left = Length;
+        for (var guard = 0; guard < 1000 && left > 0; guard++)
+        {
+            var exit = dir.ExitEnd();
+            var exitOffset = g.OffsetOf(track, exit);
+            var span = Math.Min(left, Math.Abs(exitOffset - offset));
+            occupancy.Add(track, new OccupiedSpan(offset, offset + (int)dir * span, Owner));
+            left -= span;
+            if (left <= 0)
+                break;
+            TrackLink? next = null;
+            foreach (var l in g.Links(track, exit))
+            {
+                if (!l.NeedsJunction || world.Selected[l.Junction] == l.Branch)
+                {
+                    next = l;
+                    break;
+                }
+            }
+            if (next == null)
+                break;
+            track = next.Value.Track;
+            offset = g.OffsetOf(track, next.Value.End);
+            dir = next.Value.End.DirectionInto();
+        }
+        if (markMoving && Math.Abs(SpeedTowardA) > 0.3)
+            occupancy.MarkMoving(Owner);
     }
 
     /// <summary>Sets the train rolling, for tests that start in motion.</summary>

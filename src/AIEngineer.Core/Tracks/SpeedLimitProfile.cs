@@ -66,6 +66,28 @@ namespace AIEngineer.Core.Tracks
             return min;
         }
 
+        /// <summary>The lower of two profiles of the same track at every offset.</summary>
+        public static SpeedLimitProfile Lower(SpeedLimitProfile a, SpeedLimitProfile b)
+        {
+            var offs = new List<double>();
+            var spds = new List<double>();
+            int i = 0, k = 0;
+            while (i < a.Count || k < b.Count)
+            {
+                var at = Math.Min(i < a.Count ? a.offsets[i] : double.PositiveInfinity, k < b.Count ? b.offsets[k] : double.PositiveInfinity);
+                while (i < a.Count && a.offsets[i] <= at)
+                    i++;
+                while (k < b.Count && b.offsets[k] <= at)
+                    k++;
+                var speed = Math.Min(a.speeds[i - 1], b.speeds[k - 1]);
+                if (spds.Count > 0 && spds[spds.Count - 1] == speed)
+                    continue;
+                offs.Add(at);
+                spds.Add(speed);
+            }
+            return new SpeedLimitProfile(offs.ToArray(), spds.ToArray());
+        }
+
         /// <summary>
         /// Builds a profile from per-sample limits along a track, merging
         /// runs within <paramref name="quantum"/> m/s of each other into

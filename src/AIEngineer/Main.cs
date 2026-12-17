@@ -13,7 +13,7 @@ namespace AIEngineer
     /// Unity Mod Manager entry. It reads tracks, cars, and switches, works
     /// the locos through the game's own control overrider, and throws
     /// switches through Junction.Switch, which the Multiplayer mod already
-    /// shares. Its one patch adds a mode to the Comms Radio.
+    /// shares. Patches add the radio mode and guard suspended unload tasks.
     /// </summary>
     public static class Main
     {

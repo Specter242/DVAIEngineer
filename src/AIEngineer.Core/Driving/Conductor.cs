@@ -190,6 +190,7 @@ namespace AIEngineer.Core.Driving
         private readonly Queue<ConductorCall> notices = new Queue<ConductorCall>();
         private readonly Dictionary<long, double> noticedAt = new Dictionary<long, double>();
 
+        private TrackGraph lastGraph;
         private Route route;
         private bool arriveAnywhereOnTrack;
         private int legIndex;
@@ -339,6 +340,16 @@ namespace AIEngineer.Core.Driving
                 // Nothing is thrown for a train that isn't on the rails; it goes on if rerailed.
                 Say(new ConductorCall(ConductorCallKind.Derailed), default);
                 return;
+            }
+            if (lastGraph != world.Graph)
+            {
+                lastGraph = world.Graph;
+                if (route != null && !route.StillConnected(world.Graph, legIndex))
+                {
+                    route = null;
+                    relied.Clear();
+                    lastPlanAttempt = double.NegativeInfinity;
+                }
             }
             WatchSwitches(world);
             if (route != null && (train.CarCount != plannedCars || Math.Abs(train.Length - plannedLength) > LengthChange))
@@ -634,7 +645,7 @@ namespace AIEngineer.Core.Driving
             ConsistEnd? first = null;
             if (Math.Abs(train.SpeedTowardA) >= Engineer.StandingSpeed)
                 first = train.SpeedTowardA > 0 ? ConsistEnd.A : ConsistEnd.B;
-            var plan = RoutePlanner.Plan(Destination, train, world, wanted, firstLeader: first, allowSwitch: allowSwitch);
+            var plan = RoutePlanner.Plan(Destination, train, world, wanted, firstLeader: first, allowSwitch: allowSwitch, maxSpeed: settings.MaxSpeed);
             if (plan.Route == null)
             {
                 planFailures++;

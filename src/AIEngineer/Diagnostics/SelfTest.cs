@@ -98,10 +98,10 @@ namespace AIEngineer.Diagnostics
             if (Object.FindObjectOfType<DV.UI.MainMenu>() == null)
                 return;
             Once("menu", "self-test: main menu found");
-            // Launched with the game's own -continueGame (a developer machine): it continues itself.
-            if (Array.Exists(Environment.GetCommandLineArgs(), a => a.StartsWith("-continueGame", StringComparison.Ordinal)))
+            // Launched with the game's own -continueGame or -startGame (a developer machine): it starts itself.
+            if (Array.Exists(Environment.GetCommandLineArgs(), a => a.StartsWith("-continueGame", StringComparison.Ordinal) || a.StartsWith("-startGame", StringComparison.Ordinal)))
             {
-                Once("native", "self-test: the game continues itself (-continueGame)");
+                Once("native", "self-test: the game starts itself (-continueGame or -startGame)");
                 return;
             }
             if (!menuShot)
@@ -294,6 +294,19 @@ namespace AIEngineer.Diagnostics
                     $"{routeNamed} of {route?.Count ?? 0} drawn switches named by their touch cells; touch grids: {Game.BookletReader.Grids}");
                 CaptureBookletPages(booklet);
             }
+            // A track mod's "player moved" notice pauses the game: closed as a player would.
+            for (var i = 0; i < 5 && Time.timeScale == 0; i++)
+            {
+                foreach (var popup in UnityEngine.Object.FindObjectsOfType<DV.UIFramework.Popup>())
+                {
+                    Line($"closing a notice: {popup.labelTMPro?.text}");
+                    if (popup.positiveButton != null)
+                        popup.positiveButton.onClick.Invoke();
+                    else
+                        popup.RequestClose(DV.UIFramework.PopupClosedByAction.Positive, "");
+                }
+                yield return new WaitForSecondsRealtime(3);
+            }
             if (Time.timeScale == 0)
             {
                 Line("the game is paused (a notice on loading); the parts that need it running are left out");
@@ -344,10 +357,10 @@ namespace AIEngineer.Diagnostics
                 yield return OffSecures(session);
                 Line($"sand (drive): {Session.SandSecondsForTest - driveSand:F1} s");
             }
-            if (Part("jobs") || Part("jobqueue"))
+            if (Part("jobs") || Part("jobqueue") || Part("jobstray"))
                 yield return RunPart("jobs", JobsWorked(session));
-            if (Part("industry"))
-                yield return RunPart("industry", Industry(session));
+            if (Part("industry") || Part("warehouse"))
+                yield return RunPart("industry", Caught("industry", Industry(session)));
             if (Part("dispatcher"))
                 yield return RunPart("dispatcher", Dispatcher(session));
             if (Part("couplecars"))
@@ -364,6 +377,12 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("helper", HelperPart());
             if (Part("turning"))
                 yield return RunPart("turning", TurningPart());
+            if (only != null && only.Contains("turntable"))
+                yield return RunPart("turntable", Caught("turntable", TurntablePart()));
+            if (only != null && only.Contains("firstpass"))
+                yield return RunPart("firstpass", Caught("firstpass", FirstPassPart(session)));
+            if (only != null && only.Contains("mapspeeds"))
+                yield return RunPart("map speeds", Caught("map speeds", MapSpeedsPart()));
             if (only != null && only.Contains("motors"))
                 yield return RunPart("motors", Caught("motors", MotorsPart()));
             if (only != null && only.Contains("deadloco"))
@@ -376,10 +395,16 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("cs set-out", Caught("cs set-out", CsSetOutPart()));
             if (only != null && only.Contains("grip"))
                 yield return RunPart("grip", Caught("grip", GripPart()));
+            if (only != null && only.Contains("injectoronly"))
+                yield return RunPart("injector only", Caught("injector only", InjectorOnlyPart()));
             if (only != null && only.Contains("firing"))
                 yield return RunPart("firing", Caught("firing", FiringPart()));
             if (only != null && only.Contains("boarding"))
                 yield return RunPart("boarding", Caught("boarding", BoardingPart()));
+            if (only != null && only.Contains("mainline"))
+                yield return RunPart("main line", Caught("main line", MainLinePart()));
+            if (only != null && only.Contains("meets"))
+                yield return RunPart("meets", Caught("meets", MeetsPart()));
             if (only != null && only.Contains("farcars"))
                 yield return RunPart("far cars", Caught("far cars", FarCarsPart()));
             if (only != null && only.Contains("trainbrake"))
@@ -394,6 +419,10 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("can't move", Caught("can't move", CantMovePart()));
             if (only != null && only.Contains("firebutton"))
                 yield return RunPart("fire button", Caught("fire button", FireButtonPart()));
+            if (only != null && only.Contains("demonstrators"))
+                yield return RunPart("demonstrators", Caught("demonstrators", DemonstratorsPart()));
+            if (only != null && only.Contains("shortcut"))
+                yield return RunPart("shortcut", Caught("shortcut", ShortcutPart()));
             if (only != null && only.Contains("conductor"))
                 yield return RunPart("conductor", Caught("conductor", ConductorPart()));
             if (only != null && only.Contains("dm3"))
@@ -495,13 +524,14 @@ namespace AIEngineer.Diagnostics
             var window = SettingsRows(Main.Settings, inWindow: true, developerShown: false);
             var open = SettingsRows(Main.Settings, inWindow: true, developerShown: true);
             var headings = tablet.Where(r => r.StartsWith("# ", StringComparison.Ordinal)).Select(r => r.Substring(2)).ToList();
-            var wanted = merged ? new[] { "Driving", "Braking", "Display" } : new[] { "Driving", "Braking", "Display", "Keys" };
+            // The tablet shortcut shows merged or not (#361): it equips whichever tablet the player carries.
+            var wanted = new[] { "Driving", "Braking", "Display", "Keys" };
             var long_ = open.Where(r => r.Length > 60 && !r.StartsWith("? ", StringComparison.Ordinal)
                 || r.StartsWith("? ", StringComparison.Ordinal) && r.Substring(2).Split('\n').Any(l => l.Length > 80)).ToList();
             tablet.RemoveAll(r => r.StartsWith("? ", StringComparison.Ordinal));
             window.RemoveAll(r => r.StartsWith("? ", StringComparison.Ordinal));
             open.RemoveAll(r => r.StartsWith("? ", StringComparison.Ordinal));
-            var ok = headings.SequenceEqual(wanted) && !tablet.Intersect(developer).Any() && tablet.Contains("Engineer's tablet") != merged
+            var ok = headings.SequenceEqual(wanted) && !tablet.Intersect(developer).Any() && tablet.Contains("Tablet shortcut")
                 && window.Contains("Show developer settings") && !window.Intersect(developer.Skip(1)).Any() && developer.All(open.Contains)
                 && open.Contains("# Developer") && long_.Count == 0;
             (ok ? (Action<string, string>)Pass : Fail)("settings rows",
@@ -681,6 +711,8 @@ namespace AIEngineer.Diagnostics
                 yield return ClearSpawned(cars);
                 yield break;
             }
+            if (name == "helper")
+                yield return Caught("helper conductor", HelperConductor(world, lead, helperLoco, s));
             var engine = helperLoco.SimController.simFlow.OrderedSimComps.OfType<LocoSim.Implementations.ReciprocatingSteamEngine>().FirstOrDefault();
             float Damage() => engine != null && CylinderDamage != null ? (float)CylinderDamage.GetValue(engine) : 0f;
             var failures = engine != null && SimParams?.GetValue(engine) is LocoSim.Implementations.SimGameParams gp && gp.DrivetrainFailuresAllowed;
@@ -1852,6 +1884,8 @@ namespace AIEngineer.Diagnostics
         /// may make the set-out couple to it and shove it in.
         /// D: a second job added to the queue while the first is worked
         /// (SelfTest.JobQueue.cs); "jobqueue" runs it alone.
+        /// E: D among cars of no job, with Persistent Jobs suspending them
+        /// (SelfTest.JobStrays.cs, #385); "jobstray" runs it alone.
         /// </summary>
         private static IEnumerator JobsWorked(Session s)
         {
@@ -1891,17 +1925,33 @@ namespace AIEngineer.Diagnostics
                 yield break;
             }
             Line($"jobs: at {station.stationInfo.YardID}, free tracks {string.Join(", ", tracks.Select(t => $"{t.Id} ({t.Length:F0} m{(t.DeadEnd ? ", stub" : "")})"))}");
+            // Each part spawns its cars where the last part's may stand suspended: those come back first (#385).
             if (Part("jobs"))
             {
                 if (tracks.Count >= 6)
+                {
+                    yield return BringBackSuspended(station, s);
                     yield return StartingCoupled(s, world, station, tracks[4], tracks[5]);
+                }
                 else
                     Line("SKIP jobs A (starting coupled): fewer than six free tracks");
+                yield return BringBackSuspended(station, s);
                 yield return MiddleAndHeavy(s, world, station, tracks[0], tracks[1], tracks[2], tracks[3]);
                 if (tracks.Count >= 6)
+                {
+                    yield return BringBackSuspended(station, s);
                     yield return WithCaboose(s, world, station, tracks[4], tracks[5]);
+                }
             }
-            yield return QueuedJob(s, world, station, tracks[0], tracks[1], tracks[2], tracks[3]);
+            if (Part("jobs") || Part("jobqueue"))
+            {
+                yield return BringBackSuspended(station, s);
+                yield return QueuedJob(s, world, station, tracks[0], tracks[1], tracks[2], tracks[3]);
+            }
+            if (Part("jobstray") && tracks.Count >= 5)
+                yield return SuspendedSpot(s, world, station, tracks[tracks.Count - 1]);
+            if (Part("jobs") || Part("jobstray"))
+                yield return QueuedJobWithStrays(s, world, station, tracks[0], tracks[1], tracks[2], tracks[3]);
         }
 
         /// <summary>
@@ -2023,6 +2073,7 @@ namespace AIEngineer.Diagnostics
             var farToNear = fromA ? set.cars.Take(locoIndex).ToList() : set.cars.Skip(locoIndex + 1).Reverse().ToList();
             var stranger = farToNear[0];
             var jobCars = farToNear.Skip(1).ToList();
+            Remember(set.cars);
             Job job;
             try
             {
@@ -2047,21 +2098,127 @@ namespace AIEngineer.Diagnostics
                 Pass(worked, detail);
             else
                 Fail(worked, detail);
+            // With Persistent Jobs the car, not the job's, may have been suspended and brought back as a new car.
+            stranger = Live(stranger);
+            if (stranger == null)
+            {
+                Line($"SKIP {aside}: suspended by Persistent Jobs and not back");
+                yield return ClearCars(s, spawned.Select(Live));
+                yield break;
+            }
             detail = $"{stranger.ID} {(stranger.trainset == s.Loco.trainset ? "is on the train" : "stays")} on {Dispatch.Where(stranger)}, hand brake {stranger.brakeSystem?.handbrakePosition:F2}";
             if (stranger.trainset != s.Loco.trainset && stranger.logicCar?.FrontBogieTrack == world.Network.Tracks[from.Track].LogicTrack() && stranger.brakeSystem?.handbrakePosition > 0.9f)
                 Pass(aside, detail);
             else
                 Fail(aside, detail);
-            yield return ClearCars(s, spawned);
+            yield return ClearCars(s, spawned.Select(Live));
         }
 
         /// <summary>Deletes a part's spawned cars (those off the loco's train), so the parts after find the tracks free.</summary>
+        // Persistent Jobs suspends cars that aren't a job's and brings them back as new cars:
+        // each spawned car's GUID, to find the live one again.
+        private static readonly Dictionary<TrainCar, string> carGuids = new Dictionary<TrainCar, string>();
+
+        private static void Remember(IEnumerable<TrainCar> cars)
+        {
+            foreach (var c in cars)
+                if (c != null && c.logicCar != null)
+                    carGuids[c] = c.CarGUID;
+        }
+
+        private static TrainCar Live(TrainCar c)
+        {
+            if (ReferenceEquals(c, null))
+                return null;
+            if (c != null && c.logicCar != null)
+                return c;
+            return carGuids.TryGetValue(c, out var guid)
+                ? CarSpawner.Instance.AllCars.FirstOrDefault(x => x != null && x.logicCar != null && x.CarGUID == guid) : null;
+        }
+
         private static IEnumerator ClearCars(Session s, IEnumerable<TrainCar> cars)
         {
-            var gone = cars.Where(c => c != null && c.trainset != s.Loco.trainset).ToList();
+            // A car Persistent Jobs suspended is a pooled shell (no logic car). Left suspended it
+            // comes back in a later part where that part has spawned its own cars, without a collider
+            // to keep them apart (#385): its yard's cars are brought back first, then all deleted.
+            var given = cars.Where(c => !ReferenceEquals(c, null)).ToList();
+            if (given.Any(c => c == null || c.logicCar == null) && PersistentJobs.Present)
+            {
+                yield return BringBackSuspended(null);
+                given = given.Select(Live).Where(c => c != null).ToList();
+            }
+            var gone = given.Where(c => c != null && c.logicCar != null && c.trainset != s.Loco.trainset).ToList();
             if (gone.Count > 0)
                 CarSpawner.Instance.DeleteTrainCars(gone, true);
             yield return new WaitForSeconds(3);
+            Host.World?.ScanCars();
+        }
+
+        /// <summary>
+        /// Has Persistent Jobs bring back the cars it holds suspended at <paramref name="station"/>
+        /// (every station, if null), so that a part's spawned cars don't land where they stood:
+        /// without its temporary colliders nothing marks the place, and the two would come back
+        /// on top of each other (#385).
+        /// </summary>
+        // Persistent Jobs' own passes suspend a part's cars between spawning them and making their
+        // jobs (jobs B, run 2: "couldn't make the jobs"): held off from spawning to the handover.
+        private static bool? suspendWas;
+        private static int holdGeneration;
+
+        private static void HoldSuspensions(Session s)
+        {
+            var settings = Type.GetType("PersistentJobsMod.Main, PersistentJobsMod", false)?.GetProperty("Settings")?.GetValue(null);
+            var field = settings?.GetType().GetField("SuspendFarAwayCars");
+            if (field == null)
+                return;
+            if (suspendWas == null)
+                suspendWas = (bool)field.GetValue(settings);
+            field.SetValue(settings, false);
+            Host.Instance.StartCoroutine(ReleaseAtHandover(s, s.Jobs, ++holdGeneration));
+        }
+
+        private static IEnumerator ReleaseAtHandover(Session s, JobRun before, int generation)
+        {
+            for (var i = 0; i < 120 && (s.Jobs == null || s.Jobs == before); i++)
+                yield return new WaitForSeconds(1);
+            if (generation == holdGeneration)
+                ReleaseSuspensions();
+        }
+
+        private static void ReleaseSuspensions()
+        {
+            if (suspendWas == null)
+                return;
+            var settings = Type.GetType("PersistentJobsMod.Main, PersistentJobsMod", false)?.GetProperty("Settings")?.GetValue(null);
+            settings?.GetType().GetField("SuspendFarAwayCars")?.SetValue(settings, suspendWas.Value);
+            suspendWas = null;
+        }
+
+        private static IEnumerator BringBackSuspended(StationController station, Session hold = null)
+        {
+            if (!PersistentJobs.Present)
+                yield break;
+            if (hold != null)
+                HoldSuspensions(hold);
+            var type = Type.GetType("PersistentJobsMod.Optimization.FarCarOpt, PersistentJobsMod", false);
+            var map = type?.GetField("StationIDtoSuspendedCarGUID")?.GetValue(null) as System.Collections.IDictionary;
+            if (map == null)
+                yield break;
+            var yards = station != null
+                ? new List<string> { station.stationInfo.YardID }
+                : map.Keys.Cast<object>().Select(k => k.ToString()).ToList();
+            foreach (var yard in yards)
+            {
+                for (var i = 0; i < 60 && PersistentJobs.Suspended(yard); i++)
+                {
+                    if (i % 10 == 0 && !PersistentJobs.Busy)
+                        PersistentJobs.Resume(yard);
+                    yield return new WaitForSeconds(1);
+                }
+                if (PersistentJobs.Suspended(yard))
+                    Line($"Persistent Jobs still holds cars suspended at {yard}");
+            }
+            yield return new WaitForSeconds(2);
             Host.World?.ScanCars();
         }
 
@@ -2080,6 +2237,8 @@ namespace AIEngineer.Diagnostics
             // A car standing on the flatcars' destination.
             var blocker = CarSpawner.Instance.SpawnCarTypesOnTrack(new List<TrainCarLivery> { flat }, new List<bool> { false },
                 world.Network.Tracks[to1.Track], true, true);
+            if (cut1 != null)
+                Remember(cut1);
             if (cut1 == null || cut1.Count < 4 || cut2 == null || cut2.Count < 2)
             {
                 Fail(worked, $"couldn't spawn the cuts on {from1.Id} and {from2.Id}");
@@ -2120,6 +2279,8 @@ namespace AIEngineer.Diagnostics
                 Fail(worked, "the run didn't start");
                 yield break;
             }
+            Check("jobs B: both cuts kept before the first pickup", jobCars.Concat(cut2).All(c => c != null && c.preventDelete),
+                "Persistent Jobs must leave both jobs in the world during planning");
             yield return UntilRunDone(s, "jobs B", 3000);
             var done1 = job1.tasks.TrueForAll(t => t.state == TaskState.Done);
             var done2 = job2.tasks.TrueForAll(t => t.state == TaskState.Done);
@@ -2128,11 +2289,14 @@ namespace AIEngineer.Diagnostics
                 Pass(worked, detail);
             else
                 Fail(worked, detail);
-            var others = new[] { cut1[0], cut1[3] };
+            var others = new[] { Live(cut1[0]), Live(cut1[3]) };
             var home = world.Network.Tracks[from1.Track].LogicTrack();
             var ok = others.All(c => c != null && c.trainset != s.Loco.trainset && c.logicCar?.FrontBogieTrack == home && c.brakeSystem?.handbrakePosition > 0.9f);
             detail = string.Join("; ", others.Select(c => c == null ? "gone" : $"{c.ID} {(c.trainset == s.Loco.trainset ? "on the train" : "off it")} on {Dispatch.Where(c)}, hand brake {c.brakeSystem?.handbrakePosition:F2}"));
-            if (ok)
+            // Cars no job holds, at a yard far from the player: Persistent Jobs may suspend them, as it should.
+            if (!ok && PersistentJobs.Present && others.All(c => c == null))
+                Line($"SKIP {kept}: both suspended by Persistent Jobs");
+            else if (ok)
                 Pass(kept, detail);
             else
                 Fail(kept, detail);
@@ -2144,7 +2308,7 @@ namespace AIEngineer.Diagnostics
                 Pass(free, detail);
             else
                 Fail(free, detail);
-            yield return ClearCars(s, cut1.Concat(cut2).Concat(blocker ?? new List<TrainCar>()));
+            yield return ClearCars(s, cut1.Select(Live).Concat(cut2).Concat(blocker ?? new List<TrainCar>()));
         }
 
         private static IEnumerator UntilRunDone(Session s, string name, float seconds)

@@ -2,7 +2,10 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
+using DV.Logic.Job;
+using DV.ThingTypes;
 using DV.Utils;
+using HarmonyLib;
 using Newtonsoft.Json.Linq;
 
 namespace AIEngineer.Game
@@ -110,6 +113,33 @@ namespace AIEngineer.Game
         }
 
         private static readonly string[] BogieTracks = { "bog1TrackChildInd", "bog2TrackChildInd" };
+
+        // Returning a car to the pool clears its live cargo. Until Persistent Jobs
+        // replaces the task's car, that empty shell is not proof of unloading.
+        [HarmonyPatch(typeof(WarehouseTask), nameof(WarehouseTask.UpdateTaskState))]
+        private static class SuspendedUnload
+        {
+            private static IDictionary saved;
+
+            private static bool Prefix(WarehouseTask __instance, ref TaskState __result)
+            {
+                if (__instance.warehouseTaskType != WarehouseTaskType.Unloading ||
+                    __instance.state == TaskState.Done || !Present || suspendedCars == null)
+                    return true;
+                if (saved == null)
+                    saved = suspendedCars.GetValue(null) as IDictionary;
+                if (saved == null || saved.Count == 0)
+                    return true;
+                foreach (var car in __instance.cars)
+                {
+                    if (car == null || car.carGuid == null || !saved.Contains(car.carGuid))
+                        continue;
+                    __result = __instance.state;
+                    return false;
+                }
+                return true;
+            }
+        }
 
         /// <summary>Whether it is suspending or bringing back cars right now.</summary>
         public static bool Busy

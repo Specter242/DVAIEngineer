@@ -51,19 +51,24 @@ namespace AIEngineer.Diagnostics
             var elapsed = 0f;
             var firstDoneAt = -1f;
             var secondStartedAt = -1f;
+            var secondDoneAt = -1f;
             while (elapsed < 2400 && s.Jobs != null)
             {
                 yield return new WaitForSeconds(1);
                 elapsed += 1;
                 if (firstDoneAt < 0 && job1.tasks.TrueForAll(t => t.state == TaskState.Done))
                     firstDoneAt = elapsed;
+                if (secondDoneAt < 0 && job2.tasks.TrueForAll(t => t.state == TaskState.Done))
+                    secondDoneAt = elapsed;
                 if (secondStartedAt < 0 && s.Jobs != null && s.Jobs != first)
                     secondStartedAt = elapsed;
                 if ((int)elapsed % 15 == 0)
                     Trace(s, "jobs D", elapsed);
             }
-            var done1 = job1.tasks.TrueForAll(t => t.state == TaskState.Done);
-            var done2 = job2.tasks.TrueForAll(t => t.state == TaskState.Done);
+            // Done once is done: with Persistent Jobs a delivered car not yet turned in may be
+            // suspended, and a job made here then reads it as gone.
+            var done1 = firstDoneAt >= 0 || job1.tasks.TrueForAll(t => t.state == TaskState.Done);
+            var done2 = secondDoneAt >= 0 || job2.tasks.TrueForAll(t => t.state == TaskState.Done);
             Check(worked, done1 && done2 && firstDoneAt >= 0 && secondStartedAt >= firstDoneAt,
                 $"{job1.ID} {(done1 ? "done" : "NOT done: " + Jobs.Read(world, job1).Summary)} at {firstDoneAt:F0} s, {job2.ID} {(done2 ? "done" : "NOT done: " + Jobs.Read(world, job2).Summary)}, its run began at {secondStartedAt:F0} s; " +
                 $"{(s.Jobs == null ? "finished" : "still going: " + s.Jobs.Status)} after {elapsed:F0} s; status '{s.Engineer.Status}'");

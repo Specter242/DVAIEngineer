@@ -8,8 +8,12 @@ using System.Reflection.Emit;
 using System.Xml;
 using System.Xml.Serialization;
 using AIEngineer.Held;
+using AIEngineer.Core.Driving;
 using CommsRadioController = DV.CommsRadioController;
 using DV.Items;
+using DV.Logic.Job;
+using DV.Simulation.Brake;
+using AirJoint = AIEngineer.Game.Session.AirJoint;
 using DV.Shops;
 using HarmonyLib;
 
@@ -45,6 +49,13 @@ namespace AIEngineer.AdapterCheck
             CheckLoads(AccessTools.DeclaredMethod(typeof(StartingItemsController), "InstantiateItem"), "the game's saved-item loader");
             CheckLoads(AccessTools.EnumeratorMoveNext(AccessTools.DeclaredMethod(typeof(GlobalShopController), "InstantiatePurchasedItems")), "the game's purchased-item loader");
             CheckFrameSchedule();
+            CheckJobCars();
+            Check(!Host.OwnsRoute(EngineerMode.Helper) && !Host.OwnsRoute(EngineerMode.Off)
+                && Host.OwnsRoute(EngineerMode.Waypoints) && Host.OwnsRoute(EngineerMode.Yard) && Host.OwnsRoute(EngineerMode.Road),
+                "only driving engineers block the conductor");
+            Check(EngineerTablet.ShortcutItem(true) == "CommsTablet_Tablet"
+                && EngineerTablet.ShortcutItem(false) == EngineerTablet.PrefabName, "tablet shortcut follows the active tablet");
+            CheckPickupAir();
             CheckSettingsFile();
             CheckFiremanBinding();
             CheckGivenKey();
@@ -91,6 +102,46 @@ namespace AIEngineer.AdapterCheck
 
             Console.WriteLine(failures == 0 ? "adapter checks passed" : $"{failures} adapter checks FAILED");
             return failures == 0 ? 0 : 1;
+        }
+
+        private static void CheckJobCars()
+        {
+            Car NewCar() => (Car)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Car));
+            var first = NewCar();
+            var later = NewCar();
+            var done = new TransportTask(new List<Car> { NewCar() }, null) { state = TaskState.Done };
+            var tasks = new List<Task>
+            {
+                new SequentialTasks(new List<Task>
+                {
+                    done,
+                    new TransportTask(new List<Car> { first }, null),
+                    new ParallelTasks(new List<Task>
+                    {
+                        new TransportTask(new List<Car> { first }, null),
+                        new TransportTask(new List<Car> { later }, null),
+                    }),
+                }),
+            };
+            var cars = new HashSet<Car>(Game.JobRun.UnfinishedCars(tasks));
+            Check(cars.SetEquals(new[] { first, later }), "job protection includes later cuts and skips completed tasks");
+        }
+
+        private static void CheckPickupAir()
+        {
+            var a = new HoseAndCock(null, true);
+            var b = new HoseAndCock(null, false);
+            AirJoint Action() => Game.Session.PickupAirAction(a, b);
+            Check(Action() == AirJoint.Connect, "pickup joins two free hoses");
+            a.connectedTo = b;
+            Check(Action() == AirJoint.Conflict, "pickup leaves an inconsistent hose pair alone");
+            b.connectedTo = a;
+            a.cockOpen = true;
+            Check(Action() == AirJoint.Open, "pickup opens a closed angle cock");
+            b.cockOpen = true;
+            Check(Action() == AirJoint.Leave, "pickup leaves a working connection alone");
+            b.connectedTo = new HoseAndCock(null, true);
+            Check(Action() == AirJoint.Conflict, "pickup never steals another hose connection");
         }
 
         /// <summary>The tablet's load patch, run on a method's own instructions, wraps at least one load in it.</summary>
@@ -168,6 +219,17 @@ namespace AIEngineer.AdapterCheck
             public static bool SetMode(TrainCar loco, string mode) => false;
             public static bool SetCall(TrainCar loco, string call) => false;
             public static string CallOf(TrainCar loco) => null;
+        }
+
+        public static class FiremanV1WithInjector
+        {
+            public const int Version = 1;
+            public static bool Has(TrainCar loco) => false;
+            public static string ModeOf(TrainCar loco) => null;
+            public static bool SetMode(TrainCar loco, string mode) => false;
+            public static bool SetCall(TrainCar loco, string call) => false;
+            public static bool HasInjectorOnly(TrainCar loco) => false;
+            public static bool WorkInjector(TrainCar loco, float feed) => false;
         }
 
         public static class FiremanV2
@@ -269,6 +331,11 @@ namespace AIEngineer.AdapterCheck
             Check(AIEngineer.Game.SteamCrew.Bindable(typeof(FiremanV1WithCall)) != null
                 && AIEngineer.Game.SteamCrew.Entry(typeof(FiremanV1WithCall), "CallOf", typeof(string)) != null
                 && AIEngineer.Game.SteamCrew.Entry(typeof(FiremanV1), "CallOf", typeof(string)) == null, "and with CallOf, which is optional");
+            Check(AIEngineer.Game.SteamCrew.Bindable(typeof(FiremanV1WithInjector)) != null
+                && AIEngineer.Game.SteamCrew.Entry(typeof(FiremanV1WithInjector), "HasInjectorOnly", typeof(bool)) != null
+                && AIEngineer.Game.SteamCrew.Entry(typeof(FiremanV1WithInjector), "WorkInjector", typeof(bool), typeof(float)) != null
+                && AIEngineer.Game.SteamCrew.Entry(typeof(FiremanV1), "WorkInjector", typeof(bool), typeof(float)) == null,
+                "and with HasInjectorOnly and WorkInjector (its injector without a fireman), which are optional");
             Check(AIEngineer.Game.SteamCrew.Bindable(typeof(FiremanV2)) == null && AIEngineer.Game.SteamCrew.Bindable(typeof(FiremanNoVersion)) == null,
                 "not at another version, or with none");
             Check(AIEngineer.Game.SteamCrew.Bindable(typeof(FiremanChanged)) == null, "not with an entry changed (SetMode taking a number)");
@@ -293,6 +360,9 @@ namespace AIEngineer.AdapterCheck
                 Console.WriteLine($"     its readings: {(AIEngineer.Game.SteamCrew.ReadEntry(readings) != null ? "bound (whether the fire is lit, for a firing player)" : "not there (no warning of a fire gone out)")}");
                 var callOf = AIEngineer.Game.SteamCrew.Entry(api, "CallOf", typeof(string)) != null;
                 Console.WriteLine($"     its CallOf: {(callOf ? "bound (his call put back as it was)" : "not there (his call put back as none)")}");
+                var injector = AIEngineer.Game.SteamCrew.Entry(api, "HasInjectorOnly", typeof(bool)) != null
+                    && AIEngineer.Game.SteamCrew.Entry(api, "WorkInjector", typeof(bool), typeof(float)) != null;
+                Console.WriteLine($"     its WorkInjector: {(injector ? "bound (its injector worked where it has no fireman)" : "not there (the engineer moves the one injector lever)")}");
             }
             catch (Exception e)
             {
@@ -375,6 +445,7 @@ namespace AIEngineer.AdapterCheck
 
         private static void CheckSettingsFile()
         {
+            Settings manual = null;
             Settings loaded = null;
             string written = null;
             try
@@ -382,6 +453,8 @@ namespace AIEngineer.AdapterCheck
                 var serializer = new XmlSerializer(typeof(Settings));
                 using (var reader = new StringReader(OldSettings))
                     loaded = (Settings)serializer.Deserialize(reader);
+                using (var reader = new StringReader("<Settings><WorkWarehouses>false</WorkWarehouses></Settings>"))
+                    manual = (Settings)serializer.Deserialize(reader);
                 using (var writer = new StringWriter())
                 {
                     serializer.Serialize(writer, loaded);
@@ -392,6 +465,9 @@ namespace AIEngineer.AdapterCheck
             {
                 Console.WriteLine($"     {e.GetType().Name}: {e.Message}");
             }
+            Check(new Settings().WorkWarehouses && loaded?.WorkWarehouses == true,
+                "warehouse work defaults on for new and existing settings without the option");
+            Check(manual?.WorkWarehouses == false, "an explicit warehouse opt-out survives loading");
             Check(loaded != null && loaded.MaxSpeedKmh == 61 && loaded.CarGap == 9 && !loaded.AutoStart && Math.Abs(loaded.SlowAirDeceleration - 0.13f) < 1e-4,
                 "a Settings.xml saved with the developer fields loads, the player's values kept");
 #if PUBLIC_RELEASE

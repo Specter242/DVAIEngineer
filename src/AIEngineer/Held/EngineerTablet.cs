@@ -5,6 +5,7 @@ using DV.CabControls;
 using DV.Customization;
 using DV.Customization.Gadgets;
 using DV.Interaction;
+using DV.InventorySystem;
 using DV.Utils;
 using HarmonyLib;
 using UnityEngine;
@@ -166,15 +167,38 @@ namespace AIEngineer.Held
             return false;
         }
 
-        /// <summary>
-        /// The tablet key (F9): a tablet in front of a player who has none.
-        /// While the Comms Tablet merges this mod, none is given (its own
-        /// takes this one's place, and it offers guests no way to give one):
-        /// the player is told where the pages are.
-        /// </summary>
+        internal static string ShortcutItem(bool merged) => merged ? "CommsTablet_Tablet" : PrefabName;
+
+        /// <summary>Equip a carried tablet. Never pull one off a mount or out of the world.</summary>
         public static string Requested()
         {
-            if (CommsTabletLink.Merged)
+            var merged = CommsTabletLink.Merged;
+            var view = SingletonBehaviour<InventoryViewBase>.Instance;
+            var inventory = SingletonBehaviour<Inventory>.Instance;
+            if (inventory != null && view != null && !view.IsVR && !view.BigInventoryOpen)
+            {
+                var name = ShortcutItem(merged);
+                var held = inventory.GetEquippedItemAtSlot(0);
+                if (held != null && held.GetComponent<InventoryItemSpec>()?.ItemPrefabName == name)
+                    return "The tablet is already in your hand.";
+                var item = inventory.GetItemsArray(includingDropped: false).FirstOrDefault(candidate =>
+                    candidate != null && candidate.GetComponent<InventoryItemSpec>()?.ItemPrefabName == name);
+                if (item != null)
+                {
+                    if (held != null)
+                    {
+                        if (!InventoryUtils.IsValidInventoryIndex(inventory.IndexOf(held)))
+                            return "Put down the item in your hand first.";
+                        inventory.UnequipItem(true, 0);
+                        if (inventory.GetEquippedItemAtSlot(0) != null)
+                            return "Free your hand to equip the tablet.";
+                    }
+                    inventory.EquipItem(item, 0);
+                    return inventory.GetEquippedItemAtSlot(0) != item ? "Couldn't equip the tablet."
+                        : merged ? "Comms Tablet equipped. Select Engineers on its home screen." : "Engineer's tablet equipped.";
+                }
+            }
+            if (merged)
                 return "AI Engineer's tablet is the Engineers app on the Comms Tablet's home screen; the Comms Tablet's mod settings give you one if you have none.";
             return PlayerHasOne()
                 ? "You have an engineer's tablet: in your inventory, in hand, or where you left it. Another is sold beside the clinometer."

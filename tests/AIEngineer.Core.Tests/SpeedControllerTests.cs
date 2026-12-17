@@ -329,6 +329,7 @@ public class SpeedControllerTests
         public AIEngineer.Core.Tracks.TrackGraph Graph { get; }
         public AIEngineer.Core.Routing.Router Router { get; }
         public AIEngineer.Core.Routing.OccupancyIndex Occupancy { get; }
+        public MeetBoard? Meets => null;
         public int SelectedBranch(int junction) => 0;
         public bool CanThrow(int junction, int owner) => true;
         public bool Jammed(int junction, int owner) => false;

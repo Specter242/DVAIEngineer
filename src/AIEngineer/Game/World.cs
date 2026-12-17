@@ -21,7 +21,7 @@ namespace AIEngineer.Game
         private readonly OccupancyIndex occupancy = new OccupancyIndex();
         // Who holds each switch, and whether it may be thrown: the rules are the Core's, so a
         // frozen copy answers the same for a plan made off the game's thread.
-        private readonly Interlocking interlocking;
+        private Interlocking interlocking;
         private readonly Dictionary<TrainCar, CarGeometry> geometry = new Dictionary<TrainCar, CarGeometry>();
         private readonly Func<int, int> selectedBranch;
 
@@ -39,6 +39,8 @@ namespace AIEngineer.Game
         public Router Router => Network.Router;
 
         public OccupancyIndex Occupancy => occupancy;
+
+        public MeetBoard Meets { get; } = new MeetBoard();
 
         public Func<int, int> SelectedBranchFunc => selectedBranch;
 
@@ -92,7 +94,12 @@ namespace AIEngineer.Game
         /// </summary>
         public void ScanCars()
         {
+            var previous = Graph;
+            Network.RefreshTurntables();
+            if (Graph != previous)
+                interlocking = interlocking.Copy(occupancy, Graph);
             occupancy.Clear();
+            Meets.NextScan();
             var spawner = CarSpawner.Instance;
             if (spawner == null)
                 return;

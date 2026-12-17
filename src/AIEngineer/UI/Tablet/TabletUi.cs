@@ -45,6 +45,9 @@ namespace AIEngineer.UI.Tablet
         private static readonly List<TrainCar> engineers = new List<TrainCar>();
         private static float nextList;
         private static string lastOrder;
+#if !PUBLIC_RELEASE
+        internal static string LastSaidForTest => lastOrder;
+#endif
         private static int messageNumber;
         private static Action undo;
         private static Func<bool> canUndo;
@@ -174,12 +177,12 @@ namespace AIEngineer.UI.Tablet
             var lead = LeadOf(PlayerManager.Car);
             if (lead?.trainset != null)
                 foreach (var car in lead.trainset.cars)
-                    if (car != null && car.IsLoco && !engineers.Contains(car))
+                    if (car != null && car.IsLoco && !engineers.Contains(car) && !Dispatch.Unrestored(car))
                         engineers.Add(car);
             // A loco picked by hand ("Give orders to it" on the map) stays picked while it exists, and has
             // its plate, though it isn't the player's own and has no engineer yet: its first order gives it
             // one. (0.15.1 dropped it within a second, and the order went to another engineer.)
-            if (Chosen != null && Chosen.IsLoco && !engineers.Contains(Chosen))
+            if (Chosen != null && Chosen.IsLoco && !engineers.Contains(Chosen) && !Dispatch.Unrestored(Chosen))
                 engineers.Add(Chosen);
             engineers.Sort((a, b) => string.CompareOrdinal(a.ID, b.ID));
             for (var i = recent.Count - 1; i >= 0; i--)
@@ -190,9 +193,11 @@ namespace AIEngineer.UI.Tablet
                 // The first time: the loco the player is on, if it is theirs.
                 chosenOnce = true;
                 var mine = Host.LocoOf(PlayerManager.Car);
-                if (mine != null && (mine.uniqueCar || Host.SessionFor(mine, false) != null))
+                if (mine != null && engineers.Contains(mine) && (mine.uniqueCar || Host.SessionFor(mine, false) != null))
                     Chosen = mine;
             }
+            if (Chosen != null && !engineers.Contains(Chosen))
+                Chosen = null;
             if (Chosen == null)
             {
                 TrainCar fallback = null;
@@ -295,6 +300,11 @@ namespace AIEngineer.UI.Tablet
 
         public static void Choose(TrainCar loco)
         {
+            if (Dispatch.Unrestored(loco))
+            {
+                Said($"{loco.ID} needs restoration and service before it can take orders.");
+                return;
+            }
             Chosen = loco;
             TabletPages.ResetSortPreview();
             TabletMap.Unpick();
@@ -360,11 +370,27 @@ namespace AIEngineer.UI.Tablet
         {
             var loco = Chosen;
             if (loco == null)
+            {
+                Said("Select a locomotive before giving an order.");
                 return;
+            }
+            if (loco.derailed || loco.trainset == null || Dispatch.Unrestored(loco))
+            {
+                Said($"{loco.ID} needs to be restored and on the rails before it can take orders.");
+                return;
+            }
             Touch(loco);
             var session = Host.SessionFor(loco, true);
             if (session == null)
+            {
+                Said(Host.World == null ? "The track network is still loading." : "Only the multiplayer host can give orders.");
                 return;
+            }
+            if (session.Unsupported != null)
+            {
+                Said($"{loco.ID} {session.Unsupported}");
+                return;
+            }
             var engineer = session.Engineer;
             var wasOff = engineer.Mode == EngineerMode.Off;
             var reversible = session.Jobs == null && session.Sort == null && session.Helper == null

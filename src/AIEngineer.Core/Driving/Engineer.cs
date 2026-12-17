@@ -96,6 +96,9 @@ namespace AIEngineer.Core.Driving
         /// <summary>The driven locos' rail grip limit now, unsanded, N; 0 when unknown.</summary>
         public double GripForce;
 
+        /// <summary>Estimated sustained power at the rail in watts, zero if unknown.</summary>
+        public double WheelPower;
+
         public ControlCapabilities Controls;
 
         /// <summary>Whether the air figures below were read: the train has cars with brakes.</summary>
@@ -155,6 +158,9 @@ namespace AIEngineer.Core.Driving
         Router Router { get; }
 
         OccupancyIndex Occupancy { get; }
+
+        /// <summary>Which engineers drive, and which train holds each up: for two met face to face. Null where nothing drives (a frozen copy for planning).</summary>
+        MeetBoard Meets { get; }
 
         int SelectedBranch(int junction);
 
@@ -320,6 +326,19 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>Seconds stopped short of something before trying another route.</summary>
         public double BlockedReplanAfter = 20;
+
+        /// <summary>
+        /// Met face to face with another engineer's train, the one not giving
+        /// way waits this many times <see cref="BlockedReplanAfter"/> before
+        /// looking for a way round itself: the other looks first.
+        /// </summary>
+        public double MeetHoldFactor = 3;
+
+        /// <summary>Seconds at most a train stood aside waits for the one it gave way to, before going on anyway.</summary>
+        public double PassWaitMax = 300;
+
+        /// <summary>How far round a train given way looks for a track to step aside onto, m of track.</summary>
+        public double StepAsideReach = 3000;
     }
 
     /// <summary>
@@ -338,6 +357,7 @@ namespace AIEngineer.Core.Driving
         public ControlTuning Tuning => controller.Tuning;
         private int owner;
 
+        private TrackGraph lastGraph;
         private Route route;
         private int legIndex;
         private SpeedPlanner planner;
@@ -348,6 +368,26 @@ namespace AIEngineer.Core.Driving
         private int failedStamp;
         private double blockedSince = double.NaN;
         private bool avoidOccupied;
+
+        // Met another engineer's train face to face (MeetBoard). The train it gives way to, while it looks for
+        // a way round or a place to step aside; the place, a detour taken before the order goes on; and,
+        // having stepped aside, the train it waits to see past before setting off again.
+        private MeetBoard board;
+        private int givingWayTo = -1;
+        private Waypoint detour;
+        private int waitingToPass = -1;
+        private double passWaitSince = double.NaN;
+        private double passCheckAt = double.NegativeInfinity;
+        private int asideFor = -1;
+        private int metWith = -1;
+        private bool metGives;
+
+        /// <summary>Seconds between looks, stood aside, at whether the train given way to has passed.</summary>
+        public const double PassCheckInterval = 2;
+
+        /// <summary>Tracks round a train given way tried as places to step aside onto, nearest first.</summary>
+        public const int StepAsideTries = 8;
+
         private double waitUntil = double.NaN;
         private int carsAtOrderStart = -1;
 
@@ -626,10 +666,21 @@ namespace AIEngineer.Core.Driving
         private void ClearRoute()
         {
             Replan();
+            aheadOwner = -1;
+            aheadAt = double.NaN;
+            aheadClosing = false;
             walk = null;
             walkPlanner = null;
             blockedSince = double.NaN;
             avoidOccupied = false;
+            givingWayTo = -1;
+            detour = null;
+            waitingToPass = -1;
+            passWaitSince = double.NaN;
+            passCheckAt = double.NegativeInfinity;
+            asideFor = -1;
+            metWith = -1;
+            board?.Leave(owner, this);
             waitUntil = double.NaN;
             carsAtOrderStart = -1;
             coupledHere = false;
@@ -729,8 +780,26 @@ namespace AIEngineer.Core.Driving
             // A helper's controls are worked on the game side, from the lead engine.
             if (Mode == EngineerMode.Off || Mode == EngineerMode.Helper)
                 return output;
+            if (lastGraph != world.Graph)
+            {
+                lastGraph = world.Graph;
+                if (Mode == EngineerMode.Road || (Mode == EngineerMode.Yard && walk != null && !walk.StillConnected(world.Graph)))
+                {
+                    // Never restart a measured yard move from its current position.
+                    if (Mode == EngineerMode.Yard)
+                        YardDistance = 0;
+                    walk = null;
+                    walkedAt = double.NegativeInfinity;
+                }
+                if (route == null)
+                    lastPlanAttempt = double.NegativeInfinity;
+                else if (!actionIssued && !coupledHere && !route.StillConnected(world.Graph, legIndex))
+                    Replan();
+            }
             if (!train.OnTrack)
             {
+                if (Status != "Derailed or off the network")
+                    Note = "Derailed or off the network";
                 Status = "Derailed or off the network";
                 output.Controls = Hold(train);
                 return output;
@@ -829,7 +898,7 @@ namespace AIEngineer.Core.Driving
                 output.Controls = Hold(train);
                 return;
             }
-            var wp = queue[0];
+            var wp = detour ?? queue[0];
             if (carsAtOrderStart < 0)
                 carsAtOrderStart = train.CarCount;
 
@@ -868,14 +937,40 @@ namespace AIEngineer.Core.Driving
             if (route != null && legIndex >= route.Legs.Count)
             {
                 output.Controls = Hold(train);
-                ArriveAt(wp, train, ref output);
+                if (ReferenceEquals(wp, detour))
+                    StoodAside(train);
+                else
+                    ArriveAt(wp, train, ref output);
                 return;
             }
 
-            if (route == null && !Plan(wp, train, world))
+            // Stood aside for a train met face to face: not off again toward it until it has passed.
+            if (route == null && waitingToPass >= 0 && clock < passCheckAt)
             {
                 output.Controls = Hold(train);
                 return;
+            }
+
+            if (route == null)
+            {
+                if (!Plan(wp, train, world))
+                {
+                    // Giving way, with no way round it: step aside, off its route, until it has passed.
+                    if (detour == null && givingWayTo >= 0 && planFailures > 0 && lastPlanAttempt == clock)
+                        StepAside(train, world);
+                    output.Controls = Hold(train);
+                    return;
+                }
+                givingWayTo = -1;
+                if (detour == null && waitingToPass >= 0 && StillToPass(world))
+                {
+                    Replan();
+                    passCheckAt = clock + PassCheckInterval;
+                    Status = "Stood aside; waiting for the other train to pass";
+                    output.Controls = Hold(train);
+                    return;
+                }
+                waitingToPass = -1;
             }
 
             var leg = route.Legs[legIndex];
@@ -947,10 +1042,15 @@ namespace AIEngineer.Core.Driving
             // Switches are set only as the train needs them: within its braking distance and a margin.
             var switchReach = Math.Max(SwitchReachMin, braking.DistanceToSlow(Math.Max(speed, 0), 0) + SwitchReachMargin);
 
+            // Met face to face and not giving way: stand while the train giving way still has a way to
+            // run over this one's (backing off along it, or pulling up ahead to turn off it), holding no
+            // switch it may want.
+            var letThrough = metWith >= 0 && !metGives && GivingWayAhead(world);
+
             // Switches ahead: set them, or stop short of one that can't be.
             var waitingForSwitch = false;
             var legSwitches = leg.Switches;
-            for (var i = 0; i < legSwitches.Count; i++)
+            for (var i = 0; i < legSwitches.Count && !letThrough; i++)
             {
                 var sw = legSwitches[i];
                 if (sw.AtDistance <= progress || sw.AtDistance > progress + switchReach)
@@ -987,6 +1087,16 @@ namespace AIEngineer.Core.Driving
             var target = coupling && !double.IsPositiveInfinity(obstacle) && obstacle >= waypointAt - CoupleReachBack
                 && !world.Occupancy.IsMoving(obstacleOwner)
                 && (!wp.PickupOwner.HasValue || wp.PickupOwner.Value == obstacleOwner);
+            if (letThrough)
+            {
+                stopAt = Math.Min(stopAt, progress);
+                reason = "a train giving way";
+            }
+
+            // Another train coming this way: it brakes too (or should), and each takes half the gap.
+            var oncoming = Oncoming(obstacle, obstacleOwner);
+            if (!target && oncoming)
+                obstacle = progress + (obstacle - progress) / 2;
             if (!target && obstacle - Settings.CarGap < stopAt)
             {
                 stopAt = obstacle - Settings.CarGap;
@@ -1094,21 +1204,55 @@ namespace AIEngineer.Core.Driving
                 return;
             }
 
+            if (stopped && atStop && letThrough)
+            {
+                Status = "Waiting for the train giving way to clear the line";
+                // Still held up by it, as it sees: it goes on giving way.
+                Report(world, train, metWith);
+                return;
+            }
             if (stopped && atStop)
             {
                 if (double.IsNaN(blockedSince))
                     blockedSince = clock;
                 Status = "Waiting: " + reason;
-                if (clock - blockedSince > Settings.BlockedReplanAfter)
+                var heldBy = reason == "cars ahead" ? obstacleOwner : -1;
+                Report(world, train, heldBy);
+                // Another engineer's train, held up by this one: met face to face on one line. One gives
+                // way, looking for a way round or a place to step aside; the other waits for it, and
+                // looks for a way itself only if that comes to nothing.
+                var after = Settings.BlockedReplanAfter;
+                if (heldBy >= 0 && board != null && board.TryGet(heldBy, out var other, out var otherWaitsOn, out var otherLength)
+                    && !ReferenceEquals(other, this) && otherWaitsOn == owner)
+                {
+                    metWith = heldBy;
+                    metGives = MeetBoard.Gives(train.Length, owner, otherLength, heldBy);
+                }
+                if (heldBy >= 0 && heldBy == metWith)
+                {
+                    // Still the train met, though it no longer waits (it's off to give way): the same rule.
+                    Status = metGives ? "Waiting: a train coming the other way; giving way" : "Waiting: a train coming the other way";
+                    if (!metGives)
+                        after *= Settings.MeetHoldFactor;
+                }
+                else
+                {
+                    heldBy = -1;
+                }
+                if (clock - blockedSince > after)
                 {
                     // Look for a way round whatever stands in the way.
                     blockedSince = double.NaN;
                     avoidOccupied = true;
+                    givingWayTo = heldBy;
                     Replan();
                 }
                 return;
             }
             blockedSince = double.NaN;
+            if (!letThrough)
+                metWith = -1;
+            Report(world, train, -1);
             if (waitingForSwitch)
                 Status = "Stopping: " + reason;
             else
@@ -1289,6 +1433,234 @@ namespace AIEngineer.Core.Driving
             Status = queue.Count == 0 ? "Waiting for orders" : "Next order";
         }
 
+        // ---- Two trains met face to face ----
+
+        // The first car ahead as last seen moving along the leg: whose, where, when, and whether it was closing in.
+        private int aheadOwner = -1;
+        private int aheadLeg = -1;
+        private double aheadAt = double.NaN;
+        private double aheadSince;
+        private bool aheadClosing;
+
+        /// <summary>Closing faster than this, m/s, the train ahead is coming this way.</summary>
+        public const double OncomingSpeed = 0.3;
+
+        /// <summary>
+        /// Whether the first car ahead is another train's coming this way:
+        /// its near end moving back along the leg, as the scans of the cars
+        /// (twice a second) show it, the same train on the same leg.
+        /// </summary>
+        private bool Oncoming(double obstacle, int obstacleOwner)
+        {
+            if (double.IsPositiveInfinity(obstacle) || obstacleOwner != aheadOwner || legIndex != aheadLeg || double.IsNaN(aheadAt))
+            {
+                aheadOwner = obstacleOwner;
+                aheadLeg = legIndex;
+                aheadAt = obstacle;
+                aheadSince = clock;
+                aheadClosing = false;
+                return false;
+            }
+            if (Math.Abs(obstacle - aheadAt) > 0.01)
+            {
+                var elapsed = clock - aheadSince;
+                aheadClosing = elapsed > 0 && (aheadAt - obstacle) / elapsed > OncomingSpeed;
+                aheadAt = obstacle;
+                aheadSince = clock;
+            }
+            else if (clock - aheadSince > 1.5)
+            {
+                // Unchanged over three scans: it has stopped.
+                aheadClosing = false;
+            }
+            return aheadClosing;
+        }
+
+        private void Report(IEngineerWorld world, TrainState train, int waitingOn)
+        {
+            board = world.Meets;
+            board?.Report(owner, this, waitingOn, train.Length);
+        }
+
+        /// <summary>
+        /// Giving way to a train met face to face, with no way round it:
+        /// onto the nearest clear track off that train's route that holds
+        /// this one whole, there to wait until it has passed. Tracks are
+        /// tried nearest first, by the network, a few at most.
+        /// </summary>
+        private bool StepAside(TrainState train, IEngineerWorld world)
+        {
+            if (board == null || !board.TryGet(givingWayTo, out var other, out _, out _) || other.route == null)
+                return false;
+            var graph = world.Graph;
+            var seen = new HashSet<int>();
+            var frontier = new SortedSet<(double Distance, int Track)>();
+            foreach (var start in new[] { train.EndA.Track, train.EndB.Track })
+            {
+                if (seen.Add(start))
+                    frontier.Add((0, start));
+            }
+            var tries = 0;
+            while (frontier.Count > 0 && tries < StepAsideTries)
+            {
+                var (distance, track) = frontier.Min;
+                frontier.Remove(frontier.Min);
+                var reach = distance + graph.Length(track);
+                if (reach <= Settings.StepAsideReach)
+                {
+                    foreach (var end in new[] { TrackEnd.Start, TrackEnd.End })
+                    {
+                        foreach (var link in graph.Links(track, end))
+                        {
+                            if (seen.Add(link.Track))
+                                frontier.Add((reach, link.Track));
+                        }
+                    }
+                }
+                if (!Refuge(graph, track, train.Length) || other.UsesAhead(track) || world.Occupancy.IsOccupied(track, int.MinValue))
+                    continue;
+                tries++;
+                var aside = AsideOn(graph, track, train.Length);
+                var plan = RoutePlanner.Plan(aside, train, world, null, avoidOccupied: true);
+                if (plan.Route == null)
+                    continue;
+                detour = aside;
+                asideFor = givingWayTo;
+                givingWayTo = -1;
+                planFailures = 0;
+                lastPlanAttempt = double.NegativeInfinity;
+                Status = "Stepping aside for a train coming the other way";
+                Note = "stepping aside onto a clear track for a train coming the other way";
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>How far onto a track stepped aside onto the whole train stands, from each end with a switch, m: clear of the switch's fouling reach.</summary>
+        public const double AsideClear = Fouling.Reach + 5;
+
+        /// <summary>Whether a track holds a train of <paramref name="trainLength"/> whole, clear of the switches at its ends.</summary>
+        private static bool Refuge(TrackGraph graph, int track, double trainLength)
+        {
+            var start = graph.Links(track, TrackEnd.Start).Length > 0;
+            var end = graph.Links(track, TrackEnd.End).Length > 0;
+            if (!start && !end)
+                return false;
+            var need = trainLength + AsideClear + (start && end ? AsideClear : OrderGoals.BufferMargin);
+            return graph.Length(track) >= need;
+        }
+
+        /// <summary>Onto a track stepped aside onto, by either end with a way in: the rear end <see cref="AsideClear"/> in from it.</summary>
+        private static Waypoint AsideOn(TrackGraph graph, int track, double trainLength)
+        {
+            var goals = new List<WaypointGoal>();
+            var length = graph.Length(track);
+            foreach (var entry in new[] { TrackEnd.Start, TrackEnd.End })
+            {
+                if (graph.Links(track, entry).Length == 0)
+                    continue;
+                var along = trainLength + AsideClear;
+                goals.Add(new WaypointGoal(new TrackPosition(track, entry == TrackEnd.Start ? along : length - along), entry.DirectionInto()));
+            }
+            return new Waypoint(goals) { Label = "a clear track", Arrival = Arrival.Any };
+        }
+
+        /// <summary>On the track stepped aside onto: the order goes on once the train given way to has passed.</summary>
+        private void StoodAside(TrainState train)
+        {
+            detour = null;
+            waitingToPass = asideFor;
+            asideFor = -1;
+            passWaitSince = clock;
+            passCheckAt = double.NegativeInfinity;
+            avoidOccupied = false;
+            blockedSince = double.NaN;
+            planFailures = 0;
+            Replan();
+            controller.Reset();
+            Status = "Stood aside; waiting for the other train to pass";
+        }
+
+        /// <summary>
+        /// Whether the train stood aside for still has to pass: its engineer
+        /// still drives it, and its way on runs against the route just
+        /// planned. A long wait (the other stopped for good) ends it.
+        /// </summary>
+        private bool StillToPass(IEngineerWorld world)
+        {
+            if (route == null || board == null || !board.TryGet(waitingToPass, out var other, out _, out _) || other.route == null)
+                return false;
+            if (clock - passWaitSince > Settings.PassWaitMax)
+            {
+                Note = "the train it stood aside for didn't pass; going on";
+                return false;
+            }
+            return other.OpposesAhead(route);
+        }
+
+        /// <summary>
+        /// Whether the train met face to face, giving way, still has a way
+        /// to run over this one's route ahead: its engineer drives it on a
+        /// route that shares a track with it, either way.
+        /// </summary>
+        private bool GivingWayAhead(IEngineerWorld world)
+        {
+            if (board == null || route == null || !board.TryGet(metWith, out var other, out _, out _) || ReferenceEquals(other, this) || other.route == null)
+                return false;
+            for (var l = legIndex; l < route.Legs.Count; l++)
+            {
+                var pieces = route.Legs[l].Pieces;
+                for (var i = l == legIndex ? Math.Max(0, pieceHint) : 0; i < pieces.Count; i++)
+                {
+                    if (other.UsesAhead(pieces[i].Track))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Whether this engineer's route, from where its train is now, runs over a track.</summary>
+        private bool UsesAhead(int track)
+        {
+            if (route == null)
+                return false;
+            for (var l = legIndex; l < route.Legs.Count; l++)
+            {
+                var pieces = route.Legs[l].Pieces;
+                for (var i = l == legIndex ? Math.Max(0, pieceHint) : 0; i < pieces.Count; i++)
+                {
+                    if (pieces[i].Track == track)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Whether this engineer's route, from where its train is now, runs any track of <paramref name="other"/> the other way.</summary>
+        private bool OpposesAhead(Route other)
+        {
+            if (route == null)
+                return false;
+            for (var l = legIndex; l < route.Legs.Count; l++)
+            {
+                var pieces = route.Legs[l].Pieces;
+                for (var i = l == legIndex ? Math.Max(0, pieceHint) : 0; i < pieces.Count; i++)
+                {
+                    var mine = pieces[i];
+                    for (var ol = 0; ol < other.Legs.Count; ol++)
+                    {
+                        var theirs = other.Legs[ol].Pieces;
+                        for (var oi = 0; oi < theirs.Count; oi++)
+                        {
+                            if (theirs[oi].Track == mine.Track && theirs[oi].Direction != mine.Direction)
+                                return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
         private bool Plan(Waypoint wp, TrainState train, IEngineerWorld world)
         {
             // After a failure, again when the standing cars have changed (and no sooner than
@@ -1316,6 +1688,8 @@ namespace AIEngineer.Core.Driving
                     : fouledOnTheWay ? "No route to the waypoint: cars foul a switch on the way"
                     : wrongWayOnly ? $"No route to the waypoint {Describe(wp.Arrival)}"
                     : "No route to the waypoint";
+                if (planFailures == 0)
+                    Note = Status + ". Waiting and retrying";
                 planFailures++;
                 failedStamp = world.Occupancy.StandingStamp;
                 return false;
@@ -1438,7 +1812,7 @@ namespace AIEngineer.Core.Driving
         private bool TryPlan(Waypoint wp, TrainState train, IEngineerWorld world, bool avoid, ConsistEnd? lastLeader,
             out RouteFailure failure, out bool missed)
         {
-            var plan = RoutePlanner.Plan(wp, train, world, lastLeader, avoid);
+            var plan = RoutePlanner.Plan(wp, train, world, lastLeader, avoid, maxSpeed: Settings.MaxSpeed);
             fouledOnTheWay = plan.FouledOnTheWay;
             wrongWayOnly = plan.WrongWayOnly;
             facingGivenUp = plan.FacingGivenUp;

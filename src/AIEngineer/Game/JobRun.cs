@@ -59,6 +59,13 @@ namespace AIEngineer.Game
         /// <summary>How long an order of the run may find no route before the run works round it, s.</summary>
         private const float NoRouteSeconds = 45;
 
+        /// <summary>
+        /// How long a pull may stand held by cars that aren't its target before
+        /// the trip is planned again from what stands now, s: cars that weren't
+        /// there when it was planned (Persistent Jobs brought them back, say).
+        /// </summary>
+        private const float HeldSeconds = 120;
+
         /// <summary>How much farther a set-out may run to join its job's cars rather than stand alone, m (a last move always joins).</summary>
         private const double JoinPremium = 1000;
 
@@ -79,6 +86,56 @@ namespace AIEngineer.Game
 
         private readonly World world;
         private readonly List<Job> handed;
+        private float nextWarehouseResume;
+        private readonly HashSet<TrainCar> keptCars = new HashSet<TrainCar>();
+        private float nextCarCheck;
+
+        // A pickup order comes too late for cuts in another trip, or even the
+        // first cut while its plan runs on a worker. Keep the job's own cars
+        // from handover, including later steps and jobs queued behind this run.
+        private void KeepJobCars(Job job)
+        {
+            var registry = DV.Utils.SingletonBehaviour<TrainCarRegistry>.Instance;
+            if (registry == null)
+                return;
+            try
+            {
+                foreach (var car in UnfinishedCars(job.tasks))
+                {
+                    if (car != null && registry.logicCarToTrainCar.TryGetValue(car, out var live)
+                        && live != null && keptCars.Add(live))
+                        Session.CarProtection.Acquire(live);
+                }
+            }
+            catch (Exception e)
+            {
+                Main.Warn($"jobs: couldn't keep all cars of {job.ID}: {e.GetBaseException().Message}");
+            }
+        }
+
+        internal static IEnumerable<Car> UnfinishedCars(List<Task> tasks)
+        {
+            foreach (var task in tasks)
+            {
+                if (task == null || task.state == TaskState.Done)
+                    continue;
+                var data = task.GetTaskData();
+                if (data.cars != null)
+                    foreach (var car in data.cars)
+                        yield return car;
+                if (data.nestedTasks != null)
+                    foreach (var car in UnfinishedCars(data.nestedTasks))
+                        yield return car;
+            }
+        }
+
+        internal void ReleaseCars()
+        {
+            foreach (var car in keptCars)
+                Session.CarProtection.Release(car);
+            keptCars.Clear();
+        }
+
         private readonly Arrival facing;
         private List<JobView> jobs = new List<JobView>();
         private readonly Dictionary<TrainCar, int> destination = new Dictionary<TrainCar, int>();
@@ -103,6 +160,11 @@ namespace AIEngineer.Game
         private readonly Dictionary<(int Set, int End), double> unreachable = new Dictionary<(int Set, int End), double>();
         private Waypoint stuckOn;
         private float stuckSince;
+        // A pull held by cars ahead that aren't its target, since when; and the pulls' targets
+        // already planned again once for that (a second time, the end is barred).
+        private Waypoint heldOn;
+        private float heldSince;
+        private readonly HashSet<(int Set, int End)> heldBefore = new HashSet<(int Set, int End)>();
         // Orders a move clear of the switches was tried for, and those moves themselves.
         private readonly HashSet<Waypoint> clearTried = new HashSet<Waypoint>();
         private readonly HashSet<Waypoint> clearMoves = new HashSet<Waypoint>();
@@ -149,6 +211,7 @@ namespace AIEngineer.Game
                 if (handed.Contains(v.Job) || then.Contains(v.Job))
                     continue;
                 then.Add(v.Job);
+                KeepJobCars(v.Job);
                 n++;
             }
             if (n > 0)
@@ -190,7 +253,7 @@ namespace AIEngineer.Game
             {
                 // A job whose cars stand at the warehouse machine is taken on: the run waits
                 // there for the player to work it, and carries the cars on after.
-                if (job.Blocked != null && job.Warehouse == null)
+                if (!job.CanAssign)
                 {
                     problems.Add($"{job.Id}: {job.Blocked}");
                     continue;
@@ -228,6 +291,8 @@ namespace AIEngineer.Game
             }
             session.Engineer.SetWaypoints();
             session.Jobs = run;
+            foreach (var job in usable)
+                run.KeepJobCars(job);
             Host.Wake(session);
             Main.Log($"jobs: {session.Name}: handed {run.Ids}" + (problems.Count > 0 ? "; left out: " + string.Join("; ", problems) : ""));
             if (run.before.Count > 0)
@@ -339,6 +404,21 @@ namespace AIEngineer.Game
             }
             if (session.Jobs != this)
                 return;
+            // A suspension sweep that selected a cut before handover can still
+            // remove it. A restored cut has a different trainset ID, so never
+            // keep driving a pickup against the old plan without telling the player.
+            if (Time.unscaledTime >= nextCarCheck)
+            {
+                nextCarCheck = Time.unscaledTime + 1f;
+                foreach (var car in destination.Keys)
+                {
+                    if (car != null)
+                        continue;
+                    Cancel(session, "a job car disappeared from the map. Once the cars are back, assign the jobs again");
+                    session.Jobs = null;
+                    return;
+                }
+            }
             if (!ReadOutcomes(session))
                 return;
             if (engineer.Queue.Count > 0)
@@ -362,6 +442,7 @@ namespace AIEngineer.Game
                 // run is between moves: its next goes in ahead of it (Queue).
             }
             stuckOn = null;
+            heldOn = null;
             if (pending != null)
             {
                 // Asked for on an earlier tick: its orders are queued once it is worked out.
@@ -472,6 +553,7 @@ namespace AIEngineer.Game
         private void WatchForNoRoute(Session session, Waypoint head)
         {
             var status = session.Engineer.Status ?? "";
+            WatchHeld(session, head, status);
             if (!status.StartsWith("No route", StringComparison.Ordinal) && !status.StartsWith("The waypoint is under", StringComparison.Ordinal))
             {
                 stuckOn = null;
@@ -504,15 +586,7 @@ namespace AIEngineer.Game
             {
                 if (pullStarts.TryGetValue(head, out var target))
                     unreachable[target] = session.HasState ? session.State.Length : 0;
-                var dropped = 0;
-                for (var i = engineer.Queue.Count - 1; i >= 0; i--)
-                {
-                    if (pullOrders.Contains(engineer.Queue[i]))
-                    {
-                        engineer.RemoveAt(i);
-                        dropped++;
-                    }
-                }
+                var dropped = DropPulls(engineer);
                 Main.Log($"jobs: {session.Name}: no route to {head.Label} for {NoRouteSeconds:F0} s; the rest of this trip's pulls ({dropped} couplings) dropped, its cars set out first");
                 engineer.Note = $"no route to {head.Label}; setting out what it has, then planning again";
                 return;
@@ -523,6 +597,69 @@ namespace AIEngineer.Game
                     ? $"no route to {head.Label}: cars standing too near a switch foul the way (move them clear, about 35 m from the points)"
                     : $"no route to {head.Label}");
             RemoveMine(engineer);
+        }
+
+        /// <summary>
+        /// A pull of the run standing held by cars that aren't the ones it
+        /// couples to (the engineer's own replans round them found nothing):
+        /// cars that came onto its way after the trip was planned, brought back
+        /// by Persistent Jobs, say. After <see cref="HeldSeconds"/> the trip's
+        /// pulls are dropped and the next trip planned from what stands now,
+        /// which works those cars as in the way. A second time for the same
+        /// cut's end, that end is barred as one found no route to.
+        /// </summary>
+        private void WatchHeld(Session session, Waypoint head, string status)
+        {
+            if (!pullOrders.Contains(head))
+            {
+                heldOn = null;
+                return;
+            }
+            // Between its tries the engineer replans, and says nothing for a moment: still held.
+            var held = status.StartsWith("Waiting: cars ahead", StringComparison.Ordinal);
+            if (!held && status.Length > 0)
+            {
+                heldOn = null;
+                return;
+            }
+            if (!ReferenceEquals(heldOn, head))
+            {
+                if (held)
+                {
+                    heldOn = head;
+                    heldSince = Time.unscaledTime;
+                }
+                return;
+            }
+            if (Time.unscaledTime - heldSince < HeldSeconds)
+                return;
+            heldOn = null;
+            var engineer = session.Engineer;
+            var again = false;
+            if (pullStarts.TryGetValue(head, out var target) && !heldBefore.Add(target))
+            {
+                unreachable[target] = session.HasState ? session.State.Length : 0;
+                again = true;
+            }
+            var dropped = DropPulls(engineer);
+            Main.Log($"jobs: {session.Name}: held by cars ahead on the way to {head.Label} for {HeldSeconds:F0} s; "
+                + $"the rest of this trip's pulls ({dropped} couplings) dropped{(again ? ", that end barred (held there before)" : "")}, the next trip planned from what stands now");
+            engineer.Note = $"held by cars not in its plan on the way to {head.Label}; planning again";
+        }
+
+        /// <summary>Takes the run's pulls of this trip out of the engineer's queue; how many.</summary>
+        private int DropPulls(Engineer engineer)
+        {
+            var dropped = 0;
+            for (var i = engineer.Queue.Count - 1; i >= 0; i--)
+            {
+                if (pullOrders.Contains(engineer.Queue[i]))
+                {
+                    engineer.RemoveAt(i);
+                    dropped++;
+                }
+            }
+            return dropped;
         }
 
         /// <summary>
@@ -827,6 +964,35 @@ namespace AIEngineer.Game
             var machine = live.Where(j => j.Warehouse != null).ToList();
             if (machine.Count > 0)
             {
+                foreach (var j in machine)
+                {
+                    if (Main.Settings.WorkWarehouses && PersistentJobs.Present)
+                    {
+                        // A suspension may already have started before the job changed hands.
+                        // Reacquire restored cars before the next suspension sweep.
+                        KeepJobCars(j.Job);
+                        var registry = DV.Utils.SingletonBehaviour<TrainCarRegistry>.Instance;
+                        foreach (var task in j.MachineTasks)
+                        {
+                            var yard = task.warehouseMachine?.WarehouseTrack?.ID?.yardId;
+                            if (registry == null || !task.cars.Exists(c => !registry.logicCarToTrainCar.TryGetValue(c, out var car) || car == null)
+                                || !PersistentJobs.Suspended(yard))
+                                continue;
+                            if (!PersistentJobs.Busy && Time.unscaledTime >= nextWarehouseResume)
+                            {
+                                nextWarehouseResume = Time.unscaledTime + 5;
+                                PersistentJobs.Resume(yard);
+                            }
+                            Status = $"Waiting for Persistent Jobs to restore {j.Id} at {yard}";
+                            return;
+                        }
+                    }
+                    var progress = Jobs.WorkMachine(j);
+                    if (progress == null)
+                        continue;
+                    Status = progress;
+                    return;
+                }
                 Status = "Waiting for the warehouse machine: " + string.Join("; ", machine.Select(j => $"{j.Id} on {j.Warehouse}"));
                 foreach (var j in machine)
                 {
@@ -911,8 +1077,13 @@ namespace AIEngineer.Game
                     // Into a stub loco first, the cars cut off would shut the loco in behind them.
                     ArrivalRequired = IsStub(track),
                     Label = label,
-                    GoalsFor = train => SpotGoals(session, track, length, train.Owner, label),
                     DoneNote = done,
+                };
+                waypoint.GoalsFor = train =>
+                {
+                    var goals = SpotGoals(session, track, length, train.Owner, label);
+                    waypoint.Arrival = join ? OrderGoals.SetOutArrival(world.Graph, track, train.Length, standing.Count) : Arrival.CarsFirst;
+                    return goals;
                 };
                 Queue(engineer, waypoint);
                 setOuts++;

@@ -237,6 +237,18 @@ namespace AIEngineer.Diagnostics
                 yield return ClearSpawned(spawned);
                 yield break;
             }
+            // #335: the second cut is chained together with its air hoses apart.
+            var joint = two[0].frontCoupler.coupledTo?.train == two[1] ? two[0].frontCoupler : two[0].rearCoupler;
+            var mate = joint.coupledTo;
+            if (mate == null || mate.train != two[1])
+            {
+                Fail(name, "second cut wasn't mechanically coupled");
+                yield return ClearSpawned(spawned);
+                yield break;
+            }
+            joint.IsCockOpen = mate.IsCockOpen = false;
+            if (joint.hoseAndCock.IsHoseConnected)
+                joint.DisconnectAirHose(playAudio: false);
             // As the tablet gives it: the end by the default, back first.
             var pickup = Dispatch.PickUp(s, world, cutTwo, queue: false);
             var last = s.Loco.transform.position;
@@ -257,6 +269,9 @@ namespace AIEngineer.Diagnostics
             var loco = s.Loco;
             var toLoco = Theirs(loco.frontCoupler.coupledTo?.train) || Theirs(loco.rearCoupler.coupledTo?.train);
             var toCar = Theirs(one[0].frontCoupler.coupledTo?.train) || Theirs(one[0].rearCoupler.coupledTo?.train);
+            Check("couplecars: air through the picked-up cut", joint.coupledTo == mate
+                && joint.hoseAndCock.connectedTo == mate.hoseAndCock && joint.hoseAndCock.IsFullyConnected,
+                "the second cut started with a disconnected hose and both angle cocks shut");
             Check(name, toCar && !toLoco && travelled < 1500,
                 $"the cut coupled to {(toCar ? "the car" : toLoco ? "the LOCO" : "nothing")} after {travelled:F0} m, {elapsed:F0} s, " +
                 $"{reversals} reversal{(reversals == 1 ? "" : "s")} planned; arrival {(pickup.ArrivalMet ? "met" : "not met")}; logged '{s.LastLogged}'; status '{s.Engineer.Status}'");

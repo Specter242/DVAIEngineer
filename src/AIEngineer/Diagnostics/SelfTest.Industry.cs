@@ -101,7 +101,10 @@ namespace AIEngineer.Diagnostics
             }
             if (station == null)
             {
-                Line("SKIP industry: no station within six yards with seven free tracks of 70 m in reach");
+                if (only != null && only.Contains("warehouse"))
+                    Fail("warehouse", "no station with seven free tracks in reach");
+                else
+                    Line("SKIP industry: no station within six yards with seven free tracks of 70 m in reach");
                 yield break;
             }
 
@@ -132,6 +135,86 @@ namespace AIEngineer.Diagnostics
             var total = rng.Next(10, 31);
             Line($"industry: seed {seed}; at {station.stationInfo.YardID}, {total} cuts on {free.Count} free tracks ({string.Join(", ", free.Select(t => $"{t.Part} {t.Length:F0} m{(t.DeadEnd ? " stub" : "")}"))})" +
                  (machine != null ? $"; warehouse machine on {Name(world, warehouseTrack)} loads {cargo} into {loadable.id}" : "; no warehouse machine: no shunting load"));
+
+            if (only != null && only.Contains("warehouse"))
+            {
+                const string name = "warehouse: auto-load assigned cars only when enabled";
+                if (machine == null)
+                {
+                    Fail(name, "no suitable machine");
+                    yield break;
+                }
+                var track = free.Find(t => t.Track == warehouseTrack);
+                var cars = CarSpawner.Instance.SpawnCarTypesOnTrack(new List<TrainCarLivery> { loadable, loadable, loadable },
+                    new List<bool> { false, false, false }, machine.warehouseTrack, true, true);
+                yield return new WaitForSeconds(5);
+                if (cars == null || cars.Count != 3)
+                {
+                    Fail(name, "could not place the three test cars");
+                    yield break;
+                }
+                var pair = cars.Take(2).ToList();
+                var other = cars.Last();
+                var ids = cars.Select(c => c.logicCar.carGuid).ToArray();
+                var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
+                TrainCar Live(int index) => registry.GetTrainCarByCarGuid(ids[index]);
+                bool Full(int index) => Live(index)?.logicCar?.LoadedCargoAmount > 0;
+                bool EmptyCar(int index) => Live(index)?.logicCar?.LoadedCargoAmount == 0;
+                var job = MakeShuntingLoad(world, station, machine, new[] { (track, pair) }, cargo, free.First(t => t != track));
+                var unload = MakeWarehouseUnload(world, station, machine, other, cargo, free.Where(t => t != track).Skip(1).First());
+                yield return new WaitForSeconds(3);
+                // #343: with Persistent Jobs, the three cars suspended and brought back first. Its pooled
+                // shell of the loaded car is empty; the unloading task mustn't take that for unloaded.
+                var runSuspend = Type.GetType("PersistentJobsMod.Optimization.FarCarOpt, PersistentJobsMod", false)?.GetMethod("RunSuspendCars");
+                if (runSuspend != null)
+                {
+                    const string held = "warehouse: an unloading job's suspended car isn't counted as unloaded";
+                    for (var i = 0; i < 60 && Enumerable.Range(0, 3).Any(k => Live(k) != null); i++)
+                    {
+                        if (i % 10 == 0)
+                            runSuspend.Invoke(null, new object[] { true, new List<StationController> { station }, null });
+                        yield return new WaitForSeconds(1);
+                    }
+                    var suspended = Enumerable.Range(0, 3).Count(k => Live(k) == null);
+                    yield return new WaitForSeconds(3);
+                    var unloadTask = unload.tasks.FirstOrDefault();
+                    Check(held, suspended == 3 && unloadTask != null && unloadTask.state != TaskState.Done,
+                        $"{suspended} of 3 suspended; {unload.ID}'s first task {unloadTask?.state}");
+                    yield return BringBackSuspended(station);
+                    Check("warehouse: the three cars brought back, the loaded one still loaded",
+                        Enumerable.Range(0, 3).All(k => Live(k) != null) && Full(2) && EmptyCar(0) && EmptyCar(1),
+                        $"back {Enumerable.Range(0, 3).Count(k => Live(k) != null)} of 3; loaded {Full(2)}, the pair empty {EmptyCar(0) && EmptyCar(1)}");
+                }
+                var old = Main.Settings.WorkWarehouses;
+                try
+                {
+                    Main.Settings.WorkWarehouses = false;
+                    var view = Jobs.Read(world, job);
+                    var warehouseRun = JobRun.Start(s, world, new List<JobView> { view }, false, Arrival.Any, out var warehouseProblems);
+                    yield return new WaitForSeconds(4);
+                    var untouched = view.MachineTasks.Count > 0 && view.MachineTasks.All(task => task.cars.All(c => c.LoadedCargoAmount == 0));
+                    Main.Settings.WorkWarehouses = true;
+                    for (int i = 0; i < 35 && !(Full(0) && Full(1)); i++)
+                        yield return new WaitForSeconds(1);
+                    Check(name, view.Warehouse != null && warehouseRun != null && untouched && Full(0) && Full(1) && Full(2),
+                        $"{job.ID} at {view.Warehouse}, manual untouched {untouched}, {warehouseRun?.Status}, {string.Join(", ", warehouseProblems)}");
+                    s.Stop(true);
+                    var next = Jobs.Read(world, unload);
+                    var second = JobRun.Start(s, world, new List<JobView> { next }, false, Arrival.Any, out var errors);
+                    for (int i = 0; i < 35 && !EmptyCar(2); i++)
+                        yield return new WaitForSeconds(1);
+                    Check("warehouse: unload the second job after handoff", second != null && next.Warehouse != null &&
+                        EmptyCar(2) && Full(0) && Full(1),
+                        $"{unload.ID} at {next.Warehouse}, {second?.Status}, {string.Join(", ", errors)}");
+                }
+                finally
+                {
+                    Main.Settings.WorkWarehouses = old;
+                    s.Stop(true);
+                }
+                yield return ClearCars(s, ids.Select(registry.GetTrainCarByCarGuid));
+                yield break;
+            }
 
             // Roles: the loading track, the destinations, the sources, the start cut's track; the rest fill.
             var pool = free.Where(t => t.Track != warehouseTrack).OrderBy(_ => rng.Next()).Select(t => new Siding { Track = t }).ToList();
@@ -315,7 +398,7 @@ namespace AIEngineer.Diagnostics
                 yield break;
             }
 
-            // Worked through: the test is the player at the warehouse machine.
+            // Worked through: simulate the player only when automatic warehouse work is off.
             var elapsed = 0f;
             var mixed = false;
             var loaded = 0;
@@ -327,7 +410,7 @@ namespace AIEngineer.Diagnostics
                 var train = s.Loco.trainset?.cars;
                 if (train != null && train.Exists(c => startSet.Contains(c)) && train.Exists(c => c != s.Loco && !startSet.Contains(c)))
                     mixed = true;
-                if (jobL != null)
+                if (jobL != null && !Main.Settings.WorkWarehouses)
                     loaded += LoadAtMachine(jobL, machine);
                 if ((int)elapsed % 10 == 0)
                     Trace(s, "industry", elapsed);
@@ -435,6 +518,27 @@ namespace AIEngineer.Diagnostics
                     into.Add(task);
                     return;
             }
+        }
+
+        private static Job MakeWarehouseUnload(World world, StationController station, WarehouseMachineController machine,
+            TrainCar car, CargoType cargo, NamedTrack to)
+        {
+            var cars = new List<Car> { car.logicCar };
+            var go = new GameObject("ChainJob[ShuntingUnload]: warehouse test");
+            go.transform.SetParent(station.transform);
+            var chain = new JobChainController(go) { carsForJobChain = cars };
+            var definition = go.AddComponent<StaticShuntingUnloadJobDefinition>();
+            definition.PopulateBaseJobDefinition(station.logicStation, 7200f, 100f,
+                new StationsChainData(station.stationInfo.YardID, station.stationInfo.YardID), JobLicenses.Basic);
+            definition.startingTrack = machine.warehouseMachine.WarehouseTrack;
+            definition.unloadMachine = machine.warehouseMachine;
+            definition.unloadData = new List<CarsPerCargoType> { new CarsPerCargoType(cargo, cars, car.logicCar.capacity) };
+            definition.carsPerDestinationTrack = new List<CarsPerTrack> { new CarsPerTrack(world.Network.Tracks[to.Track].LogicTrack(), cars) };
+            definition.forceCorrectCargoStateOnCars = true;
+            chain.AddJobDefinitionToChain(definition);
+            chain.FinalizeSetupAndGenerateFirstJob();
+            SingletonBehaviour<JobsManager>.Instance.TakeJob(definition.job);
+            return definition.job;
         }
 
         /// <summary>A shunting load at the station, taken: cars from each storage track to the machine's track, loaded, then to <paramref name="to"/>.</summary>

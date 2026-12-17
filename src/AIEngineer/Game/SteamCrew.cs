@@ -31,6 +31,11 @@ namespace AIEngineer.Game
         private static readonly MethodInfo ApiSetCall = Entry(ApiType, "SetCall", typeof(bool), typeof(string));
         // Optional (1.24.0): his call, so the one he had before is put back.
         private static readonly MethodInfo ApiCallOf = Entry(ApiType, "CallOf", typeof(string));
+        // Optional (#333): with Realistic Coal Fireboxes off an engine keeps Realistic Firing's injector but
+        // has no fireman; it is worked through these, as one lever can't (on a two-valve injector it is the
+        // water valve alone, and never feeds).
+        private static readonly MethodInfo ApiHasInjectorOnly = Entry(ApiType, "HasInjectorOnly", typeof(bool));
+        private static readonly MethodInfo ApiWorkInjector = Entry(ApiType, "WorkInjector", typeof(bool), typeof(float));
         private static readonly Type Api = Bindable(ApiType);
         private static readonly bool RealisticFiringPresent = AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == "RealisticFiring");
         // Its readings (1.24.2), for whether its fire is lit. Optional.
@@ -69,6 +74,34 @@ namespace AIEngineer.Game
         internal static bool ApiBound => Api != null;
 
         internal static bool CallReadable => Api != null && ApiCallOf != null;
+
+        /// <summary>Whether Realistic Firing's injector can be worked where it has no fireman (for the log and the adapter check).</summary>
+        internal static bool InjectorWorkable => Api != null && ApiHasInjectorOnly != null && ApiWorkInjector != null;
+
+        // Injectors of locos let go of while Realistic Firing worked them for the engineer, still being shut:
+        // its hand moves at a pace, a step each call. Stepped by the host a few times a second until done.
+        private static readonly List<(TrainCar Loco, float Until)> Shutting = new List<(TrainCar, float)>();
+        private static float nextShutStep;
+        private const float ShutSeconds = 6f;
+        private const float ShutStepSeconds = 0.2f;
+
+        /// <summary>
+        /// Steps the injectors still being shut after the engineer let go
+        /// (<see cref="Release"/>): stop each, a step at a time, for a few
+        /// seconds. Nothing to do, nothing done.
+        /// </summary>
+        internal static void StepShutting(float now)
+        {
+            if (Shutting.Count == 0 || now < nextShutStep)
+                return;
+            nextShutStep = now + ShutStepSeconds;
+            for (var i = Shutting.Count - 1; i >= 0; i--)
+            {
+                var (loco, until) = Shutting[i];
+                if (loco == null || now > until || !Invoke<bool>(ApiWorkInjector, loco, 0f))
+                    Shutting.RemoveAt(i);
+            }
+        }
         private static readonly FieldInfo SafetyValveField = AccessTools.Field(typeof(Boiler), "safetyValveOpeningPressure");
         private static readonly FieldInfo CrownSheetField = AccessTools.Field(typeof(Boiler), "crownSheetNormalizedWaterLevel");
         private static readonly AccessTools.FieldRef<PortReference, Port> ReferencedPort = AccessTools.FieldRefAccess<PortReference, Port>("port");
@@ -129,6 +162,11 @@ namespace AIEngineer.Game
         private string callBefore;
         private string callSet;
         private float nextLook, nextShovel, cocksUntil;
+        // Realistic Firing's injector, worked through it with no fireman of its own (#333): whether the
+        // engine has one, as of the last look, and whether the engineer wants it feeding.
+        private bool injectorOnly;
+        private bool injectorWanted;
+        private readonly object[] injectorFeed, injectorStop;
         private bool cocksOpen;
 
         private SteamCrew(TrainCar loco, Boiler boiler, Firebox firebox, SimulationFlow flow)
@@ -136,6 +174,9 @@ namespace AIEngineer.Game
             this.loco = loco;
             this.boiler = boiler;
             this.firebox = firebox;
+            // Each tick's call to Realistic Firing's injector, built once.
+            injectorFeed = new object[] { loco, 1f };
+            injectorStop = new object[] { loco, 0f };
             safetyValve = SafetyValveField != null ? (float)SafetyValveField.GetValue(boiler) : 14f;
             crownSheet = CrownSheetField != null ? (float)CrownSheetField.GetValue(boiler) : 0f;
             var engine = flow.OrderedSimComps.OfType<ReciprocatingSteamEngine>().FirstOrDefault();
@@ -325,6 +366,8 @@ namespace AIEngineer.Game
                 SyncFiremanMode(road);
             if (damper != null && FiresItself)
                 damper.ExternalValueUpdate(1f);
+            injectorWanted = false;
+            injectorOnly = FiresItself && InjectorWorkable && Invoke<bool>(ApiHasInjectorOnly, loco);
         }
 
         private void SyncFiremanMode(bool road)
@@ -380,7 +423,10 @@ namespace AIEngineer.Game
                 }
                 else if (FiresItself)
                 {
-                    injector?.ExternalValueUpdate(0f);
+                    if (injectorOnly)
+                        ShutAfterRelease(Time.time);
+                    else
+                        injector?.ExternalValueUpdate(0f);
                     blower?.ExternalValueUpdate(0f);
                 }
             }
@@ -402,7 +448,12 @@ namespace AIEngineer.Game
             if (!engaged)
                 Engage(road);
             Cocks(now, regulator, standing, speed);
-            if (PlayerFires || now < nextLook)
+            if (PlayerFires)
+                return;
+            // Realistic Firing's injector is worked a step every tick, toward what the last look wanted.
+            if (injectorOnly && !Invoke<bool>(ApiWorkInjector, injectorWanted ? injectorFeed : injectorStop))
+                injectorOnly = false;
+            if (now < nextLook)
                 return;
             nextLook = now + LookSeconds;
             if (Realistic)
@@ -444,7 +495,16 @@ namespace AIEngineer.Game
             }
             // Water: in the glass, topped up harder when the valve lifts (it cools the boiler).
             var water = boiler.waterLevelReadOut.Value;
-            if (injector != null)
+            injectorOnly = InjectorWorkable && Invoke<bool>(ApiHasInjectorOnly, loco);
+            if (injectorOnly)
+            {
+                // Through Realistic Firing (stepped in Tick): the same levels, by whether it should feed.
+                if (water < 0.7f || (lifting && water < 0.9f))
+                    injectorWanted = true;
+                else if (water > 0.85f)
+                    injectorWanted = false;
+            }
+            else if (injector != null)
             {
                 var on = injector.Value > 0.5f;
                 if (water < 0.7f || (lifting && water < 0.9f))
@@ -522,6 +582,22 @@ namespace AIEngineer.Game
             if (cab != null && cab.TryGetControl(InteriorControlsManager.ControlType.CylCock, out var lever)
                 && lever.controlImplBase != null && Math.Abs(lever.controlImplBase.Value - value) > 0.01f)
                 lever.controlImplBase.SetValue(value);
+        }
+
+        /// <summary>Let go of with Realistic Firing working its injector: shut it, a step at a time, from the host.</summary>
+        private void ShutAfterRelease(float now)
+        {
+            injectorWanted = false;
+            injectorOnly = false;
+            for (var i = 0; i < Shutting.Count; i++)
+            {
+                if (Shutting[i].Loco == loco)
+                {
+                    Shutting[i] = (loco, now + ShutSeconds);
+                    return;
+                }
+            }
+            Shutting.Add((loco, now + ShutSeconds));
         }
 
         /// <summary>His call before the engineer's: as Realistic Firing said it was, or none if it can't say.</summary>

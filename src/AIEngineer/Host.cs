@@ -294,14 +294,17 @@ namespace AIEngineer
             return session;
         }
 
-        /// <summary>Whether any loco of the train has an engineer on it, a helper included.</summary>
+        // A whistle helper follows the player and owns no route or switches.
+        internal static bool OwnsRoute(EngineerMode mode) => mode != EngineerMode.Off && mode != EngineerMode.Helper;
+
+        /// <summary>Whether a driving engineer on this train precludes a conductor.</summary>
         public static bool EngineerOn(Trainset set)
         {
             if (set == null)
                 return false;
             foreach (var s in sessions)
             {
-                if (s.Loco != null && s.Loco.trainset == set && s.Engineer.Mode != EngineerMode.Off)
+                if (s.Loco != null && s.Loco.trainset == set && OwnsRoute(s.Engineer.Mode))
                     return true;
             }
             return false;
@@ -365,7 +368,7 @@ namespace AIEngineer
                     Main.Log($"host running (mod folder {Main.Mod.Path})");
 #endif
                 }
-                if (Main.Settings.TabletKey.Down())
+                if (Main.Settings.TabletKey.Down() && Time.timeScale > 0)
                     Main.Notify(Held.EngineerTablet.Requested());
 #if !PUBLIC_RELEASE
                 Diagnostics.SelfTest.TickMenu();
@@ -378,6 +381,8 @@ namespace AIEngineer
                 if (drawer != null && drawer.enabled != drawing)
                     drawer.enabled = drawing;
 #endif
+                // Realistic Firing injectors of locos let go of, still being shut (a count check when none).
+                SteamCrew.StepShutting(Time.time);
                 if (sessions.Count == 0)
                     return;
                 Run(Time.time);

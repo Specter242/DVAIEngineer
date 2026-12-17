@@ -90,6 +90,19 @@ namespace AIEngineer.Core.Routing
 
         public IReadOnlyList<RoutePiece> Pieces => pieces;
 
+        public bool StillConnected(TrackGraph graph)
+        {
+            for (var i = 1; i < Pieces.Count; i++)
+            {
+                var from = Pieces[i - 1];
+                var to = Pieces[i];
+                if (from.Track != to.Track && (!graph.TryFindLink(from.Track, from.Direction.ExitEnd(), to.Track, out var link)
+                    || link.End.DirectionInto() != to.Direction))
+                    return false;
+            }
+            return true;
+        }
+
         public IReadOnlyList<SwitchSetting> Switches => switches;
 
         public double Length { get; }
@@ -191,6 +204,15 @@ namespace AIEngineer.Core.Routing
         }
 
         public IReadOnlyList<RouteLeg> Legs { get; }
+
+        // A bridge may have turned since this route was planned.
+        public bool StillConnected(TrackGraph graph, int firstLeg)
+        {
+            for (var i = firstLeg; i < Legs.Count; i++)
+                if (!Legs[i].StillConnected(graph))
+                    return false;
+            return true;
+        }
 
         /// <summary>The total distance the leading ends travel, in meters.</summary>
         public double Length { get; }

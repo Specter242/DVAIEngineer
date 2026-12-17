@@ -58,7 +58,9 @@ public class RealNetworkTests
             var track = b.AddTrack(t.GetProperty("len").GetDouble(), new MapPoint(s[0].GetDouble(), s[1].GetDouble()), new MapPoint(e[0].GetDouble(), e[1].GetDouble()));
             var name = t.GetProperty("name").GetString() ?? "";
             names.Add(name);
-            if (AIEngineer.Core.Booklet.YardTrackName.TryReadStation(name, out var yard, out var siding))
+            var role = LinePreference.RoleOf(name);
+            b.SetLine(track, role, t.TryGetProperty("pts", out var pts) ? pts.EnumerateArray().Select(x => new MapPoint(x[0].GetDouble(), x[1].GetDouble())).ToArray() : null);
+            if (role == LineRole.None && AIEngineer.Core.Booklet.YardTrackName.TryReadStation(name, out var yard, out var siding))
             {
                 if (!yards.TryGetValue(yard!, out var number))
                     yards[yard!] = number = yards.Count;
@@ -164,7 +166,7 @@ public class RealNetworkTests
     /// Through traffic on the real map: routes between main-line tracks,
     /// found with and without <see cref="Router.SidingPenalty"/>. The
     /// penalty keeps them off the car tracks of yards they pass, at no more
-    /// than a kilometer's extra running each.
+    /// than the penalty's extra running each.
     /// </summary>
     [MapExportFact]
     public void ThroughRoutesKeepOffTheCarTracksOfYardsTheyPass()
@@ -255,6 +257,8 @@ public class RealNetworkTests
                 ShovingEnd = shoving,
                 DivergingPenalty = 0,
                 SidingPenalty = 0,
+                PassingSidingPenalty = 0,
+                WrongHandPenalty = 0,
             };
             var route = router.Find(request);
             if (route == null)

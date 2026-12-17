@@ -29,7 +29,8 @@ train, and carries on by itself once you've put that right.
 - **The engineer's tablet.** A tablet you hold, or fit to a large gadget
   mount in a cab, like Realistic Firing's firing tablet. You get one in
   your starting kit (once per save), it is sold beside the clinometer, and
-  **F9** puts one in front of you if you have none. Hold it and press its
+  **F9** equips it from your inventory on desktop or puts one in front
+  of you if you have none. Hold it and press its
   screen (mouse mode while held on desktop; your hand in VR). Three pages
   behind its tab bar, and a plate for each of your engineers beside the
   tabs: press one to give it orders.
@@ -66,10 +67,11 @@ train, and carries on by itself once you've put that right.
     first, as far in as the track goes, hand brakes on, coupled to the
     job's cars already there. If cars by the entry leave no room, it
     couples to them (and the next cut, if need be) and shoves them further
-    in. A shunting job it works step by step: it brings the cars to the
-    warehouse machine's track and waits there while you work the machine,
-    then takes them on. Turn the booklets in after. Jobs added to the
-    queue while it works others wait until those are done.
+    in. On shunting jobs, the crew stops on the warehouse track, loads or
+    unloads its assigned cars one at a time, then takes them on. To work
+    the machine yourself, turn off **Work warehouse machines for assigned
+    jobs** in AI Engineer settings. The crew will wait for you. Turn in the booklets
+    afterward. Queued jobs wait until the current jobs are done.
   - **Sorting a yard:** on the map, a yard with two or more freight tracks
     (an Interchange Yard, or a station's freight yard) has **Sort** for it,
     on its page or on a track or cut in it. It shows the plan track by
@@ -135,7 +137,14 @@ train, and carries on by itself once you've put that right.
 - **Leave N:** stops at the waypoint and cuts off the N cars at the end of
   the train away from the loco, setting their hand brakes.
 
-It keeps to the posted speed limits (and a cap on yard tracks), never
+Its routes keep to the main line rather than passing sidings and yards the
+train only passes, keep right on double track, and take a longer, easier way
+round a climb too steep for a heavy train. A route crosses a turntable only
+when its bridge already lines up at both ends; you turn it. When two AI
+trains meet head-on, the shorter one steps aside and the other waits.
+
+It keeps to the posted speed limits (a custom map's own track speeds
+included, and a cap on yard tracks), never
 throws a switch with a car on it, never plans a way through standing cars
 or past cars left too near a switch (about 35 m from the points), and backs
 a train through a switchback when that's the way in. It opens the throttle
@@ -198,8 +207,9 @@ when it is installed:
 - **Braking:** how hard it plans to brake with cars, running light, and
   with cars on Realistic Brakes.
 - **Display:** notifications.
-- **Keys:** the engineer's tablet key (F9; not shown with the Comms
-  Tablet, whose Engineers app takes the tablet's place).
+- **Keys:** change **Tablet shortcut** (default F9) to equip the tablet
+  you carry on desktop. With the Comms Tablet, select **Engineers** on
+  its home screen after equipping it.
 
 An engineer takes the speeds, gap, and braking when it is put on a loco.
 Hover a setting's ? in the mod manager's window for more.

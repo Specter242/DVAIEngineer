@@ -40,6 +40,9 @@ namespace AIEngineer.Core.Driving
 
         public OccupancyIndex Occupancy { get; }
 
+        /// <summary>None: a plan drives nothing.</summary>
+        public MeetBoard Meets => null;
+
         public int SelectedBranch(int junction) => selected[junction];
 
         public bool CanThrow(int junction, int owner) => interlocking.CanThrow(junction, owner, now);

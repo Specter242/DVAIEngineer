@@ -37,6 +37,8 @@ namespace AIEngineer.Game
 
         /// <summary>When its step is the warehouse machine's: the track its cars are loaded or unloaded on ("FF-B1L"); else null.</summary>
         public string Warehouse;
+        public readonly List<WarehouseTask> MachineTasks = new List<WarehouseTask>();
+        public bool CanAssign => Blocked == null || Warehouse != null;
 
         /// <summary>Every move of its step is made, and the game hasn't yet counted it done.</summary>
         public bool Settling;
@@ -108,6 +110,8 @@ namespace AIEngineer.Game
             {
                 if (task.InstanceTaskType == TaskType.Warehouse)
                 {
+                    if (task is WarehouseTask work)
+                        view.MachineTasks.Add(work);
                     var machine = task.GetTaskData();
                     var loading = machine.warehouseTaskType == WarehouseTaskType.Loading;
                     view.Warehouse = Name(machine.destinationTrack);
@@ -157,6 +161,38 @@ namespace AIEngineer.Game
                 view.Settling = true;
             }
             return view;
+        }
+
+        // ActivateExternally would also service other jobs and special deliveries on the track.
+        // Use the same per-car operation as the controller, restricted to this job's ready tasks.
+        internal static string WorkMachine(JobView view)
+        {
+            if (!Main.Settings.WorkWarehouses || view.Job.State != JobState.InProgress)
+                return null;
+            var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
+            if (registry == null)
+                return null;
+            foreach (var task in view.MachineTasks)
+            {
+                var machine = task.warehouseMachine;
+                if (!task.readyForMachine || task.state == TaskState.Done || machine == null)
+                    continue;
+                var controller = WarehouseMachineController.allControllers.Find(c => c != null && c.warehouseMachine == machine);
+                if (controller == null || controller.LoadOrUnloadOngoing)
+                    continue;
+                if (!task.cars.TrueForAll(c => c.CurrentTrack == machine.WarehouseTrack &&
+                    registry.logicCarToTrainCar.TryGetValue(c, out var car) && car != null &&
+                    !car.derailed && car.GetAbsSpeed() < 0.1f))
+                    continue;
+                var ready = machine.GetCurrentLoadUnloadData(task.warehouseTaskType);
+                if (!ready.Exists(row => row.id == view.Id && row.tasksAvailableToProcess?.Contains(task) == true))
+                    continue;
+                var load = task.warehouseTaskType == WarehouseTaskType.Loading;
+                var moved = load ? machine.LoadOneCarOfTask(task) : machine.UnloadOneCarOfTask(task);
+                if (moved != null)
+                    return $"{(load ? "Loading" : "Unloading")} {moved.ID} on {view.Warehouse} for {view.Id}";
+            }
+            return null;
         }
 
         /// <summary>The tasks being worked now: a sequence's first not done, every one of a parallel's, the leaves themselves.</summary>

@@ -57,8 +57,10 @@ namespace AIEngineer.Core.Driving
         /// <param name="avoidOccupied">Whether to cost occupied tracks, to look for a way round them.</param>
         /// <param name="firstLeader">The end that must lead the first leg; null for either.</param>
         /// <param name="allowSwitch">A further say on which branch of a switch a route may use; null for none.</param>
+        /// <param name="maxSpeed">Order speed cap in m/s before drivetrain and track limits.</param>
         public static RoutePlan Plan(Waypoint wp, TrainState train, IEngineerWorld world, ConsistEnd? lastLeader,
-            bool avoidOccupied = false, ConsistEnd? firstLeader = null, Func<int, int, bool> allowSwitch = null)
+            bool avoidOccupied = false, ConsistEnd? firstLeader = null, Func<int, int, bool> allowSwitch = null,
+            double maxSpeed = 50 / 3.6)
         {
             var plan = new RoutePlan();
             var owner = train.Owner;
@@ -75,6 +77,8 @@ namespace AIEngineer.Core.Driving
                     EndB = train.EndB,
                     OutwardB = train.OutwardB,
                     TrainLength = train.Length,
+                    Climb = new ClimbCost(train.TrainMass, train.GripForce, train.WheelPower,
+                        train.DrivetrainMaxSpeed > 0 ? Math.Min(maxSpeed, train.DrivetrainMaxSpeed) : maxSpeed),
                     Goal = goal.Position,
                     GoalDirection = goal.Arrive,
                     FirstLeader = firstLeader,

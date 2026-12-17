@@ -466,14 +466,14 @@ namespace AIEngineer.UI.Tablet
                 foreach (var v in chosenViews)
                 {
                     Label(new Rect(planR.x + 14, y, planR.width - 28, 36), $"<b>{v.Id}</b>  {Tint(v.Kind, Soft)}", Text);
-                    Label(new Rect(planR.x + 34, y + 34, planR.width - 48, 34), v.Blocked != null ? Tint($"Can't now: {v.Blocked}", Alarm) : v.Summary, SoftText);
+                    Label(new Rect(planR.x + 34, y + 34, planR.width - 48, 34), v.Warehouse != null ? "Warehouse · " + v.Warehouse : !v.CanAssign ? Tint($"Can't now: {v.Blocked}", Alarm) : v.Summary, SoftText);
                     y += 76;
                     if (y > planR.yMax - 76)
                         break;
                 }
             }
             var foot = Top + PageH - 80;
-            var n = chosenViews.Count(v => v.Blocked == null);
+            var n = chosenViews.Count(v => v.CanAssign);
             Label(new Rect(16, foot, W - 24 - 500, 80), n > 0 ? $"{n} job{(n == 1 ? "" : "s")} ticked" : "Nothing ticked", SoftText);
             var activeSession = chosen != null ? Host.SessionFor(chosen, false) : null;
             var can = n > 0 && chosen != null;
@@ -486,7 +486,7 @@ namespace AIEngineer.UI.Tablet
 
         private static void Hand(World world, List<JobView> chosen, bool queue)
         {
-            var jobs = chosen.Where(v => v.Blocked == null).Select(v => v.Job).ToList();
+            var jobs = chosen.Where(v => v.CanAssign).Select(v => v.Job).ToList();
             TabletMap.WorkJobs(world, jobs, queue);
             ticked.Clear();
             TabletUi.Go(TabletTab.Engineers);
@@ -509,7 +509,7 @@ namespace AIEngineer.UI.Tablet
             if (on)
                 Label(new Rect(r.x + 22, r.y + 20, 32, 32), Tint("✓", CheckMark), Centered(Text));
             Label(new Rect(r.x + 66, r.y + 4, r.width - 72, 34), $"<b>{v.Id}</b>  <size=23>{v.Kind}</size>", BillText);
-            Label(new Rect(r.x + 66, r.y + 36, r.width - 72, 32), v.Blocked != null ? Tint("Not now: " + v.Blocked, BillBlocked) : v.Summary, BillSmall);
+            Label(new Rect(r.x + 66, r.y + 36, r.width - 72, 32), v.Warehouse != null ? "Warehouse · " + v.Warehouse : !v.CanAssign ? Tint("Not now: " + v.Blocked, BillBlocked) : v.Summary, BillSmall);
             if (Button(r, "", Invisible))
             {
                 if (!ticked.Remove(v.Id))

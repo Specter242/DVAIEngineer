@@ -96,6 +96,15 @@ namespace AIEngineer.Core.Driving
         /// <summary>How far short of cars already standing on a track a set-out stops, m.</summary>
         public const double SpotGap = 8;
 
+        /// <summary>On a clear through track, the whole train can arrive in
+        /// either direction if both ends clear the switches. Otherwise shove.</summary>
+        public static Arrival SetOutArrival(TrackGraph graph, int track, double trainLength, int standingCars)
+        {
+            return standingCars == 0 && trainLength > 0 && graph.Length(track) >= trainLength + 2 * ClearOfEntry
+                && graph.Links(track, TrackEnd.Start).Length > 0 && graph.Links(track, TrackEnd.End).Length > 0
+                ? Arrival.Any : Arrival.CarsFirst;
+        }
+
         /// <summary>
         /// Goals that set <paramref name="cutLength"/> meters of cars, shoved
         /// in ahead of the loco, wholly onto a track around the cars already

@@ -39,6 +39,10 @@ namespace AIEngineer
             Tooltip = "Off: the engineer waits for you to start the loco yourself.")]
         public bool AutoStart = true;
 
+        [Draw("Work warehouse machines for assigned jobs",
+            Tooltip = "Load or unload stopped cars one at a time for jobs you handed to an engineer.\nOff leaves the machine to you.")]
+        public bool WorkWarehouses = true;
+
         [Draw("You fire new steam engineers",
             Tooltip = "New engineers on steam locos leave the fire and the water to you: the\nEngineers page's Fire button starts on You. Change it there for one engineer.")]
         public bool PlayerFiresNewEngineers;
@@ -73,10 +77,8 @@ namespace AIEngineer
 
         // F9: the game uses none; Snow Plows' fit key is also F9 (out of scope here). Ctrl+D
         // opened the dispatcher while crouch-walking right (Ctrl crouches, D strafes).
-        // Hidden while merged: the Comms Tablet's Engineers app takes the tablet's place.
         [Header("Keys")]
-        [Draw("Engineer's tablet", InvisibleOn = "#Merged|True",
-            Tooltip = "Gives you an engineer's tablet if you have none, or says where yours is.")]
+        [Draw("Tablet shortcut", Tooltip = "Equip the engineer's tablet or the Comms Tablet from your inventory (not in VR).")]
         public KeyBinding TabletKey = Bind(KeyCode.F9);
 
 #if !PUBLIC_RELEASE
@@ -136,27 +138,6 @@ namespace AIEngineer
         /// <summary>The developer rows: in this mod's own window, once its switch is on.</summary>
         public bool DeveloperShown => Main.InSettingsWindow && ShowDeveloper;
 #endif
-
-        /// <summary>
-        /// The Comms Tablet shows this mod's Engineers app, and the engineer's
-        /// own tablet is retired. Asked once a second at most: the settings
-        /// window reads it in every GUI pass while open.
-        /// </summary>
-        public bool Merged
-        {
-            get
-            {
-                if (Time.unscaledTime >= mergedAskAgain)
-                {
-                    merged = CommsTabletLink.Merged;
-                    mergedAskAgain = Time.unscaledTime + 1f;
-                }
-                return merged;
-            }
-        }
-
-        private static bool merged;
-        private static float mergedAskAgain = float.MinValue;
 
 #if !PUBLIC_RELEASE
         /// <summary>The whistle timings above, put in order.</summary>

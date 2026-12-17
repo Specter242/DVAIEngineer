@@ -53,6 +53,11 @@ namespace AIEngineer.Game
                 return "The world isn't ready yet";
             if (loco == null)
                 return "Get aboard your train first";
+            // Keep the conductor on the driving cab even when the player is
+            // visiting the helper. The helper session must tick its own controls.
+            var lead = Host.SessionFor(loco, false)?.Helper?.Lead;
+            if (lead != null && lead.trainset == loco.trainset)
+                loco = lead;
             if (Host.EngineerOn(loco.trainset))
                 return "Hand back the engineer on this train first";
             var session = Host.SessionFor(loco, true);

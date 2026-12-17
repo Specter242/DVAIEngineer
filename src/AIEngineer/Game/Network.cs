@@ -22,6 +22,58 @@ namespace AIEngineer.Game
         private readonly Dictionary<Junction, int> junctionIndex = new Dictionary<Junction, int>();
         private readonly Dictionary<long, List<int>> grid = new Dictionary<long, List<int>>();
 
+        private TrackGraph fixedGraph;
+        private readonly List<(TurntableRailTrack Table, int Index)> tables = new List<(TurntableRailTrack, int)>();
+        private readonly List<(int Bridge, int Front, TrackEnd Start, int Rear, TrackEnd End)> aligned =
+            new List<(int, int, TrackEnd, int, TrackEnd)>();
+
+        // Check both live joints. Rebuild only on a change, starting with every bridge isolated.
+        public void RefreshTurntables()
+        {
+            var count = 0;
+            var changed = false;
+            foreach (var (table, bridge) in tables)
+            {
+                if (table == null || table.currentYRotation != table.targetYRotation)
+                    continue;
+                var front = table.Track.inBranch;
+                var rear = table.Track.outBranch;
+                if (front?.track == null || rear?.track == null ||
+                    !TryGetTrack(front.track, out var a) || !TryGetTrack(rear.track, out var b))
+                    continue;
+                var next = (bridge, a, front.first ? TrackEnd.Start : TrackEnd.End, b, rear.first ? TrackEnd.Start : TrackEnd.End);
+                if (count == aligned.Count)
+                {
+                    aligned.Add(next);
+                    changed = true;
+                }
+                else if (!aligned[count].Equals(next))
+                {
+                    aligned[count] = next;
+                    changed = true;
+                }
+                count++;
+            }
+            if (!changed && count == aligned.Count)
+                return;
+            aligned.RemoveRange(count, aligned.Count - count);
+            var graph = fixedGraph;
+            foreach (var (bridge, a, start, b, end) in aligned)
+            {
+                graph = graph.WithAlignedBridge(bridge, a, start, b, end);
+                var line = Polylines[bridge];
+                var points = Tracks[bridge].GetKinkedPointSet().points;
+                for (var i = 0; i < line.Length; i++)
+                {
+                    var point = points[Math.Min(i * 10, points.Length - 1)].position;
+                    line[i] = new Vector2((float)point.x, (float)point.z);
+                    AddToGrid(line[i], bridge);
+                }
+            }
+            Graph = graph;
+            Router = new Router(graph);
+        }
+
         private Network() { }
 
         public TrackGraph Graph { get; private set; }
@@ -65,6 +117,9 @@ namespace AIEngineer.Game
             var points = new List<MapPoint>();
             var yardNumbers = new Dictionary<string, int>(StringComparer.Ordinal);
             var carTracks = 0;
+            var speeds = MapSpeeds.Find();
+            var posted = new List<SpeedLimitProfile>(tracks.Length);
+            var turns = new List<double>(tracks.Length);
 
             foreach (var track in tracks)
             {
@@ -98,13 +153,21 @@ namespace AIEngineer.Game
                         maxZ = Math.Max(maxZ, v.y);
                     }
                 }
-                var cap = IsYardTrack(track) ? yardCapKmh : CurveSpeed.StraightKmh;
+                var inYard = TryReadYard(track, out var yardId, out var siding);
+                // An added yard's car tracks may go by their job track IDs alone, without the game's "[Y]" names.
+                var cap = IsYardTrack(track) || (inYard && siding) ? yardCapKmh : CurveSpeed.StraightKmh;
                 var profile = CurveSpeed.Profile(offsets, points, cap);
                 var first = set.points[0].position;
                 var lastPoint = set.points[set.points.Length - 1].position;
-                var index = builder.AddTrack(set.span, new MapPoint(first.x, first.z), new MapPoint(lastPoint.x, lastPoint.z), profile);
+                var index = builder.AddTrack(set.span, new MapPoint(first.x, first.z), new MapPoint(lastPoint.x, lastPoint.z), profile, Grades(set));
                 network.trackIndex[track] = index;
-                if (TryReadYard(track, out var yardId, out var siding))
+                var role = LinePreference.RoleOf(track.name);
+                var course = new MapPoint[line.Count];
+                for (var i = 0; i < course.Length; i++)
+                    course[i] = new MapPoint(line[i].x, line[i].y);
+                builder.SetLine(index, role, course);
+                // Double Track's passing loops are named so the game takes every siding for one yard's: they're the line, not a yard.
+                if (role == LineRole.None && inYard)
                 {
                     if (!yardNumbers.TryGetValue(yardId, out var yardNumber))
                         yardNumbers[yardId] = yardNumber = yardNumbers.Count;
@@ -112,19 +175,23 @@ namespace AIEngineer.Game
                     if (siding)
                         carTracks++;
                 }
+                posted.Add(speeds.Of(track, set.span));
+                turns.Add(CurveSpeed.Turn(points));
                 usable.Add(track);
                 polylines.Add(line.ToArray());
                 polyOffsets.Add(lineOffsets.ToArray());
             }
 
-            // A turntable's bridge rejoins whichever tracks it is turned to, so
-            // the graph built now would go stale: bridges are left unjoined, as
-            // dead ends both ways, and the engineer doesn't route over them.
+            // The fixed graph excludes moving joints. RefreshTurntables adds live through paths.
             var bridges = new HashSet<RailTrack>();
             foreach (var turntable in UnityEngine.Object.FindObjectsOfType<TurntableRailTrack>())
             {
                 if (turntable != null && turntable.Track != null)
+                {
                     bridges.Add(turntable.Track);
+                    if (network.TryGetTrack(turntable.Track, out var index))
+                        network.tables.Add((turntable, index));
+                }
             }
 
             // Plain joints: each track end tied straight to another's.
@@ -169,7 +236,7 @@ namespace AIEngineer.Game
                 usableJunctions.Add(junction);
             }
 
-            network.Graph = builder.Build();
+            network.Graph = PostedSpeed.Apply(builder.Build(), posted, turns);
             network.Router = new Router(network.Graph);
             network.Tracks = usable.ToArray();
             network.TrackStations = new string[usable.Count];
@@ -185,9 +252,17 @@ namespace AIEngineer.Game
                 foreach (var v in network.Polylines[t])
                     network.AddToGrid(v, t);
             }
+            network.fixedGraph = network.Graph;
+            network.RefreshTurntables();
             network.Crossings = new CrossingIndex(network);
             network.Crossings.ScanLoadedScenes();
-            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables left out, {network.Crossings.CrossingCount} crossings indexed, {carTracks} car tracks in {yardNumbers.Count} yards, built in {watch.ElapsedMilliseconds} ms");
+            int passing = 0, doubled = 0;
+            for (var t = 0; t < network.Graph.TrackCount; t++)
+            {
+                passing += network.Graph.Preference.SidingShare(t) > 0 ? 1 : 0;
+                doubled += network.Graph.Preference.IsDouble(t) ? 1 : 0;
+            }
+            Main.Log($"Track network: {usable.Count} tracks, {usableJunctions.Count} switches, {bridges.Count} turntables tracked, {network.Crossings.CrossingCount} crossings indexed, {carTracks} car tracks in {yardNumbers.Count} yards, {passing} tracks of passing sidings, {doubled} of double track, {speeds}, built in {watch.ElapsedMilliseconds} ms");
             return network;
         }
 
@@ -216,6 +291,10 @@ namespace AIEngineer.Game
                 var pts = new Newtonsoft.Json.Linq.JArray();
                 foreach (var v in Polylines[t])
                     pts.Add(new Newtonsoft.Json.Linq.JArray(Math.Round(v.x, 2), Math.Round(v.y, 2)));
+                // [offset, km/h] for each limit the engineer keeps to.
+                var limits = new Newtonsoft.Json.Linq.JArray();
+                for (var k = 0; k < g.Limits(t).Count; k++)
+                    limits.Add(new Newtonsoft.Json.Linq.JArray(Math.Round(g.Limits(t).OffsetAt(k), 1), Math.Round(g.Limits(t).SpeedAt(k) * 3.6, 1)));
                 tracks.Add(new Newtonsoft.Json.Linq.JObject
                 {
                     ["name"] = Tracks[t].name,
@@ -223,6 +302,7 @@ namespace AIEngineer.Game
                     ["s"] = new Newtonsoft.Json.Linq.JArray(s.X, s.Z),
                     ["e"] = new Newtonsoft.Json.Linq.JArray(e.X, e.Z),
                     ["pts"] = pts,
+                    ["limits"] = limits,
                     ["in"] = Links(TrackEnd.Start),
                     ["out"] = Links(TrackEnd.End),
                 });
@@ -378,6 +458,22 @@ namespace AIEngineer.Game
         /// meters, by the polyline (then refined on the track's own point set).
         /// </summary>
         private readonly HashSet<int> nearestSeen = new HashSet<int>();
+
+        private static double[] Grades(EquiPointSet set)
+        {
+            // Keep crests and valleys inside long tracks without pricing every half-meter kink.
+            var grades = new double[(int)Math.Ceiling(set.span / 100)];
+            var width = set.span / grades.Length;
+            var previous = set.points[0].position.y;
+            for (var i = 0; i < grades.Length; i++)
+            {
+                var index = i == grades.Length - 1 ? set.points.Length - 1 : set.GetPointIndexForSpan((i + 1) * width);
+                var height = set.points[index].position.y;
+                grades[i] = (height - previous) / width;
+                previous = height;
+            }
+            return grades;
+        }
 
         public bool TryFindNearest(Vector2 mapPoint, float maxDistance, out TrackPosition position, out float distance)
         {

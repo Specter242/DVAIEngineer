@@ -113,6 +113,14 @@ namespace AIEngineer.Game
             yards.Clear();
         }
 
+        internal static bool Unrestored(TrainCar car)
+        {
+            if (car == null || !car.uniqueCar)
+                return false;
+            var restoration = DV.LocoRestoration.LocoRestorationController.GetForTrainCar(car);
+            return restoration != null && restoration.State < DV.LocoRestoration.LocoRestorationController.RestorationState.S9_LocoServiced;
+        }
+
         /// <summary>The player's own locos.</summary>
         public static List<TrainCar> Locos()
         {
@@ -122,7 +130,7 @@ namespace AIEngineer.Game
                 return list;
             foreach (var loco in spawner.AllLocos)
             {
-                if (loco != null && loco.uniqueCar)
+                if (loco != null && loco.uniqueCar && !Unrestored(loco))
                     list.Add(loco);
             }
             list.Sort((a, b) => string.CompareOrdinal(a.ID, b.ID));
