@@ -451,14 +451,18 @@ public class JobTests
         return (new FakeWorld(b.Build()), j);
     }
 
-    [Fact]
-    public void APickupKeepsOnlyTheJobsCars()
+    [Theory]
+    [InlineData(4, 2)]
+    [InlineData(6, 1)]
+    [InlineData(6, 2)]
+    [InlineData(6, 5)]
+    public void APickupKeepsOnlyTheRequestedCars(int available, int keep)
     {
         var (world, _) = Wye();
         var train = new NetworkTrain(world, new TrackPosition(0, 200), TrackDirection.Backward, 20) { CarCount = 1 };
         world.Occupancy.Add(2, new OccupiedSpan(300, 360, owner: 9));
         var engineer = new Engineer();
-        engineer.GoTo(new Waypoint(new TrackPosition(2, 280), WaypointAction.Couple) { KeepCars = 2, DoneNote = "picked up" });
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 280), WaypointAction.Couple) { KeepCars = keep, DoneNote = "picked up" });
         CutRequest? cut = null;
         string? note = null;
         Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0, onOutput: output =>
@@ -470,12 +474,11 @@ public class JobTests
             if (output.CoupleAt == ConsistEnd.A && train.CarCount == 1 && train.EndA.Track == 2 && 300 - train.EndA.Offset <= 1.5)
             {
                 world.Occupancy.Clear();
-                train.CoupleOn(ConsistEnd.A, 60, 4);
+                train.CoupleOn(ConsistEnd.A, 60, available);
             }
         });
         Assert.NotNull(cut);
-        // Four coupled, two kept: the two beyond them cut off again, hand brakes on.
-        Assert.Equal(2, cut!.Value.Cars);
+        Assert.Equal(available - keep, cut!.Value.Cars);
         Assert.True(cut.Value.SetHandbrakes);
         Assert.Equal("picked up", note);
     }
@@ -530,6 +533,31 @@ public class JobTests
             }
         });
         Assert.Equal(1, cut!.Value.Cars);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(5)]
+    public void SetOutSecuresOnlyTheRequestedCars(int count)
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 200), TrackDirection.Backward, 80) { CarCount = 7 };
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(train.EndA, WaypointAction.Uncouple) { Here = true, CarCount = count });
+        CutRequest? cut = null;
+        Drive.Run(engineer, train, world, maxSeconds: 30, until: () => engineer.Queue.Count == 0, onOutput: o =>
+        {
+            if (o.Cut.HasValue)
+            {
+                cut = o.Cut;
+                train.CarCount -= o.Cut.Value.Cars;
+            }
+        });
+        Assert.Equal(count, cut!.Value.Cars);
+        Assert.True(cut.Value.SetHandbrakes);
+        Assert.Equal(7 - count, train.CarCount);
+        Assert.Empty(engineer.Queue);
     }
 
     [Fact]

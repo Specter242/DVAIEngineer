@@ -2,7 +2,11 @@ using System;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
+#if COMMS_TABLET
+namespace CommsTablet.Core.Booklet
+#else
 namespace AIEngineer.Core.Booklet
+#endif
 {
     /// <summary>
     /// The game's name for a yard track: "[Y]_[SM]_[A-04-S]" is the Steel

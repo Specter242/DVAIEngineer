@@ -68,6 +68,7 @@ namespace AIEngineer.UI
             Leave2,
             Leave3,
             Leave5,
+            StopAndCancel,
             StopEngineer,
             Back,
         }
@@ -159,6 +160,14 @@ namespace AIEngineer.UI
             return true;
         }
 
+#if !PUBLIC_RELEASE
+        internal static void CancelForTest(Session crew)
+        {
+            var mode = new EngineerRadioMode(null) { session = crew, order = Order.StopAndCancel };
+            mode.OnUse();
+        }
+#endif
+
         public void OnUse()
         {
             try
@@ -180,10 +189,25 @@ namespace AIEngineer.UI
                         session = null;
                         InvalidateDisplay();
                         return;
+                    case Order.StopAndCancel:
+                        if (session.Engineer.Mode == EngineerMode.Off)
+                        {
+                            Main.Notify($"AI engineer: {session.Name} has no engineer.");
+                            return;
+                        }
+                        var helper = session.Helper != null;
+                        Tablet.TabletUi.StopNow(session);
+                        Main.Notify(helper ? $"AI engineer: {session.Name} stopped helping." : $"AI engineer: {session.Name} stopping, orders canceled.");
+                        return;
                     case Order.StopEngineer:
                         session.Stop(secure: true);
                         Main.Notify($"AI engineer: {session.Name} handed back.");
                         return;
+                }
+                if (session.Rescuing)
+                {
+                    Main.Notify($"AI engineer: {session.Name} is on rescue duty. End rescue duty before giving track orders.");
+                    return;
                 }
                 if (!pointedTrack.HasValue)
                     return;
@@ -284,11 +308,11 @@ namespace AIEngineer.UI
         private string Describe()
         {
             var e = session.Engineer;
-            var where = pointedTrack.HasValue ? Host.Network?.Describe(pointedTrack.Value.Track) : null;
+            var where = NeedsTrack(order) && pointedTrack.HasValue ? Host.Network?.Describe(pointedTrack.Value.Track) : null;
             return $"{session.Name}: {OrderLabel(order)}\n{(where != null ? "AT " + where : "")}\n{e.Status}";
         }
 
-        private static bool NeedsTrack(Order o) => o != Order.Back && o != Order.StopEngineer;
+        private static bool NeedsTrack(Order o) => o != Order.Back && o != Order.StopEngineer && o != Order.StopAndCancel;
 
         private static WaypointAction ActionOf(Order o)
         {
@@ -336,12 +360,12 @@ namespace AIEngineer.UI
             }
         }
 
-        private static string OrderLabel(Order o)
+        private string OrderLabel(Order o)
         {
             switch (o)
             {
                 case Order.Go:
-                    return "GO HERE";
+                    return "GO TO MARK";
                 case Order.Queue:
                     return "ADD STOP";
                 case Order.CoupleGo:
@@ -356,6 +380,8 @@ namespace AIEngineer.UI
                     return "ADD LEAVE 3";
                 case Order.Leave5:
                     return "ADD LEAVE 5";
+                case Order.StopAndCancel:
+                    return session?.Helper != null ? "STOP HELPER" : "STOP + CANCEL";
                 case Order.StopEngineer:
                     return "HAND BACK";
                 default:

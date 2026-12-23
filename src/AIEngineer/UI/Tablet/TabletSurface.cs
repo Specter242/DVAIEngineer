@@ -182,9 +182,10 @@ namespace AIEngineer.UI.Tablet
             if (string.IsNullOrEmpty(text) || look == null)
                 return;
             var t = Node(texts, ref textUsed, "text");
-            if (t.font != TabletSkin.Font)
+            var font = TabletLanguage.Font ?? TabletSkin.Font;
+            if (t.font != font)
             {
-                t.font = TabletSkin.Font;
+                t.font = font;
                 t.supportRichText = true;
                 t.resizeTextForBestFit = true;
                 t.resizeTextMinSize = 12;

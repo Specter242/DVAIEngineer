@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using AIEngineer.Core.Driving;
 using AIEngineer.Core.Routing;
 using AIEngineer.Core.Tracks;
 using DV.PointSet;
@@ -27,6 +28,59 @@ namespace AIEngineer.Game
         private readonly List<(int Bridge, int Front, TrackEnd Start, int Rear, TrackEnd End)> aligned =
             new List<(int, int, TrackEnd, int, TrackEnd)>();
 
+        private readonly Dictionary<int, (float Angle, float Ready)> observed = new Dictionary<int, (float, float)>();
+
+        // Only consider a spoke where the train stands or the order ends. Do not search
+        // every possible bridge on the map when an unrelated order has no path.
+        internal bool TryAlign(Waypoint order, TrainState train, OccupancyIndex cars, Func<TrackGraph, int, bool> usable)
+        {
+            foreach (var (table, bridge) in tables)
+            {
+                if (table == null || table.currentYRotation != table.targetYRotation ||
+                    !observed.TryGetValue(bridge, out var last) || last.Angle != table.currentYRotation ||
+                    Time.time < last.Ready || cars.ScanIncomplete || cars.IsOccupied(bridge, int.MinValue))
+                    continue;
+                foreach (var a in table.trackEnds)
+                {
+                    if (a?.track == null || !TryGetTrack(a.track, out var first))
+                        continue;
+                    var relevant = first == train.EndA.Track || first == train.EndB.Track;
+                    for (var i = 0; !relevant && i < order.Goals.Count; i++)
+                        relevant = first == order.Goals[i].Position.Track;
+                    if (!relevant || !ClearPit(table, cars))
+                        continue;
+                    foreach (var b in table.trackEnds)
+                    {
+                        if (b?.track == null || !TurntableRailTrack.AnglesEqual(a.angle + 180f, b.angle, 0.5f)
+                            || !TryGetTrack(b.track, out var second) || first == second
+                            || Graph.TryFindLink(bridge, TrackEnd.Start, first, out _)
+                            || Graph.TryFindLink(bridge, TrackEnd.End, first, out _))
+                            continue;
+                        var trial = fixedGraph.WithAlignedBridge(bridge, first, a.isFirst ? TrackEnd.Start : TrackEnd.End,
+                            second, b.isFirst ? TrackEnd.Start : TrackEnd.End);
+                        if (!usable(trial, bridge))
+                            continue;
+                        var controller = TurntableController.FindClosestTo(table.transform.position);
+                        if (controller == null || controller.turntable != table || !controller.PlayerControlAllowed)
+                            continue;
+                        controller.SetAngle(a.angle);
+                        observed[bridge] = (table.currentYRotation, Time.time + 30f);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool ClearPit(TurntableRailTrack table, OccupancyIndex cars)
+        {
+            foreach (var end in table.trackEnds)
+                if (end?.track == null || !TryGetTrack(end.track, out var track)
+                    || !Turntables.ClearApproach(cars, track, Graph.Length(track), end.isFirst ? TrackEnd.Start : TrackEnd.End))
+                    return false;
+            return true;
+        }
+
         // Check both live joints. Rebuild only on a change, starting with every bridge isolated.
         public void RefreshTurntables()
         {
@@ -36,6 +90,8 @@ namespace AIEngineer.Game
             {
                 if (table == null || table.currentYRotation != table.targetYRotation)
                     continue;
+                if (!observed.TryGetValue(bridge, out var last) || last.Angle != table.currentYRotation)
+                    observed[bridge] = (table.currentYRotation, Mathf.Max(last.Ready, Time.time + 2f));
                 var front = table.Track.inBranch;
                 var rear = table.Track.outBranch;
                 if (front?.track == null || rear?.track == null ||

@@ -35,13 +35,19 @@ namespace AIEngineer.Game
         /// <summary>Why the engineer can't work it now (the warehouse machine's turn, nothing left to move); null if it can.</summary>
         public string Blocked;
 
+        public PassengerStop Platform;
+        public string SuspendedAt;
+
         /// <summary>When its step is the warehouse machine's: the track its cars are loaded or unloaded on ("FF-B1L"); else null.</summary>
         public string Warehouse;
         public readonly List<WarehouseTask> MachineTasks = new List<WarehouseTask>();
-        public bool CanAssign => Blocked == null || Warehouse != null;
+        public bool CanAssign => SuspendedAt == null && (Blocked == null || Warehouse != null);
 
         /// <summary>Every move of its step is made, and the game hasn't yet counted it done.</summary>
         public bool Settling;
+
+        /// <summary>The game counts every step of it done: only its booklet is left to turn in.</summary>
+        public bool Delivered;
 
         public int Cars
         {
@@ -61,6 +67,8 @@ namespace AIEngineer.Game
             {
                 if (Legs.Count == 0)
                     return "";
+                if (Platform != null)
+                    return $"{Cars} coach{(Cars == 1 ? "" : "es")} · {Platform.Activity} at {Platform.Leg.ToName}";
                 var to = new HashSet<string>();
                 var from = new HashSet<string>();
                 foreach (var leg in Legs)
@@ -106,12 +114,29 @@ namespace AIEngineer.Game
             foreach (var task in job.tasks)
                 Current(task, leaves);
             var registry = SingletonBehaviour<TrainCarRegistry>.Instance;
+            if (leaves.Exists(PassengerStop.Recognizes))
+            {
+                if (leaves.Count != 1)
+                    view.Blocked = "its passenger stop has other tasks in parallel";
+                else
+                    PassengerStop.Read(world, view, (WarehouseTask)leaves[0], registry);
+                return view;
+            }
             foreach (var task in leaves)
             {
                 if (task.InstanceTaskType == TaskType.Warehouse)
                 {
                     if (task is WarehouseTask work)
+                    {
                         view.MachineTasks.Add(work);
+                        foreach (var car in work.cars)
+                        {
+                            if (view.SuspendedAt != null)
+                                break;
+                            if (car != null && (registry == null || !registry.logicCarToTrainCar.TryGetValue(car, out var live) || live == null))
+                                view.SuspendedAt = PersistentJobs.StationOf(car.carGuid);
+                        }
+                    }
                     var machine = task.GetTaskData();
                     var loading = machine.warehouseTaskType == WarehouseTaskType.Loading;
                     view.Warehouse = Name(machine.destinationTrack);
@@ -120,9 +145,7 @@ namespace AIEngineer.Game
                 }
                 if (task.InstanceTaskType != TaskType.Transport)
                 {
-                    // Another mod's task (a passenger job's stop at a platform), or one the game
-                    // adds later: not a move, and not done either. Read as nothing left to do, the
-                    // job would be reported delivered while it still waits.
+                    // Unknown tasks must never be mistaken for completed moves.
                     view.Blocked = "its next task isn't one the engineer can do (not a move of cars)";
                     continue;
                 }
@@ -141,7 +164,9 @@ namespace AIEngineer.Game
                 {
                     if (car == null || registry == null || !registry.logicCarToTrainCar.TryGetValue(car, out var trainCar) || trainCar == null)
                     {
-                        view.Blocked = "a car of it isn't on the map";
+                        view.SuspendedAt = view.SuspendedAt ?? PersistentJobs.StationOf(car?.carGuid);
+                        view.Blocked = view.SuspendedAt == null ? "a car of it isn't on the map"
+                            : $"cars suspended at {view.SuspendedAt}";
                         continue;
                     }
                     leg.Cars.Add(trainCar);
@@ -154,7 +179,10 @@ namespace AIEngineer.Game
                 view.Legs.Add(leg);
             }
             if (view.Legs.Count == 0 && view.Blocked == null)
+            {
                 view.Blocked = "nothing left to move: turn in its booklet";
+                view.Delivered = true;
+            }
             else if (view.Blocked == null && view.Legs.TrueForAll(l => l.There))
             {
                 view.Blocked = "its cars are on their track already";
@@ -196,7 +224,7 @@ namespace AIEngineer.Game
         }
 
         /// <summary>The tasks being worked now: a sequence's first not done, every one of a parallel's, the leaves themselves.</summary>
-        private static void Current(Task task, List<Task> into)
+        internal static void Current(Task task, List<Task> into)
         {
             if (task == null || task.state == TaskState.Done)
                 return;

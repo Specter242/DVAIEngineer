@@ -77,14 +77,19 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public readonly string Instead;
 
-        public WaypointGoal(TrackPosition position, TrackDirection? arrive = null, string instead = null)
+        /// <summary>When the stop position depends on which end leads, only that end may use this goal.</summary>
+        public readonly Arrival RequiredArrival;
+
+        public WaypointGoal(TrackPosition position, TrackDirection? arrive = null, string instead = null,
+            Arrival requiredArrival = Arrival.Any)
         {
             Position = position;
             Arrive = arrive;
             Instead = instead;
+            RequiredArrival = requiredArrival;
         }
 
-        public WaypointGoal AsSecondChoice(string instead) => new WaypointGoal(Position, Arrive, instead);
+        public WaypointGoal AsSecondChoice(string instead) => new WaypointGoal(Position, Arrive, instead, RequiredArrival);
 
         public override string ToString() => Arrive.HasValue ? $"{Position} arriving {Arrive}" : Position.ToString();
     }
@@ -213,6 +218,8 @@ namespace AIEngineer.Core.Driving
         public int? KeepCars { get; set; }
 
         public int? PickupOwner { get; set; }
+        internal bool RescueApproach { get; set; }
+        public int? PreferredPickupEnd { get; set; }
 
         /// <summary>
         /// For <see cref="WaypointAction.Couple"/>, asked once coupled: how
@@ -234,6 +241,9 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The order is carried out where the train stands, with no move (a cut made on the spot).</summary>
         public bool Here { get; set; }
+
+        /// <summary>For a conditional stop in place, checked only while standing.</summary>
+        public OrderWait WaitCondition { get; set; }
 
         /// <summary>Said to the player once the order is done ("MF-FH-07 is on HB-F2L").</summary>
         public string DoneNote { get; set; }
@@ -257,7 +267,7 @@ namespace AIEngineer.Core.Driving
         public TrackDirection? ArriveDirection
         {
             get => goals[chosen].Arrive;
-            set => goals[chosen] = new WaypointGoal(goals[chosen].Position, value);
+            set => goals[chosen] = new WaypointGoal(goals[chosen].Position, value, requiredArrival: goals[chosen].RequiredArrival);
         }
 
         public override string ToString() => $"{Action} at {Label ?? Position.ToString()}";

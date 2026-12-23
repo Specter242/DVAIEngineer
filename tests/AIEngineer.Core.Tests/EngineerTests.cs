@@ -21,6 +21,295 @@ public class EngineerTests
     }
 
     [Fact]
+    public void StopGradeUsesTheLastTrainLengthAcrossBothTrackDirections()
+    {
+        var b = new TrackGraphBuilder();
+        b.AddTrack(300, new MapPoint(0, 0), new MapPoint(300, 0), grades: new[] { 0.0, 0.0, -0.03 });
+        b.AddTrack(200, new MapPoint(500, 0), new MapPoint(300, 0), grades: new[] { -0.02, 0.01 });
+        var graph = b.Build();
+        var leg = new RouteLeg(new[] { new RoutePiece(0, 50, 300), new RoutePiece(1, 200, 0) }, null, ConsistEnd.A, false);
+        Assert.Equal(0, Engineer.StopDescent(graph, leg, 140, 100));
+        Assert.Equal(0.03, Engineer.StopDescent(graph, leg, 240, 80), 6);
+        Assert.Equal(0.02, Engineer.StopDescent(graph, leg, 325, 150), 6);
+        Assert.Equal(0, Engineer.StopDescent(graph, leg, 450, 90));
+    }
+
+    [Theory]
+    [InlineData(0, true, LinePower.NoVoltage)]
+    [InlineData(float.NaN, true, LinePower.NoVoltage)]
+    [InlineData(float.PositiveInfinity, true, LinePower.NoVoltage)]
+    [InlineData(1, false, LinePower.BreakerOpen)]
+    [InlineData(1, true, LinePower.Live)]
+    [InlineData(1500, true, LinePower.Live)]
+    public void OverheadSupplyUsesDeliveredVoltageAndBreaker(float voltage, bool closed, LinePower expected) =>
+        Assert.Equal(expected, OverheadSupply.Read(voltage, closed));
+
+    [Fact]
+    public void OnlyKnownLinkedElectricalSectionsCanSupplyTheLead()
+    {
+        Assert.Equal(LinePower.Live, LinePower.NoVoltage.WithPartner(LinePower.Live));
+        Assert.Equal(LinePower.NoVoltage, LinePower.NoVoltage.WithPartner(LinePower.Unknown));
+        Assert.Equal(LinePower.Unknown, LinePower.Unknown.WithPartner(LinePower.NoVoltage));
+        var conventional = new TrainState { CanMove = false, SpeedTowardA = 4 };
+        conventional.CheckSupply();
+        Assert.False(conventional.CanMove);
+        Assert.False(conventional.PowerCut);
+    }
+
+    [Theory]
+    [InlineData(LinePower.NoVoltage, "pantograph")]
+    [InlineData(LinePower.BreakerOpen, "breaker")]
+    public void UnpoweredElectricWaitsOnBrakesAndKeepsItsOrder(LinePower supply, string hint)
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 250), TrackDirection.Forward, 40);
+        var engineer = new Engineer();
+        var order = new Waypoint(new TrackPosition(0, 450));
+        engineer.GoTo(order);
+        var state = train.State();
+        state.Supply = supply;
+        state.CheckSupply();
+        for (var i = 0; i < 1000; i++)
+        {
+            var output = engineer.Tick(0.2, state, world);
+            Assert.Equal(0, output.Controls.Throttle);
+            Assert.True(output.Controls.LocoBrake > 0 || output.Controls.TrainBrake > 0);
+        }
+        Assert.Equal(EngineerReason.NoPower, engineer.Reason);
+        Assert.Contains(hint, engineer.Status);
+        Assert.Same(order, Assert.Single(engineer.Queue));
+        Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0);
+        Assert.Empty(engineer.Queue);
+        Assert.InRange(train.EndA.Offset, 445, 455);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(12)]
+    public void MovingElectricCoastsAcrossGapAndKeepsOverspeedBraking(double speed)
+    {
+        var (world, _) = Wye();
+        var state = new NetworkTrain(world, new TrackPosition(0, 200), TrackDirection.Forward, 40).State();
+        var engineer = new Engineer();
+        engineer.SetRoad(ConsistEnd.A, 5);
+        state.CanMove = false;
+        state.SpeedTowardA = speed;
+        state.Supply = LinePower.NoVoltage;
+        state.CheckSupply();
+        Assert.True(state.CanMove);
+        Assert.True(state.PowerCut);
+        var output = engineer.Tick(0.2, state, world);
+        Assert.NotEqual(EngineerReason.NoPower, engineer.Reason);
+        Assert.Equal(0, output.Controls.Throttle);
+        if (speed > 5)
+            Assert.True(output.Controls.TrainBrake + output.Controls.LocoBrake + output.Controls.DynamicBrake > 0);
+    }
+
+    [Fact]
+    public void ShuttleRotatesStopsAndFinishesTheQueueWhenDisabled()
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 250), TrackDirection.Forward, 40);
+        var engineer = new Engineer();
+        var a = new Waypoint(new TrackPosition(0, 450));
+        var b = new Waypoint(new TrackPosition(0, 100));
+        engineer.GoTo(a);
+        Assert.False(engineer.CanRepeatStops);
+        engineer.Enqueue(b);
+        engineer.SetRepeatStops(true);
+        foreach (var next in new[] { b, a, b })
+        {
+            Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0 || engineer.Queue[0] == next);
+            Assert.Equal(2, engineer.Queue.Count);
+            Assert.Same(next, engineer.Queue[0]);
+        }
+        engineer.SetRepeatStops(false);
+        Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0);
+        Assert.Empty(engineer.Queue);
+    }
+
+    [Fact]
+    public void EditingTheShuttleStopsRepetitionAndNeverRepeatsCuts()
+    {
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(0, 50)));
+        engineer.Enqueue(new Waypoint(new TrackPosition(0, 250)));
+        engineer.SetRepeatStops(true);
+        Assert.True(engineer.RepeatStops);
+        engineer.Enqueue(new Waypoint(new TrackPosition(0, 300), WaypointAction.Uncouple));
+        Assert.False(engineer.RepeatStops);
+        Assert.False(engineer.CanRepeatStops);
+    }
+
+    [Theory]
+    [InlineData(0.08, false)]
+    [InlineData(-0.08, false)]
+    [InlineData(0.08, true)]
+    public void HoldFinishesASnowGradeStopOnlyWithoutSlide(double speed, bool sliding)
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80);
+        var engineer = new Engineer();
+        engineer.SetRoad(ConsistEnd.A, 5);
+        Assert.True(engineer.Pause());
+        var state = train.State();
+        state.SpeedTowardA = speed;
+        state.RiseTowardA = -Math.Sign(speed) * 0.025;
+        state.RailAdhesion = 0.25;
+        state.WheelSliding = sliding;
+        state.Controls = new ControlCapabilities { HasTrainBrake = true };
+        var stop = engineer.Tick(0.2, state, world);
+        Assert.Equal(0, stop.Controls.Throttle);
+        Assert.Equal(!sliding, stop.Controls.FinishGradeStop);
+        Assert.False(engineer.TryResume(state, world));
+    }
+
+    [Theory]
+    [InlineData(0.3, false, false)]
+    [InlineData(-0.5, false, false)]
+    [InlineData(0.5, true, false)]
+    [InlineData(0.5, true, true)]
+    [InlineData(18, false, false)]
+    [InlineData(18, true, false)]
+    [InlineData(18, true, true)]
+    public void FreshHoldBrakesAtCreepAndStartsWithServiceAtSpeed(double speed, bool slowAir, bool shortCut)
+    {
+        var (world, _) = Wye();
+        var state = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80).State();
+        state.SpeedTowardA = speed;
+        state.Controls = new ControlCapabilities { HasTrainBrake = true, SlowAir = slowAir };
+        state.LocoMassShare = shortCut ? 0.8 : 0.1;
+        var engineer = new Engineer();
+        engineer.SetRoad(ConsistEnd.A, 20);
+        Assert.True(engineer.Pause());
+        var controls = engineer.Tick(0.2, state, world).Controls;
+        Assert.Equal(0, controls.Throttle);
+        Assert.True(controls.TrainBrake > 0 || controls.LocoBrake > 0);
+        if (shortCut)
+            Assert.Equal(0, controls.TrainBrake);
+        if (Math.Abs(speed) > 1)
+        {
+            Assert.True(controls.TrainBrake < 1 && controls.LocoBrake < 1);
+            if (!shortCut)
+                Assert.True(controls.TrainBrake > 0);
+        }
+    }
+
+    [Fact]
+    public void HoldKeepsWorkAndReplansAroundChangedTraffic()
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 500), TrackDirection.Backward, 80);
+        var engineer = new Engineer();
+        var order = new Waypoint(new TrackPosition(1, 300));
+        engineer.GoTo(order);
+        engineer.Tick(0.2, train.State(), world);
+        Assert.NotNull(engineer.Route);
+        Assert.True(engineer.Pause());
+        Assert.False(engineer.Pause());
+        train.SetSpeed(3);
+        Assert.False(engineer.TryResume(train.State(), world));
+        var state = train.State();
+        state.RiseTowardA = -0.025;
+        state.Controls = new ControlCapabilities { HasTrainBrake = true, SlowAir = true };
+        var held = engineer.Tick(0.2, state, world);
+        Assert.Equal(0, held.Controls.Throttle);
+        Assert.True(held.Controls.TrainBrake > 0 || held.Controls.LocoBrake > 0);
+        Assert.Equal(EngineerReason.RequestedHold, engineer.Reason);
+        state.SpeedTowardA = 0;
+        var stopped = engineer.Tick(0.2, state, world);
+        Assert.Equal(1, stopped.Controls.TrainBrake);
+        Assert.Equal(1, stopped.Controls.LocoBrake);
+        Assert.Null(held.Toward);
+        train.SetSpeed(0);
+        var next = world.Occupancy.BeginScan();
+        Assert.False(engineer.TryResume(train.State(), world));
+        next.Add(0, new OccupiedSpan(100, 160, 9));
+        world.Occupancy.CommitScan();
+        Assert.True(engineer.TryResume(train.State(), world));
+        Assert.Null(engineer.Route);
+        Drive.Run(engineer, train, world, maxSeconds: 10);
+        Assert.Equal("No route to the waypoint", engineer.Status);
+        Assert.Same(order, Assert.Single(engineer.Queue));
+        world.Occupancy.Clear();
+        Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0);
+        Assert.Empty(engineer.Queue);
+    }
+
+    [Fact]
+    public void HeldYardMoveCountsTheDistanceRolledWhileStopping()
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80);
+        var engineer = new Engineer();
+        engineer.SetYard(ConsistEnd.B, 120);
+        engineer.Tick(0.2, train.State(), world);
+        train.Move(-25);
+        engineer.Tick(0.2, train.State(), world);
+        Assert.True(engineer.Pause());
+        train.Move(-5);
+        engineer.Tick(0.2, train.State(), world);
+        Assert.True(engineer.TryResume(train.State(), world));
+        Assert.Equal(90, engineer.YardDistance, 4);
+        Drive.Run(engineer, train, world, maxSeconds: 300);
+        Assert.InRange(train.EndB.Offset, 99, 104);
+    }
+
+    [Theory]
+    [InlineData(0, EngineerReason.None)]
+    [InlineData(10, EngineerReason.ScheduledWait)]
+    public void OnlyAnExplicitWaitCountsAsScheduledAfterACut(int wait, EngineerReason expected)
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80);
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(train.EndA, WaypointAction.Uncouple) { Here = true, CarCount = 1, WaitSeconds = wait });
+        Assert.NotNull(engineer.Tick(0.2, train.State(), world).Cut);
+        train.CarCount--;
+        engineer.Tick(0.2, train.State(), world);
+        Assert.Equal(expected, engineer.Reason);
+    }
+
+    [Fact]
+    public void HeldCutIsNotRepeatedAndTheWaitClockStops()
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80);
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(train.EndA, WaypointAction.Uncouple) { Here = true, CarCount = 1 });
+        Assert.NotNull(engineer.Tick(0.2, train.State(), world).Cut);
+        train.CarCount--;
+        Assert.True(engineer.Pause());
+        Assert.Null(engineer.Tick(600, train.State(), world).Cut);
+        Assert.True(engineer.TryResume(train.State(), world));
+        Assert.Null(engineer.Tick(0.2, train.State(), world).Cut);
+        Assert.Single(engineer.Queue);
+        Assert.Null(engineer.Tick(2, train.State(), world).Cut);
+        Assert.Empty(engineer.Queue);
+    }
+
+    [Fact]
+    public void HoldEndsOnCancellationOrManualTakeoverAndExcludesHelpers()
+    {
+        var engineer = new Engineer();
+        Assert.False(engineer.Pause());
+        engineer.SetHelper("Helping");
+        Assert.False(engineer.Pause());
+        engineer.GoTo(new Waypoint(new TrackPosition(1, 30)));
+        Assert.True(engineer.Pause());
+        engineer.CancelOrders();
+        Assert.Equal(EngineerReason.None, engineer.Reason);
+        Assert.Equal("Orders canceled", engineer.Status);
+        Assert.False(engineer.Paused);
+        Assert.Empty(engineer.Queue);
+        engineer.SetRoad(ConsistEnd.A, 5);
+        Assert.True(engineer.Pause());
+        engineer.SetOff();
+        Assert.False(engineer.Paused);
+        Assert.Equal(EngineerMode.Off, engineer.Mode);
+    }
+
+    [Fact]
     public void ItRunsAFacingMoveIntoTheBranchAndStopsAtTheWaypoint()
     {
         var (world, j) = Wye();
@@ -57,6 +346,59 @@ public class EngineerTests
         // End B led the second leg into the diverging branch.
         Assert.Equal(2, train.EndB.Track);
         Assert.InRange(train.EndB.Offset, 395, 400.5);
+    }
+
+    [Fact]
+    public void AmericanSwitchbackWaitsForPipeRechargeBeforeTakingPowerAgain()
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(1, 150), TrackDirection.Backward, 80);
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 400)));
+        var chargingTicks = 0;
+        var charging = false;
+        var resumed = false;
+        Drive.Run(engineer, train, world, until: () => resumed, state: state =>
+        {
+            charging = engineer.LegIndex == 1 && chargingTicks < 100;
+            if (charging)
+                chargingTicks++;
+            state.AirKnown = state.AmericanAir = state.Controls.SlowAir = true;
+            state.CarPipeMin = charging ? 4.2 : 4.95;
+            return state;
+        }, onOutput: output =>
+        {
+            if (charging)
+                Assert.Equal(0, output.Controls.Throttle);
+            else if (chargingTicks == 100 && output.Controls.Throttle > 0)
+                resumed = true;
+        });
+        Assert.True(resumed, engineer.Status);
+    }
+
+    [Theory]
+    [InlineData(0.7, false)] // A short cut on the independent.
+    [InlineData(0.15, true)] // A heavier train on air.
+    public void SteamDriversSlidingOnARoadStopReleaseWithoutDroppingTrainAir(double share, bool onAir)
+    {
+        var (world, _) = Wye();
+        var train = new NetworkTrain(world, new TrackPosition(0, 300), TrackDirection.Forward, 80);
+        var engineer = new Engineer();
+        engineer.SetRoad(ConsistEnd.A, 0);
+        var state = train.State();
+        state.SpeedTowardA = 9.2;
+        state.Controls.ManualLapLocoBrake = state.Controls.SlowAir = true;
+        state.LocoMassShare = share;
+        state.LocoBrakeCylinderShare = 0.9;
+        var initial = engineer.Tick(0.2, state, world).Controls;
+        Assert.Equal(onAir, initial.TrainBrake > 0);
+        state.WheelSliding = state.LocoWheelSliding = true;
+        state.WheelSlideLevel = 0.85;
+        var sliding = engineer.Tick(0.2, state, world).Controls;
+        Assert.Equal(0, sliding.LocoBrake);
+        Assert.Equal(0, sliding.Throttle);
+        Assert.Equal(onAir, sliding.BailOff);
+        Assert.True(sliding.TrainBrake >= initial.TrainBrake);
     }
 
     [Fact]

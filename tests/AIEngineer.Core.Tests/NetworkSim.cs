@@ -5,7 +5,7 @@ using AIEngineer.Core.Tracks;
 namespace AIEngineer.Core.Tests;
 
 /// <summary>Switches and standing cars for the engineer to work against.</summary>
-public sealed class FakeWorld : IEngineerWorld
+public class FakeWorld : IEngineerWorld, ISwitchBlockers
 {
     public FakeWorld(TrackGraph graph)
     {
@@ -18,6 +18,9 @@ public sealed class FakeWorld : IEngineerWorld
     public Router Router { get; }
     public OccupancyIndex Occupancy { get; } = new();
     public MeetBoard Meets { get; } = new();
+
+    /// <summary>Cars that stand on the line and take no part, scanned along with the trains.</summary>
+    public List<(int Track, OccupiedSpan Span)> Standing { get; } = new();
     public int[] Selected { get; }
     public HashSet<int> Locked { get; } = new();
 
@@ -41,6 +44,9 @@ public sealed class FakeWorld : IEngineerWorld
 
     private bool HeldByAnother(int junction, int owner) =>
         Holds.TryGetValue(junction, out var h) && h.Owner != owner && Now - h.At < 8;
+
+    public int? SwitchBlocker(int junction, int owner) =>
+        HeldByAnother(junction, owner) ? Holds[junction].Owner : (int?)null;
 
     public int SelectedBranch(int junction) => Selected[junction];
     public bool CanThrow(int junction, int owner) => !Locked.Contains(junction) && !JammedSwitches.Contains(junction)

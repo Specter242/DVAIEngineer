@@ -737,6 +737,42 @@ public class SlowAirTests
         Assert.Equal(1, outSpawn.LocoBrake);
     }
 
+    [Theory]
+    [InlineData(0.5, 20, 450000, -0.03, true)]
+    [InlineData(5.0, 20, 450000, -0.03, true)]
+    [InlineData(5.0, 0, 450000, -0.03, true)]
+    [InlineData(0.5, 20, 550000, -0.03, false)]
+    [InlineData(5.0, 20, 0, -0.03, false)]
+    [InlineData(5.0, 20, 450000, 0.03, false)]
+    public void DescentCapacityIsIndependentOfCharge(double pressure, int secured, double capacity, double grade, bool refuse)
+    {
+        var builder = new TrackGraphBuilder();
+        builder.AddTrack(1000, new MapPoint(0, 0), new MapPoint(1000, 0));
+        var world = new FakeWorld(builder.Build());
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(0, 700)));
+        var state = new TrainState
+        {
+            EndA = new TrackPosition(0, 300), OutwardA = TrackDirection.Forward,
+            EndB = new TrackPosition(0, 20), OutwardB = TrackDirection.Backward,
+            Length = 280, CarCount = 22, PowerCars = 2, HandbrakeCars = 20,
+            LocoMassShare = 0.095, LocoFront = ConsistEnd.A, LocoEnd = ConsistEnd.A,
+            OnTrack = true, CanMove = true, AirKnown = true, AuxKnown = true,
+            CarPipeMin = pressure, CarAuxMin = pressure, HandbrakesOn = secured,
+            RiseTowardA = grade, Controls = SlowFreight, GradePull = 520000, FullBrakeResistance = capacity,
+        };
+        var output = engineer.Tick(0.2, state, world);
+        Assert.Equal(refuse, engineer.TakeGiveUp(out var cause, out _, out _));
+        if (!refuse) return;
+        Assert.Equal(CantMove.InsufficientBrakes, cause);
+        Assert.Equal(0, output.Controls.Throttle);
+        Assert.Equal(1, output.Controls.LocoBrake);
+        Assert.Equal(1, output.Controls.TrainBrake);
+        Assert.False(output.ReleaseHandbrakes);
+        Assert.Equal(20 - secured, output.SetHandbrakes);
+        Assert.Empty(engineer.Queue);
+    }
+
     [Fact]
     public void CreepingPast15mWithAllHandbrakesSetRefusesAndHolds()
     {
@@ -851,7 +887,7 @@ public class SlowAirTests
     }
 
     [Fact]
-    public void NeededHoldHandbrakesRespectsGradeMassAndUphillExclusion()
+    public void NeededHoldHandbrakesRespectsGradeMassAndChargedUphillStart()
     {
         var engineer = new Engineer();
         var baseTrain = new TrainState
@@ -870,7 +906,7 @@ public class SlowAirTests
         var level = baseTrain; level.RiseTowardA = -0.002;
         Assert.Equal(0, engineer.NeededHoldHandbrakes(level, -0.002, downhill: false));
 
-        // Uphill start: 0 hand brakes (keeps TakeUpPower path).
+        // A charged uphill start with released cylinders can take power immediately.
         var uphill = baseTrain; uphill.RiseTowardA = 0.02;
         Assert.Equal(0, engineer.NeededHoldHandbrakes(uphill, 0.02, downhill: false));
 
@@ -892,8 +928,70 @@ public class SlowAirTests
         Assert.Equal(10, engineer.NeededHoldHandbrakes(steep, -0.025, downhill: true));
     }
 
+    [Theory]
+    [InlineData(9.2, true)]
+    [InlineData(-9.2, true)]
+    [InlineData(9.2, false)]
+    public void MovingHoldFreesSlidingSteamDriversAndReappliesGradually(double speed, bool cars)
+    {
+        var world = new FakeWorld(new TrackGraphBuilder().Build());
+        var engineer = new Engineer();
+        engineer.SetWaypoints();
+        var state = new TrainState
+        {
+            OnTrack = true, CanMove = true, SpeedTowardA = speed,
+            Controls = new ControlCapabilities { ManualLapLocoBrake = true, HasTrainBrake = cars, SlowAir = cars },
+            WheelSliding = true, WheelSlideLevel = 0.8, LocoBrakeCylinderShare = 0.75,
+        };
+        // A wagon sliding by itself must not release the engine.
+        var held = engineer.Tick(0.2, state, world).Controls;
+        Assert.Equal(1, held.LocoBrake);
+        Assert.False(held.BailOff);
+        state.LocoWheelSliding = true;
+        for (var i = 0; i < 5; i++)
+        {
+            var sliding = engineer.Tick(0.2, state, world).Controls;
+            Assert.Equal(0, sliding.LocoBrake);
+            Assert.Equal(cars, sliding.BailOff);
+            Assert.Equal(held.TrainBrake, sliding.TrainBrake);
+            Assert.True(sliding.Sand);
+        }
+        state.WheelSliding = state.LocoWheelSliding = false;
+        var recovering = engineer.Tick(0.2, state, world).Controls;
+        Assert.InRange(recovering.LocoBrake, 0.01, 0.74);
+        Assert.True(engineer.Tick(0.2, state, world).Controls.LocoBrake > recovering.LocoBrake);
+        state.SpeedTowardA = 0;
+        state.LocoWheelSliding = true;
+        var stopped = engineer.Tick(0.2, state, world).Controls;
+        Assert.Equal(1, stopped.LocoBrake);
+        Assert.False(stopped.BailOff);
+    }
+
     [Fact]
-    public void MidGradeRestartSetsHandbrakesBeforeReleasingAirAndReleasesOnceCharged()
+    public void AmericanRestartWaitsForTheLowestPipeEvenWithReleasedCylinders()
+    {
+        var engineer = new Engineer();
+        var state = new TrainState
+        {
+            AirKnown = true, AmericanAir = true, Controls = SlowFreight,
+            CarCount = 4, CarPipeMin = 4.2, CarCylinderMax = 0.1,
+            AuxKnown = true, CarAuxMin = 4.65,
+        };
+        Assert.True(engineer.NeedCharge(state));
+        Assert.False(engineer.AirReady(state));
+        state.CarPipeMin = 4.85;
+        Assert.False(engineer.AirReady(state, downhill: true));
+        state.CarPipeMin = 4.9;
+        Assert.True(engineer.AirReady(state, downhill: true));
+        state.CarPipeMin = 4.2;
+        state.AmericanAir = false;
+        Assert.True(engineer.AirReady(state));
+    }
+
+    [Theory]
+    [InlineData(-0.03, 10)]
+    [InlineData(-0.01, 0)]
+    public void CreepingAtTheMarkSecuresOnlySteepCutsBeforeRecharging(double grade, int handbrakes)
     {
         var builder = new TrackGraphBuilder();
         builder.AddTrack(1000, new MapPoint(0, 0), new MapPoint(1000, 0));
@@ -909,7 +1007,57 @@ public class SlowAirTests
             EndB = new TrackPosition(0, 140),
             OutwardB = TrackDirection.Backward,
             Length = 160,
-            SpeedTowardA = 0,
+            SpeedTowardA = 3,
+            CarCount = 12,
+            PowerCars = 2,
+            HandbrakeCars = 10,
+            LocoMassShare = 0.17,
+            LocoFront = ConsistEnd.A,
+            LocoEnd = ConsistEnd.A,
+            OnTrack = true,
+            CanMove = true,
+            AirKnown = true,
+            AuxKnown = true,
+            CarPipeMin = 4.5,
+            CarAuxMin = 3.8,
+            CarCylinderMax = 2.5,
+            HandbrakesOn = 0,
+            RiseTowardA = grade,
+            Controls = SlowFreight,
+        };
+
+        var moving = engineer.Tick(0.2, state, world);
+        Assert.Equal(0, moving.SetHandbrakes);
+        state.EndA = new TrackPosition(0, 699);
+        state.EndB = new TrackPosition(0, 539);
+        state.SpeedTowardA = 0.08;
+        var held = engineer.Tick(0.2, state, world);
+        Assert.Equal(handbrakes, held.SetHandbrakes);
+        Assert.False(held.ReleaseHandbrakes);
+        Assert.Equal(1, held.Controls.TrainBrake);
+        Assert.Equal(0, held.Controls.Throttle);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(0.08)]
+    public void MidGradeRestartSetsHandbrakesBeforeReleasingAirAndReleasesOnceCharged(double residualSpeed)
+    {
+        var builder = new TrackGraphBuilder();
+        builder.AddTrack(1000, new MapPoint(0, 0), new MapPoint(1000, 0));
+        var world = new FakeWorld(builder.Build());
+        var engineer = new Engineer();
+        engineer.SetWaypoints();
+        engineer.Enqueue(new Waypoint(new TrackPosition(0, 700)) { Label = "mark 2" });
+
+        var state = new TrainState
+        {
+            EndA = new TrackPosition(0, 300),
+            OutwardA = TrackDirection.Forward,
+            EndB = new TrackPosition(0, 140),
+            OutwardB = TrackDirection.Backward,
+            Length = 160,
+            SpeedTowardA = residualSpeed,
             CarCount = 12,
             PowerCars = 2,
             HandbrakeCars = 10,
@@ -938,6 +1086,7 @@ public class SlowAirTests
         Assert.Contains("charge", engineer.Status);
 
         // Tick 2: hand brakes now set -> train brake releases to charge while hand brakes stay on.
+        state.SpeedTowardA = 0;
         state.HandbrakesOn = out1.SetHandbrakes;
         var out2 = engineer.Tick(0.2, state, world);
         Assert.Equal(0, out2.SetHandbrakes);

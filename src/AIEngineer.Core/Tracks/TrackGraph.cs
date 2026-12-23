@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
 
+#if COMMS_TABLET
+namespace CommsTablet.Core.Tracks
+#else
 namespace AIEngineer.Core.Tracks
+#endif
 {
     /// <summary>An end of a track: Start is its curve's first point (offset 0), End its last (offset = length).</summary>
     public enum TrackEnd : byte

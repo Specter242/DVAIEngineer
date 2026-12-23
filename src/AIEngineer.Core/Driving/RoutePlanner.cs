@@ -70,6 +70,9 @@ namespace AIEngineer.Core.Driving
             for (var g = 0; g < wp.Goals.Count; g++)
             {
                 var goal = wp.Goals[g];
+                var fixedEnd = Engineer.Leader(goal.RequiredArrival, train);
+                if (fixedEnd.HasValue && lastLeader.HasValue && fixedEnd != lastLeader && wp.ArrivalRequired)
+                    continue;
                 var request = new RouteRequest
                 {
                     EndA = train.EndA,
@@ -82,7 +85,7 @@ namespace AIEngineer.Core.Driving
                     Goal = goal.Position,
                     GoalDirection = goal.Arrive,
                     FirstLeader = firstLeader,
-                    LastLeader = lastLeader,
+                    LastLeader = fixedEnd ?? lastLeader,
                     // Its cars ahead of the loco: priced, so the loco leads on the road.
                     ShovingEnd = train.ShovingEnd,
                     SwitchLie = world.SelectedBranch,
@@ -109,7 +112,7 @@ namespace AIEngineer.Core.Driving
                 var wrongWay = false;
                 (double Meters, int Reversals)? givenUp = null;
                 var candidate = world.Router.Find(request, out var why);
-                if (candidate != null && softFacing)
+                if (candidate != null && softFacing && !fixedEnd.HasValue)
                 {
                     request.LastLeader = null;
                     var either = world.Router.Find(request, out _);
@@ -125,7 +128,7 @@ namespace AIEngineer.Core.Driving
                 }
                 if (candidate == null && lastLeader.HasValue && wp.ArrivalRequired)
                     plan.WrongWayOnly = true;
-                if (candidate == null && lastLeader.HasValue && !wp.ArrivalRequired)
+                if (candidate == null && lastLeader.HasValue && !wp.ArrivalRequired && !fixedEnd.HasValue)
                 {
                     request.LastLeader = null;
                     candidate = world.Router.Find(request, out why);

@@ -138,6 +138,7 @@ namespace AIEngineer.Game
 
         private readonly TrainCar loco;
         private readonly Boiler boiler;
+        private readonly SteamOiling oiling;
         private readonly Firebox firebox;
         private readonly Port injector, blower, damper, cocks, intake;
         // The engine's own readouts: water in its cylinders (0 to 1), their temperature, and whether one has cracked.
@@ -173,6 +174,7 @@ namespace AIEngineer.Game
         {
             this.loco = loco;
             this.boiler = boiler;
+            oiling = new SteamOiling(flow);
             this.firebox = firebox;
             // Each tick's call to Realistic Firing's injector, built once.
             injectorFeed = new object[] { loco, 1f };
@@ -358,6 +360,12 @@ namespace AIEngineer.Game
             if (engaged)
                 return;
             engaged = true;
+            // A hot engine skips stock startup. Open its auxiliaries once at takeover.
+            var controls = loco.SimController?.controlsOverrider;
+            if (controls?.AirPump != null && controls.AirPump.Value < 0.5f)
+                controls.AirPump.Set(1f);
+            if (controls?.Dynamo != null && controls.Dynamo.Value < 0.5f)
+                controls.Dynamo.Set(1f);
             watch.Reset();
             nextReadings = 0f;
             if (PlayerFires)
@@ -448,6 +456,7 @@ namespace AIEngineer.Game
             if (!engaged)
                 Engage(road);
             Cocks(now, regulator, standing, speed);
+            oiling.Tick(now, loco);
             if (PlayerFires)
                 return;
             // Realistic Firing's injector is worked a step every tick, toward what the last look wanted.

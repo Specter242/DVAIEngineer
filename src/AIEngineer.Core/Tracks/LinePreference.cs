@@ -2,7 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 
+#if COMMS_TABLET
+namespace CommsTablet.Core.Tracks
+#else
 namespace AIEngineer.Core.Tracks
+#endif
 {
     /// <summary>What a track's name says it is on the line.</summary>
     public enum LineRole : byte
@@ -44,6 +48,7 @@ namespace AIEngineer.Core.Tracks
 
         private static readonly Regex Loop = new Regex(@"^\[y#?\]_\[doubletrack\]_\[(main|siding)-", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
+        // A map's own convention: "main-12", "[#] main-a13-2" where no signs are generated.
         private static readonly Regex Main = new Regex(@"^(\[#\] )?main-\w", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         private readonly double[] sidingShares;

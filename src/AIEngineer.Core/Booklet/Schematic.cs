@@ -1,9 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+#if COMMS_TABLET
+using CommsTablet.Core.Tracks;
+
+namespace CommsTablet.Core.Booklet
+#else
 using AIEngineer.Core.Tracks;
 
 namespace AIEngineer.Core.Booklet
+#endif
 {
     /// <summary>
     /// A page's touch grid. The game divides its touch screen by the grid
@@ -28,7 +34,7 @@ namespace AIEngineer.Core.Booklet
 
     /// <summary>
     /// One piece of a page's schematic as the game's render draws it: a
-    /// sprite in a box, in the schematic's own units (a stock cell is 50), x to the
+    /// sprite in a box, in the schematic's own units (a cell is 50), x to the
     /// right and y up, turned counterclockwise by its rotation. A negative
     /// width or height is a mirrored piece.
     /// </summary>
@@ -102,8 +108,10 @@ namespace AIEngineer.Core.Booklet
     public sealed class SchematicSource
     {
         public SchematicSource(string name, string station, string stationName, string yard, string title, string color, bool isRoute,
-                               IReadOnlyList<SchematicTile> tiles, IReadOnlyList<SchematicBadge> badges, IReadOnlyList<SchematicSwitch> switches)
+                               IReadOnlyList<SchematicTile> tiles, IReadOnlyList<SchematicBadge> badges, IReadOnlyList<SchematicSwitch> switches,
+                               double cell = 50)
         {
+            Cell = cell > 0 ? cell : 50;
             Name = name;
             Station = station;
             StationName = stationName;
@@ -138,6 +146,9 @@ namespace AIEngineer.Core.Booklet
         public IReadOnlyList<SchematicTile> Tiles { get; }
         public IReadOnlyList<SchematicBadge> Badges { get; }
         public IReadOnlyList<SchematicSwitch> Switches { get; }
+
+        /// <summary>A cell's side in the schematic's units: 50 on the game's pages, 40 on Double Track's re-laid route map.</summary>
+        public double Cell { get; }
 
         public override string ToString() => Name;
     }
@@ -362,7 +373,8 @@ namespace AIEngineer.Core.Booklet
 
     /// <summary>
     /// A page's schematic read as track: its switches, and the runs of track
-    /// between them. The game draws a page from 50-unit tiles; each track
+    /// between them. The game draws a page from 50-unit tiles (Double Track's
+    /// re-laid route map from 40-unit ones: <see cref="SchematicSource.Cell"/>); each track
     /// tile joins the middles of its cell's edges (a straight: bottom to top;
     /// a diagonal: bottom to right; a switch: points at the bottom, through
     /// to the top, diverging to one side), turned by its rotation. A badge or
@@ -371,7 +383,6 @@ namespace AIEngineer.Core.Booklet
     /// </summary>
     public sealed class Schematic
     {
-        private const double Half = 25;
 
         /// <summary>How far a switch's dot stands from its cell's middle toward its points' edge, as a share of the way (measured on the game's own drawing).</summary>
         private const double DotToward = 0.6;
@@ -439,8 +450,9 @@ namespace AIEngineer.Core.Booklet
             public MapPoint Point;
         }
 
-        private Schematic(List<DrawnSwitch> switches, List<SchematicRun> runs, PageBox box)
+        private Schematic(List<DrawnSwitch> switches, List<SchematicRun> runs, PageBox box, PageBox? compass)
         {
+            Compass = compass;
             Switches = switches;
             Runs = runs;
             Box = box;
@@ -451,6 +463,9 @@ namespace AIEngineer.Core.Booklet
 
         /// <summary>What the page's track takes: the box around its runs, schematic units, y up.</summary>
         public PageBox Box { get; }
+
+        /// <summary>The compass rose's place (schematic coordinates, y up); null if the page has none.</summary>
+        public PageBox? Compass { get; }
 
         /// <summary>Whether a sprite is one of the track's own pieces (a straight, a switch, a capsule).</summary>
         public static bool IsTrack(string sprite) => sprite != null && Shapes.ContainsKey(sprite);
@@ -561,7 +576,28 @@ namespace AIEngineer.Core.Booklet
                     var b = new PageBox(pt.X, pt.Z, pt.X, pt.Z);
                     box = box.HasValue ? box.Value.Union(b) : b;
                 }
-            return new Schematic(switches, runs, box ?? new PageBox(0, 0, 0, 0));
+            return new Schematic(switches, runs, box ?? new PageBox(0, 0, 0, 0), CompassBox(source.Tiles));
+        }
+
+        /// <summary>
+        /// What the page's compass rose takes (its office's arrow with it), each
+        /// piece's rectangle turned as drawn; null on a page without one (#350).
+        /// </summary>
+        internal static PageBox? CompassBox(IEnumerable<SchematicTile> tiles)
+        {
+            PageBox? box = null;
+            foreach (var t in tiles)
+            {
+                if (t.Sprite == null || !t.Sprite.StartsWith("SM-Compass", StringComparison.Ordinal))
+                    continue;
+                var a = t.Rotation * Math.PI / 180;
+                double c = Math.Abs(Math.Cos(a)), s = Math.Abs(Math.Sin(a));
+                double w = Math.Abs(t.Width), h = Math.Abs(t.Height);
+                double hw = (w * c + h * s) / 2, hh = (w * s + h * c) / 2;
+                var b = new PageBox(t.X - hw, t.Y - hh, t.X + hw, t.Y + hh);
+                box = box.HasValue ? box.Value.Union(b) : b;
+            }
+            return box;
         }
 
         private static (long, long) Key(MapPoint p) => ((long)Math.Round(p.X), (long)Math.Round(p.Z));
@@ -590,6 +626,7 @@ namespace AIEngineer.Core.Booklet
         /// </summary>
         private static void AddBridges(SchematicSource source, List<Piece> pieces, Dictionary<(long, long), List<(int Piece, int Dir)>> at)
         {
+            var half = source.Cell / 2;
             var cells = new Dictionary<(long, long), SchematicBadge>();
             var taken = new HashSet<(long, long)>(pieces.Select(p => Key(new MapPoint(p.X, p.Y))));
             foreach (var b in source.Badges)
@@ -600,7 +637,7 @@ namespace AIEngineer.Core.Booklet
             }
             foreach (var t in source.Tiles)
             {
-                if (Shapes.ContainsKey(t.Sprite) || Decoration.Contains(t.Sprite) || Math.Abs(Math.Abs(t.Width) - 2 * Half) > 1)
+                if (Shapes.ContainsKey(t.Sprite) || Decoration.Contains(t.Sprite) || Math.Abs(Math.Abs(t.Width) - 2 * half) > 1)
                     continue;
                 var k = Key(new MapPoint(t.X, t.Y));
                 if (!taken.Contains(k) && !cells.ContainsKey(k))
@@ -613,9 +650,9 @@ namespace AIEngineer.Core.Booklet
             {
                 for (var i = 0; i < 64; i++)
                 {
-                    if (Dangling(Step(cell, d, Half)))
+                    if (Dangling(Step(cell, d, half)))
                         return true;
-                    cell = Step(cell, d, 2 * Half);
+                    cell = Step(cell, d, 2 * half);
                     if (!cells.ContainsKey(cell))
                         return false;
                 }
@@ -629,7 +666,7 @@ namespace AIEngineer.Core.Booklet
                     links.Add((E, W));
                 if (Reaches(c, N) && Reaches(c, S))
                     links.Add((N, S));
-                var direct = Enumerable.Range(0, 4).Where(d => Dangling(Step(c, d, Half))).ToArray();
+                var direct = Enumerable.Range(0, 4).Where(d => Dangling(Step(c, d, half))).ToArray();
                 var kind = PieceKind.Pass;
                 if (links.Count == 0 && direct.Length == 2)
                     links.Add((direct[0], direct[1]));
@@ -645,7 +682,7 @@ namespace AIEngineer.Core.Booklet
                     Ends = kind == PieceKind.BadgeEnd ? new[] { live[0] } : links.SelectMany(l => new[] { l.Item1, l.Item2 }).ToArray(),
                 };
                 for (var d = 0; d < 4; d++)
-                    p.EndPoints[d] = new MapPoint(c.Item1 + Dirs[d].X * Half, c.Item2 + Dirs[d].Y * Half);
+                    p.EndPoints[d] = new MapPoint(c.Item1 + Dirs[d].X * half, c.Item2 + Dirs[d].Y * half);
                 pieces.Add(p);
             }
         }

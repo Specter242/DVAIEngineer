@@ -14,6 +14,7 @@ using DV.Items;
 using DV.Logic.Job;
 using DV.Simulation.Brake;
 using AirJoint = AIEngineer.Game.Session.AirJoint;
+using PassengerAction = AIEngineer.Game.PassengerService.Action;
 using DV.Shops;
 using HarmonyLib;
 
@@ -32,6 +33,9 @@ namespace AIEngineer.AdapterCheck
 
         private static int Main(string[] args)
         {
+            var crew = typeof(AIEngineer.Main).GetMethod("JobCrew", BindingFlags.Public | BindingFlags.Static,
+                null, new[] { typeof(string) }, null);
+            Check(crew != null && crew.ReturnType == typeof(string), "Railroad Contracts can query JobCrew(string)");
             Check(AccessTools.Field(typeof(CommsRadioController), "allModes") != null, "CommsRadioController.allModes exists");
             Check(AccessTools.Method(typeof(CommsRadioController), "Awake") != null, "CommsRadioController.Awake exists");
             Check(typeof(Junction).GetField("selectedBranch") != null, "Junction.selectedBranch exists");
@@ -49,6 +53,13 @@ namespace AIEngineer.AdapterCheck
             CheckLoads(AccessTools.DeclaredMethod(typeof(StartingItemsController), "InstantiateItem"), "the game's saved-item loader");
             CheckLoads(AccessTools.EnumeratorMoveNext(AccessTools.DeclaredMethod(typeof(GlobalShopController), "InstantiatePurchasedItems")), "the game's purchased-item loader");
             CheckFrameSchedule();
+            Check(Game.World.FiniteSpan(-2, 100) && !Game.World.FiniteSpan(double.PositiveInfinity, 1)
+                && !Game.World.FiniteSpan(0, double.NegativeInfinity) && !Game.World.FiniteSpan(double.NaN, 0)
+                && !Game.World.FiniteSpan(1, double.NaN), "car spans reject nonfinite endpoints before clamping");
+            var protectedTrack = new SortTrack();
+            Check(Game.SortRun.BlockIfUnresolved(protectedTrack, null) && protectedTrack.Blocked
+                && !string.IsNullOrEmpty(protectedTrack.BlockedReason),
+                "an unresolved standing span blocks the track for yard sorting");
             CheckJobCars();
             Check(!Host.OwnsRoute(EngineerMode.Helper) && !Host.OwnsRoute(EngineerMode.Off)
                 && Host.OwnsRoute(EngineerMode.Waypoints) && Host.OwnsRoute(EngineerMode.Yard) && Host.OwnsRoute(EngineerMode.Road),
@@ -74,6 +85,11 @@ namespace AIEngineer.AdapterCheck
                 if (!File.Exists(path))
                 {
                     Console.WriteLine($"skip: {path} not installed");
+                    continue;
+                }
+                if (Path.GetFileName(path) == "PassengerJobs.dll")
+                {
+                    CheckPassengerJobs(path);
                     continue;
                 }
                 if (Path.GetFileName(path) == "SkinManagerMod.dll")
@@ -125,6 +141,62 @@ namespace AIEngineer.AdapterCheck
             };
             var cars = new HashSet<Car>(Game.JobRun.UnfinishedCars(tasks));
             Check(cars.SetEquals(new[] { first, later }), "job protection includes later cuts and skips completed tasks");
+        }
+
+        private static void CheckPassengerJobs(string path)
+        {
+            var assembly = Assembly.LoadFrom(path);
+            Type Platform(string name) => assembly.GetType("PassengerJobs.Platforms." + name, true);
+            // The rural machine constructor needs the in-game passenger cargo injector.
+            var type = Platform("RuralLoadingMachine");
+            var machine = (WarehouseMachine)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(type);
+            type.GetField("LowerBound").SetValue(machine, 120);
+            type.GetField("UpperBound").SetValue(machine, 360);
+            Check(Game.PassengerStop.TryBounds(machine, out var lower, out var upper) && lower == 120 && upper == 360,
+                "rural platform limits come from Passenger Jobs point indices");
+            type.GetField("UpperBound").SetValue(machine, 110);
+            Check(!Game.PassengerStop.TryBounds(machine, out _, out _), "reversed platform limits are rejected");
+            type.GetField("UpperBound").SetValue(machine, 360);
+            var cars = new List<Car> { (Car)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Car)) };
+            WarehouseTask Stop(string name, WarehouseTaskType kind, bool last = false) =>
+                (WarehouseTask)Activator.CreateInstance(Platform(name), cars, kind, machine, default(DV.ThingTypes.CargoType), 1f, 0L, last);
+            var stops = new List<Task>
+            {
+                Stop("CityLoadingTask", WarehouseTaskType.Loading),
+                Stop("RuralLoadingTask", WarehouseTaskType.Unloading),
+                Stop("RuralLoadingTask", WarehouseTaskType.Loading),
+                Stop("CityLoadingTask", WarehouseTaskType.Unloading, true),
+            };
+            var service = new Game.PassengerService();
+            PassengerAction Next(int index, bool coupled, bool there, float time) =>
+                service.Next((WarehouseTask)stops[index], coupled, there, time);
+            Check(Next(0, false, true, 0) == PassengerAction.PickUp && Next(0, true, true, 2) == PassengerAction.Wait
+                && Next(0, true, true, 22) == PassengerAction.Wait, "couple even at the origin and wait beyond freight settling time");
+            Check(Next(1, true, false, 24) == PassengerAction.Drive && Next(1, true, true, 300) == PassengerAction.Wait
+                && Next(2, true, true, 320) == PassengerAction.Wait && Next(3, true, false, 340) == PassengerAction.Drive
+                && Next(3, true, true, 600) == PassengerAction.Wait,
+                "wait through both halves of an intermediate stop and the final unload");
+            Check(Next(3, true, true, 800) == PassengerAction.Stalled && Next(3, false, true, 802) == PassengerAction.LostCoaches,
+                "a stalled transfer or detached coach cannot authorize departure");
+            service = new Game.PassengerService();
+            Check(Next(1, true, false, 0) == PassengerAction.Drive && Next(1, true, false, 60) == PassengerAction.Missed,
+                "a missed platform cannot start a second trip to the same stop");
+            var sequence = new SequentialTasks(stops);
+            var current = new List<Task>();
+            foreach (var stop in stops)
+            {
+                current.Clear();
+                Game.Jobs.Current(sequence, current);
+                Check(current.Count == 1 && current[0] == stop && Game.PassengerStop.Recognizes(stop)
+                    && Game.JobRun.UnfinishedCars(new List<Task> { sequence }).Contains(cars[0]),
+                    $"passenger stop {stop.GetType().Name} {((WarehouseTask)stop).warehouseTaskType} keeps its coaches until done");
+                stop.state = TaskState.Done;
+            }
+            current.Clear();
+            Game.Jobs.Current(sequence, current);
+            Check(current.Count == 0, "the passenger service ends after its last unload");
+            Check(!Game.PassengerStop.Recognizes(new WarehouseTask(cars, WarehouseTaskType.Loading, machine, default, 1f)),
+                "stock warehouse tasks stay out of passenger service");
         }
 
         private static void CheckPickupAir()
@@ -432,6 +504,11 @@ namespace AIEngineer.AdapterCheck
                     $"{count} sleeping engineers over 600 frames: {reviews} roster checks, {visits} visits");
             }
 
+            Check(FrameSchedule<int>.NeedsScan(true, true, true)
+                && !FrameSchedule<int>.NeedsScan(true, true, false)
+                && !FrameSchedule<int>.NeedsScan(true, false, true)
+                && FrameSchedule<int>.NeedsScan(false, false, false),
+                "an idle warehouse crew retries an incomplete scan without waking empty crews");
             var mixed = new FrameSchedule<int>();
             mixed.BeginReview(1);
             Check(!mixed.Needed(1, false, false, 0, false) && !mixed.Needed(1, true, true, 1.5f, false)

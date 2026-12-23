@@ -71,6 +71,8 @@ namespace AIEngineer.UI.Tablet
         {
             Page = TabletTab.Engineers;
             chosen = null;
+            DepotSheet.Close();
+            WaitSheet.Close();
             Sorting = null;
             chosenOnce = false;
             engineers.Clear();
@@ -85,6 +87,7 @@ namespace AIEngineer.UI.Tablet
         /// <summary>A pass of the screen: the tab bar, then the page.</summary>
         public static void Draw(World world)
         {
+            TabletLanguage.Refresh();
             Box(new Rect(0, 0, W, H), ScreenBg);
             if (world == null)
             {
@@ -94,6 +97,20 @@ namespace AIEngineer.UI.Tablet
             if (Time.unscaledTime >= nextList)
                 RefreshList();
             DrawTabBar();
+            if (DepotSheet.Showing)
+            {
+                TabletMap.ClearPressArea();
+                DepotSheet.Draw();
+                DrawLast(new Rect(12, H - 72, W - 24, 60));
+                return;
+            }
+            if (WaitSheet.Showing)
+            {
+                TabletMap.ClearPressArea();
+                WaitSheet.Draw();
+                DrawLast(new Rect(12, H - 72, W - 24, 60));
+                return;
+            }
             if (Sorting != null)
             {
                 TabletMap.ClearPressArea();
@@ -222,7 +239,7 @@ namespace AIEngineer.UI.Tablet
             var x = 12f;
             foreach (var (tab, label) in Tabs)
             {
-                if (Button(new Rect(x, 12, 150, 64), label, Sorting == null && Page == tab ? TabOn : Tab) && (Sorting != null || Page != tab))
+                if (Button(new Rect(x, 12, 150, 64), label, !DepotSheet.Showing && !WaitSheet.Showing && Sorting == null && Page == tab ? TabOn : Tab) && (DepotSheet.Showing || WaitSheet.Showing || Sorting != null || Page != tab))
                     Go(tab);
                 x += 158;
             }
@@ -279,6 +296,13 @@ namespace AIEngineer.UI.Tablet
         public static void Go(TabletTab tab)
         {
             Sorting = null;
+            DepotSheet.Close();
+            WaitSheet.Close();
+            TabletPages.CloseHistory();
+            TabletFleet.Close();
+            TabletSaved.Close();
+            TabletService.Close();
+            TabletPages.ClosePreview();
             Page = tab;
             TabletMap.Unpick();
             Changed();
@@ -286,6 +310,8 @@ namespace AIEngineer.UI.Tablet
 
         public static void OpenSort(SortableBowl bowl)
         {
+            DepotSheet.Close();
+            WaitSheet.Close();
             Sorting = bowl;
             TabletPages.ResetSortPreview();
             TabletMap.Unpick();
@@ -305,7 +331,13 @@ namespace AIEngineer.UI.Tablet
                 Said($"{loco.ID} needs restoration and service before it can take orders.");
                 return;
             }
+            DepotSheet.Close();
+            WaitSheet.Close();
             Chosen = loco;
+            TabletFleet.Close();
+            TabletSaved.Close();
+            TabletService.Close();
+            TabletPages.ClosePreview();
             TabletPages.ResetSortPreview();
             TabletMap.Unpick();
             Changed();
@@ -316,7 +348,9 @@ namespace AIEngineer.UI.Tablet
             var s = Host.SessionFor(loco, false);
             if (s == null || s.Engineer.Mode == EngineerMode.Off)
                 return Dim;
-            return s.Idle ? Wait : Ok;
+            if (s.Fleet.NeedsAttention)
+                return Alarm;
+            return s.Paused || s.Idle ? Wait : Ok;
         }
 
         /// <summary>What an engineer is doing, short enough for its plate.</summary>
@@ -325,6 +359,8 @@ namespace AIEngineer.UI.Tablet
             var s = Host.SessionFor(loco, false);
             if (s == null || s.Engineer.Mode == EngineerMode.Off)
                 return "No engineer";
+            if (s.Paused)
+                return "On hold";
             var q = s.Engineer.Queue;
             if (s.Jobs != null)
                 return $"Jobs: {s.Jobs.Ids}{(s.Jobs.ThenIds != null ? $", then {s.Jobs.ThenIds}" : "")}";
@@ -340,15 +376,21 @@ namespace AIEngineer.UI.Tablet
             var s = Host.SessionFor(loco, false);
             if (s == null || s.Engineer.Mode == EngineerMode.Off)
                 return "No engineer yet: an order puts one on.";
+            if (s.Paused)
+                return s.Engineer.Status;
             if (s.Jobs != null)
                 return $"Working {s.Jobs.Ids}: {s.Jobs.Status}{(s.Jobs.ThenIds != null ? $" Then {s.Jobs.ThenIds}." : "")}";
             if (s.Sort != null)
                 return $"Sorting {s.Sort.YardName}: {s.Sort.Status}";
+            if (s.Depot != null && s.Engineer.Queue.Count == 0 && s.Engineer.Reason == EngineerReason.None)
+                return $"Depot {s.Depot.Territory} · {s.DepotStatus}";
             return s.Engineer.Status;
         }
 
         public static string Verb(Waypoint wp)
         {
+            if (wp.WaitCondition != null)
+                return "Wait";
             switch (wp.Action)
             {
                 case WaypointAction.Couple:
@@ -358,6 +400,16 @@ namespace AIEngineer.UI.Tablet
                 default:
                     return "Go to";
             }
+        }
+
+        internal const string StopLabel = "Stop now\nCancel orders";
+
+        internal static void StopNow(Session session)
+        {
+            var helper = session.Helper != null;
+            session.StopHere();
+            Touch(session.Loco);
+            Said(helper ? $"{session.Name}: stopped helping" : $"{session.Name}: stopping, orders canceled");
         }
 
         // ---- Orders, and the strip that shows the last with Undo ----
@@ -392,6 +444,11 @@ namespace AIEngineer.UI.Tablet
                 return;
             }
             var engineer = session.Engineer;
+            if (session.Rescuing)
+            {
+                Said($"{loco.ID}: end rescue duty before giving other orders.");
+                return;
+            }
             var wasOff = engineer.Mode == EngineerMode.Off;
             var reversible = session.Jobs == null && session.Sort == null && session.Helper == null
                 && (after || engineer.CanRestoreQueue);
@@ -409,7 +466,7 @@ namespace AIEngineer.UI.Tablet
             if (!yard && (engineer.Queue.Count == 0 || (after && engineer.Queue.Count <= oldCount)))
                 return;
             var issued = yard ? null : engineer.Queue[engineer.Queue.Count - 1];
-            canUndo = () => session.Loco != null && session.Jobs == null && session.Sort == null
+            canUndo = () => session.Loco != null && !session.Rescuing && session.Jobs == null && session.Sort == null
                 && (yard ? engineer.Mode == EngineerMode.Yard : engineer.CanUndo(issued, after));
             undo = () =>
             {
@@ -423,7 +480,7 @@ namespace AIEngineer.UI.Tablet
         }
 
         /// <summary>Sends a loco for fuel or service at the nearest station that has it; says so if none is known.</summary>
-        public static void Service(TrainCar loco, World world, bool fuel)
+        public static void Service(TrainCar loco, World world, bool fuel, bool roundTrip = false)
         {
             var station = Game.Service.Nearest(world, loco, fuel);
             if (station == null)
@@ -433,7 +490,32 @@ namespace AIEngineer.UI.Tablet
             }
             Chosen = loco;
             string done = null;
-            Order("", false, s => done = Game.Service.Send(s, world, station, fuel, false));
+            Order("", false, s =>
+            {
+                if (!roundTrip)
+                {
+                    done = Game.Service.Send(s, world, station, fuel, false);
+                    return;
+                }
+                if (s.Helper != null || s.ConductorWorking || s.Depot != null || s.ActiveOrders != null
+                    || s.Engineer.Queue.Count != 0 || s.Paused
+                    || (s.Engineer.Mode != EngineerMode.Off && s.Engineer.Mode != EngineerMode.Waypoints)
+                    || loco.trainset.cars.Count != 1 || loco.rb == null || !(loco.GetAbsSpeed() < Engineer.StandingSpeed)
+                    || !world.TryPlace(loco.frontCoupler, out var front, out var forward)
+                    || !world.TryPlace(loco.rearCoupler, out var rear, out var backward))
+                {
+                    Said("Stop a single locomotive and finish its work before a service round trip.");
+                    return;
+                }
+                var home = new Waypoint(new[] { new WaypointGoal(front, forward), new WaypointGoal(rear, backward) })
+                    { Label = "service starting point" };
+                var wait = OrderWait.Player().Order();
+                Game.Service.Send(s, world, station, fuel, false);
+                s.GiveOrder(wait, true);
+                s.GiveOrder(home, true);
+                // This is a group of three, so never offer Undo for just the last order.
+                Said($"{loco.ID} to {station.Where}. Release after service to return.");
+            });
             if (done != null)
                 lastOrder = $"{loco.ID}: to {done}";
         }
@@ -464,7 +546,8 @@ namespace AIEngineer.UI.Tablet
         public static void DrawLast(Rect r)
         {
             Box(r, Strip);
-            Label(new Rect(r.x + 14, r.y, r.width - 160, r.height), lastOrder ?? Tint("The last order you gave shows here, with Undo.", Dim), Small);
+            var reserve = TabletFleet.DrawToggle(r) + TabletSaved.DrawToggle(r);
+            Label(new Rect(r.x + 14, r.y, r.width - 160 - reserve, r.height), lastOrder ?? Tint("The last order you gave shows here, with Undo.", Dim), Small);
             if (Button(new Rect(r.xMax - 130, r.y, 130, r.height), "Undo", Plate, canUndo?.Invoke() == true) && Undo())
                 Changed();
         }

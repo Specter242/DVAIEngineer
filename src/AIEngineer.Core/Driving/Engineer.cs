@@ -56,6 +56,17 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>Whether the loco can move under power (engine running, or able to be started).</summary>
         public bool CanMove;
+        public LinePower Supply;
+
+        public void CheckSupply()
+        {
+            if (!Supply.Interrupted())
+                return;
+            // Keep routing and braking through a neutral gap. A stationary
+            // train must wait on its brakes with the original order intact.
+            PowerCut = true;
+            CanMove = Math.Abs(SpeedTowardA) >= Engineer.StandingSpeed;
+        }
 
         /// <summary>Whether a loco's driven wheels are slipping.</summary>
         public bool Slipping;
@@ -80,6 +91,9 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>How much higher end A stands than end B, over the train's length: the grade it stands on toward A.</summary>
         public double RiseTowardA;
+        /// <summary>Newtons, zero when the rigging or consist is unknown.</summary>
+        public double FullBrakeResistance;
+        public double GradePull;
 
         /// <summary>Whether the loco runs on steam, so there are no motors to rest.</summary>
         public bool Steam;
@@ -109,6 +123,9 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The lowest brake pipe pressure among the cars, bar gauge.</summary>
         public double CarPipeMin;
+
+        /// <summary>The lead valve feeds an American 5 bar brake pipe under Realistic Brakes.</summary>
+        public bool AmericanAir;
 
         /// <summary>Whether the cars' auxiliary reservoirs were read (Realistic Brakes air).</summary>
         public bool AuxKnown;
@@ -186,6 +203,12 @@ namespace AIEngineer.Core.Driving
         void Reserve(int junction, int owner);
     }
 
+    /// <summary>Optional diagnostics only. An unavailable switch is not by itself proof of a crew dependency.</summary>
+    public interface ISwitchBlockers
+    {
+        int? SwitchBlocker(int junction, int owner);
+    }
+
     /// <summary>Which switches a route may count on, as every route request asks them.</summary>
     public static class SwitchRules
     {
@@ -255,6 +278,8 @@ namespace AIEngineer.Core.Driving
         /// <summary>How far short of standing cars the engineer stops, m.</summary>
         public double CarGap = 8;
 
+        public bool RelineConductorSwitches;
+
         /// <summary>How far short of a switch it can't set it stops, m.</summary>
         public double SwitchStandoff = 15;
 
@@ -278,6 +303,9 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>The cars' brake pipe must be up to this before the train starts, bar gauge (charged is 5).</summary>
         public double ChargedPipe = 4.2;
+
+        /// <summary>Allow 0.1 bar below the American feed valve for pressure loss along the train.</summary>
+        public double AmericanChargedPipe = 4.9;
 
         /// <summary>
         /// Before starting down a grade under Realistic Brakes, every cut-in car's auxiliary reservoir
@@ -341,6 +369,14 @@ namespace AIEngineer.Core.Driving
         public double StepAsideReach = 3000;
     }
 
+    /// <summary>Stable reasons for dispatch decisions, independent of the displayed wording.</summary>
+    public enum EngineerReason
+    {
+        None, OffTrack, NoPower, PositionsUnknown, MissingCars, Air, Traction, CannotHold,
+        CarsAhead, SwitchBlocked, GivingWay, NoRoute, GoalUnderTrain, BadTrack, RouteFouled,
+        WrongArrival, ScheduledWait, ExternalHold, CouplingFailed, RequestedHold, WaitImpossible
+    }
+
     /// <summary>
     /// One AI engineer, for one consist. Engine-free: the game side feeds
     /// it the train's state a few times a second and applies what it
@@ -363,9 +399,12 @@ namespace AIEngineer.Core.Driving
         private SpeedPlanner planner;
         private int pieceHint;
         private double clock;
+        // A moving hold resets the speed controller each tick. Keep S-6 recovery across those resets.
+        private double independentCeiling = 1;
         private double lastPlanAttempt = double.NegativeInfinity;
         private int planFailures;
         private int failedStamp;
+        private (EngineerReason Reason, string Text) retryExplanation;
         private double blockedSince = double.NaN;
         private bool avoidOccupied;
 
@@ -382,6 +421,19 @@ namespace AIEngineer.Core.Driving
         private int metWith = -1;
         private bool metGives;
 
+        // The way on it gave up to look for a way round a train met: while it has no other, that train still
+        // sees by it which line has to be cleared. And whether it looked and found nowhere to go itself.
+        private Route metRoute;
+        private int metLeg;
+        private int metPiece;
+        private bool nowhereToGo;
+
+        /// <summary>Preference at the next meet. Both crews keep their decision during a maneuver.</summary>
+        public MeetPreference MeetPreference { get; set; }
+        internal int? ChosenSiding { get; private set; }
+        public int? ReservedSiding => ChosenSiding.HasValue && board != null
+            && board.TryGet(owner, out var crew, out _, out _) && ReferenceEquals(crew, this) ? ChosenSiding : null;
+
         /// <summary>Seconds between looks, stood aside, at whether the train given way to has passed.</summary>
         public const double PassCheckInterval = 2;
 
@@ -397,6 +449,13 @@ namespace AIEngineer.Core.Driving
 
         private bool actionIssued;
         private double waypointAt;
+        private bool approachingCut;
+
+        // The extra rail past a pickup is a search window. Only a confirmed
+        // target replaces the waypoint as the expected end of the final leg.
+        internal double FinalLegGoal => approachingCut ? StopAt : waypointAt;
+        internal bool OnMeetDetour => detour != null || waitingToPass >= 0 || givingWayTo >= 0;
+
         private double couplingSince = double.NaN;
         private double airWaitSince = double.NaN;
         private bool airWarned;
@@ -462,6 +521,15 @@ namespace AIEngineer.Core.Driving
 
         public IReadOnlyList<Waypoint> Queue => queue;
 
+        // Only the player's ordinary stops may rotate. An edit ends repetition
+        // so a later coupling, crew assignment or release never runs twice.
+        public bool RepeatStops { get; private set; }
+        public bool CanRepeatStops => Mode == EngineerMode.Waypoints && queue.Count >= 2 &&
+            queue.TrueForAll(w => w.Action == WaypointAction.Stop && !w.Here &&
+                w.WaitCondition == null && w.Outcome == OrderOutcome.None);
+
+        public void SetRepeatStops(bool enabled) => RepeatStops = enabled && CanRepeatStops;
+
         public Route Route => route;
 
         public int LegIndex => legIndex;
@@ -476,7 +544,7 @@ namespace AIEngineer.Core.Driving
         public int ActivePieceHint => Mode == EngineerMode.Waypoints ? pieceHint : walkHint;
 
         /// <summary>Whether the engineer is currently held from starting (external hold, air brake wait, or stall rest).</summary>
-        public bool HoldingForStart => Holding != null || controller.WaitingForAir || controller.Resting;
+        public bool HoldingForStart => Paused || Holding != null || controller.WaitingForAir || controller.Resting;
 
         /// <summary>The leading end's distance along the current leg (or walk).</summary>
         public double Progress { get; private set; }
@@ -489,15 +557,123 @@ namespace AIEngineer.Core.Driving
         /// <summary>How far the train takes to stop from its speed now, as planned for, m (Waypoints mode).</summary>
         public double StoppingDistance { get; private set; }
 
-        public string Status { get; private set; } = "Off";
+        private string statusText = "Off";
+        public string Status
+        {
+            get => statusText;
+            private set
+            {
+                statusText = value;
+                Reason = EngineerReason.None;
+                blockage = default;
+            }
+        }
+
+        public EngineerReason Reason { get; private set; }
+        // Retain the physical stop, not just the ID. A replan can reject an
+        // occupied track entirely, leaving no current route during retry backoff.
+        private struct Blockage
+        {
+            internal int? Other;
+            internal TrackGraph Graph;
+            internal RouteLeg Leg;
+            internal TrackPosition Front;
+            internal int Owner, Piece;
+            internal double Progress, Range;
+            internal SwitchSetting? Switch;
+            internal double FoulingReach;
+        }
+
+        private Blockage blockage;
+        // Keep the last failed search's evidence separate from the current
+        // display. It is never published again without a complete scan.
+        private Blockage retryStop;
+        public int? BlockingTrain => blockage.Other;
+
+        /// <summary>Recheck the same obstruction against the latest completed scan.
+        /// Never infer a dependency from a failed search or from a stale reservation.</summary>
+        public int? ConfirmedBlocker(in TrainState train, IEngineerWorld world)
+        {
+            if (!blockage.Other.HasValue || Paused || Holding != null || !train.OnTrack || !train.CanMove
+                || !(Math.Abs(train.SpeedTowardA) < StandingSpeed) || train.Owner != blockage.Owner
+                || world.Occupancy.ScanIncomplete || world.Graph != blockage.Graph)
+                return null;
+            var front = blockage.Leg.Leader == ConsistEnd.A ? train.EndA : train.EndB;
+            if (front.Track != blockage.Front.Track || !(Math.Abs(front.Offset - blockage.Front.Offset) < 1))
+                return null;
+            var other = BlockerAt(blockage, world);
+            return other == blockage.Other && !world.Occupancy.IsMoving(blockage.Other.Value) ? other : null;
+        }
+
+        private static int? BlockerAt(in Blockage stop, IEngineerWorld world)
+        {
+            int id;
+            if (stop.Switch is SwitchSetting sw)
+            {
+                if (stop.FoulingReach <= 0)
+                    return world.SelectedBranch(sw.Junction) == sw.Branch ? null
+                        : (world as ISwitchBlockers)?.SwitchBlocker(sw.Junction, stop.Owner);
+                Fouling.OtherBranchesFouled(world.Graph, world.Occupancy, sw.Junction, sw.Branch,
+                    stop.Owner, out id, stop.FoulingReach);
+            }
+            else
+                world.Occupancy.FirstAhead(stop.Leg, stop.Progress, stop.Piece, stop.Range, stop.Owner, out id);
+            return id >= 0 && id != stop.Owner ? id : (int?)null;
+        }
+
+        public bool RouteUnavailable => Reason == EngineerReason.NoRoute || Reason == EngineerReason.GoalUnderTrain
+            || Reason == EngineerReason.RouteFouled || Reason == EngineerReason.WrongArrival;
+
+        private void Explain(EngineerReason reason, string text)
+        {
+            Status = text;
+            Reason = reason;
+        }
 
         // ---- Orders ----
 
         /// <summary>The adapter verified that the requested couplers actually joined.</summary>
         public void ConfirmCoupling() => coupledHere = true;
 
+        public bool Paused { get; private set; }
+
+        public bool Pause()
+        {
+            if (Paused || Mode == EngineerMode.Off || Mode == EngineerMode.Helper)
+                return false;
+            Paused = true;
+            holdTarget = double.PositiveInfinity;
+            board?.Leave(owner, this);
+            Explain(EngineerReason.RequestedHold, "Holding by request");
+            TargetSpeed = 0;
+            return true;
+        }
+
+        /// <summary>Continue from the live stop, preserving actions already issued and time left at a stop.</summary>
+        public bool TryResume(TrainState train, IEngineerWorld world)
+        {
+            if (!Paused || !train.OnTrack || world.Occupancy.ScanIncomplete || !(Math.Abs(train.SpeedTowardA) < StandingSpeed))
+                return false;
+            if (Mode == EngineerMode.Yard && walk != null)
+            {
+                // Include the distance rolled while braking. Losing the path must never
+                // start the full measured move again from a different location.
+                var front = Toward == ConsistEnd.A ? train.EndA : train.EndB;
+                YardDistance = walk.StillConnected(world.Graph) && walk.TryLocate(front, walkHint, LocateTolerance, out var at, out _)
+                    ? Math.Max(0, YardDistance - Math.Max(0, at)) : 0;
+            }
+            if (!actionIssued && !coupledHere && double.IsNaN(waitUntil)
+                && (route == null || legIndex < route.Legs.Count))
+                ClearRoute();
+            Paused = false;
+            Status = "Resuming";
+            return true;
+        }
+
         public void SetOff()
         {
+            Paused = false;
+            MeetPreference = MeetPreference.Auto;
             Mode = EngineerMode.Off;
             lastToward = null;
             // A cut can already have happened while its order is still waiting for confirmation.
@@ -508,7 +684,10 @@ namespace AIEngineer.Core.Driving
         /// <summary>A helper on a doubleheaded train: the queue let go; the game side works the controls and says what it is doing.</summary>
         public void SetHelper(string status)
         {
+            Paused = false;
+            MeetPreference = MeetPreference.Auto;
             Mode = EngineerMode.Helper;
+            RepeatStops = false;
             queue.Clear();
             ClearRoute();
             Status = status;
@@ -526,6 +705,7 @@ namespace AIEngineer.Core.Driving
             RoadSpeed = Math.Max(0, speed);
             if (Mode == EngineerMode.Road && Toward == toward)
                 return;
+            RepeatStops = false;
             Mode = EngineerMode.Road;
             Toward = toward;
             ClearRoute();
@@ -550,6 +730,7 @@ namespace AIEngineer.Core.Driving
 
         public void SetYard(ConsistEnd toward, double distance)
         {
+            RepeatStops = false;
             Mode = EngineerMode.Yard;
             Toward = toward;
             YardDistance = Math.Max(0, distance);
@@ -568,6 +749,7 @@ namespace AIEngineer.Core.Driving
         /// <summary>Replaces the queue with one waypoint.</summary>
         public void GoTo(Waypoint waypoint)
         {
+            RepeatStops = false;
             queue.Clear();
             Enqueue(waypoint);
         }
@@ -577,6 +759,7 @@ namespace AIEngineer.Core.Driving
             if (waypoint == null)
                 throw new ArgumentNullException(nameof(waypoint));
             var wasEmpty = queue.Count == 0;
+            RepeatStops = false;
             queue.Add(waypoint);
             if (Mode != EngineerMode.Waypoints)
             {
@@ -594,6 +777,7 @@ namespace AIEngineer.Core.Driving
         {
             if (waypoint == null)
                 throw new ArgumentNullException(nameof(waypoint));
+            RepeatStops = false;
             queue.Insert(0, waypoint);
             if (Mode != EngineerMode.Waypoints)
                 Mode = EngineerMode.Waypoints;
@@ -611,6 +795,7 @@ namespace AIEngineer.Core.Driving
                 PutFirst(waypoint);
                 return;
             }
+            RepeatStops = false;
             queue.Insert(index, waypoint);
         }
 
@@ -641,13 +826,23 @@ namespace AIEngineer.Core.Driving
         {
             if (index < 0 || index >= queue.Count)
                 return;
+            RepeatStops = false;
             queue.RemoveAt(index);
             if (index == 0)
                 ClearRoute();
         }
 
+        /// <summary>Explicit cancellation releases the hold only after dropping its work.</summary>
+        public void CancelOrders()
+        {
+            ClearQueue();
+            Paused = false;
+            Status = Mode == EngineerMode.Off ? "Off" : "Orders canceled";
+        }
+
         public void ClearQueue()
         {
+            RepeatStops = false;
             queue.Clear();
             ClearRoute();
         }
@@ -666,6 +861,13 @@ namespace AIEngineer.Core.Driving
         private void ClearRoute()
         {
             Replan();
+            blockage = default;
+            retryStop = default;
+            retryExplanation = default;
+            // Reset only when the head is discarded or replaced. A blocked
+            // replan must retain its evidence until the next scan checks it.
+            if (Mode == EngineerMode.Waypoints && !Paused)
+                Status = queue.Count == 0 ? "Waiting for orders" : "Next order";
             aheadOwner = -1;
             aheadAt = double.NaN;
             aheadClosing = false;
@@ -675,11 +877,14 @@ namespace AIEngineer.Core.Driving
             avoidOccupied = false;
             givingWayTo = -1;
             detour = null;
+            ChosenSiding = null;
             waitingToPass = -1;
             passWaitSince = double.NaN;
             passCheckAt = double.NegativeInfinity;
             asideFor = -1;
             metWith = -1;
+            metRoute = null;
+            nowhereToGo = false;
             board?.Leave(owner, this);
             waitUntil = double.NaN;
             carsAtOrderStart = -1;
@@ -698,23 +903,60 @@ namespace AIEngineer.Core.Driving
             controller.ForgetTries();
         }
 
+        private double RequiredPipe(TrainState train) =>
+            train.AmericanAir ? Settings.AmericanChargedPipe : Settings.ChargedPipe;
+
         /// <summary>Whether the train needs its pipe (or downhill auxiliary reservoirs) charged before departing.</summary>
         public bool NeedCharge(TrainState train, bool downhill = false) =>
-            train.AirKnown && (train.CarPipeMin < Settings.ChargedPipe
+            train.AirKnown && (train.CarPipeMin < RequiredPipe(train)
                 || (downhill && train.AuxKnown && train.CarAuxMin < Settings.ChargedAuxDownhill));
 
+        private static double LocoShare(TrainState train) => train.LocoMassShare > 0
+            ? train.LocoMassShare
+            : (double)Math.Max(1, train.PowerCars) / Math.Max(1, train.CarCount);
+
+        private double IndependentHold(double locoShare) => Settings.LightBraking.Deceleration * 0.65 * locoShare;
+
+        private static double RequiredHold(double grade) => grade * 9.81 * 1.5;
+
+        // Even on dry rail a heavy train can roll back during the long
+        // cylinder release. Use the same holding margin as for a descent.
+        private bool NeedsUphillHold(TrainState train, double uphill) =>
+            train.Controls.SlowAir && train.Controls.HasTrainBrake && !train.Controls.ContinuousThrottle
+            && uphill >= Tuning.GradeStartFrom && train.HandbrakeCars > 0
+            && (Adhesion(train) < Tuning.PoorRailAdhesion || IndependentHold(LocoShare(train)) < RequiredHold(uphill));
+
+        // GripShare is the highest reading across engines, so it only
+        // measures the whole pull directly on a single powered engine.
+        private bool ProvePullBeforeRelease(TrainState train, double uphill) =>
+            train.HandbrakesOn > 0 && train.AirKnown && !NeedCharge(train) && CylindersReleased(train)
+            && NeedsUphillHold(train, uphill) && !Controls(train).PreferIndependent
+            && train.HasMotorCurrent && train.PowerCars == 1 && train.TrainMass > 0 && train.GripForce > 0;
+
+        private bool DepartureWait(TrainState train, double uphill, double speed) =>
+            controller.DepartureWaiting || Math.Abs(speed) < StandingSpeed || train.HandbrakesOn > 0
+            // A new downhill order can arrive during the last few cm/s of
+            // a stop. Secure the cut before releasing depleted direct air.
+            // Never confuse an in-motion service reduction with a restart.
+            || (controller.FirstUpdate && train.Controls.SlowAir && uphill < -Tuning.GradeStartFrom
+                && Math.Abs(speed) < Tuning.StandingBelow && NeedCharge(train, downhill: true))
+            || (speed < 0 && speed > -Tuning.StandingBelow && NeedsUphillHold(train, uphill));
+
+        private bool CylindersReleased(TrainState train) =>
+            !train.AirKnown || train.CarCylinderMax < Settings.ReleasedCylinder
+            || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder);
+
         /// <summary>
-        /// Freight-car hand brakes required to hold the train on a grade with safety margin while
-        /// the train brake is released to charge. Returns 0 on level/light grades, on uphill starts
-        /// (which take up power against the brakes), when no charge is needed, or when the engine's
-        /// independent brake holds the train with margin on its own.
+        /// Freight-car hand brakes to hold a grade during recharge. Heavy or wet notched
+        /// starts also need them until the car cylinders have released.
         /// </summary>
         public int NeededHoldHandbrakes(TrainState train, double uphill, bool downhill, int extra = 0)
         {
             if (!train.Controls.HasTrainBrake || !train.AirKnown || train.WagonCount <= 0)
                 return 0;
             if (uphill >= controller.Tuning.GradeStartFrom)
-                return 0;
+                return NeedsUphillHold(train, uphill) && (NeedCharge(train) || !CylindersReleased(train))
+                    ? train.HandbrakeCars : 0;
             var grade = Math.Abs(train.RiseTowardA);
             if (grade < controller.Tuning.GradeStartFrom)
                 return 0;
@@ -723,11 +965,9 @@ namespace AIEngineer.Core.Driving
             var available = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
             if (available <= 0)
                 return 0;
-            var needDecel = grade * 9.81 * 1.5;
-            var locoShare = train.LocoMassShare > 0
-                ? train.LocoMassShare
-                : (double)Math.Max(1, train.PowerCars) / Math.Max(1, train.CarCount);
-            var indHold = Settings.LightBraking.Deceleration * 0.65 * locoShare;
+            var needDecel = RequiredHold(grade);
+            var locoShare = LocoShare(train);
+            var indHold = IndependentHold(locoShare);
             if (indHold >= needDecel && extra <= 0)
                 return 0;
             var perCar = 0.20 * Math.Max(0.1, 1.0 - locoShare) / Math.Max(1, available);
@@ -748,9 +988,9 @@ namespace AIEngineer.Core.Driving
             if (!train.AirKnown)
                 return true;
             return train.HandbrakesOn == 0
-                && train.CarPipeMin >= Settings.ChargedPipe
+                && train.CarPipeMin >= RequiredPipe(train)
                 && (!downhill || !train.AuxKnown || train.CarAuxMin >= Settings.ChargedAuxDownhill)
-                && (train.CarCylinderMax < Settings.ReleasedCylinder || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder));
+                && CylindersReleased(train);
         }
 
         // A brake that won't come off all the way, accepted for the train of this many cars (-1: none).
@@ -761,11 +1001,11 @@ namespace AIEngineer.Core.Driving
         /// <summary>What the engineer is waiting on while the brakes come off, for its status.</summary>
         private string AirStatus(TrainState train, bool downhill = false)
         {
-            if (train.CarPipeMin < Settings.ChargedPipe)
-                return $"Charging the train line: {Math.Max(0, train.CarPipeMin):F1} of {Settings.ChargedPipe:F1} bar";
+            if (train.CarPipeMin < RequiredPipe(train))
+                return $"Charging the train line: {Math.Max(0, train.CarPipeMin):F1} of {RequiredPipe(train):F1} bar";
             if (downhill && train.AuxKnown && train.CarAuxMin < Settings.ChargedAuxDownhill)
                 return $"Charging the reservoirs: {Math.Max(0, train.CarAuxMin):F1} of {Settings.ChargedAuxDownhill:F1} bar";
-            if (train.HandbrakesOn > 0)
+            if (train.HandbrakesOn > 0 && CylindersReleased(train))
                 return $"Taking off {train.HandbrakesOn} hand brake{(train.HandbrakesOn == 1 ? "" : "s")}";
             return $"Releasing the brakes: {train.CarCylinderMax:F1} bar in the cylinders";
         }
@@ -774,7 +1014,11 @@ namespace AIEngineer.Core.Driving
 
         public EngineerOutput Tick(double dt, TrainState train, IEngineerWorld world)
         {
-            clock += dt;
+            if (!Paused)
+                clock += dt;
+            // Coupling or splitting can change the train id before the route is cleared.
+            if (owner != train.Owner)
+                board?.Leave(owner, this);
             owner = train.Owner;
             var output = new EngineerOutput { Active = Mode != EngineerMode.Off };
             // A helper's controls are worked on the game side, from the lead engine.
@@ -800,14 +1044,32 @@ namespace AIEngineer.Core.Driving
             {
                 if (Status != "Derailed or off the network")
                     Note = "Derailed or off the network";
-                Status = "Derailed or off the network";
+                Explain(EngineerReason.OffTrack, "Derailed or off the network");
                 output.Controls = Hold(train);
+                ProtectIndependent(train, dt, ref output.Controls);
                 return output;
             }
-            if (!train.CanMove)
+            if (Paused)
             {
-                Status = "Loco can't move (engine off?)";
-                output.Controls = Hold(train);
+                var moving = Math.Abs(train.SpeedTowardA) >= StandingSpeed;
+                Explain(EngineerReason.RequestedHold, moving ? "Stopping to hold" : "Held by request");
+                output.Controls = moving ? StopForHold(train, dt) : Hold(train, emergency: true);
+                ProtectIndependent(train, dt, ref output.Controls);
+                return output;
+            }
+            // Parked until the player releases it, a train may have its engine shut down.
+            if (!train.CanMove && !(AwaitsRelease && Math.Abs(train.SpeedTowardA) < StandingSpeed))
+            {
+                Explain(EngineerReason.NoPower, train.Supply.Notice());
+                output.Controls = Hold(train, longStand: AtLongWait(train));
+                ProtectIndependent(train, dt, ref output.Controls);
+                return output;
+            }
+            if (world.Occupancy.ScanIncomplete)
+            {
+                Explain(EngineerReason.PositionsUnknown, "Waiting for car positions");
+                output.Controls = Hold(train, longStand: AtLongWait(train));
+                ProtectIndependent(train, dt, ref output.Controls);
                 return output;
             }
             switch (Mode)
@@ -820,11 +1082,58 @@ namespace AIEngineer.Core.Driving
                     TickWaypoints(dt, train, world, ref output);
                     break;
             }
+            if (train.Supply.Interrupted())
+                output.Controls.Throttle = 0;
             if (output.Toward.HasValue)
                 lastToward = output.Toward;
             if (controller.CantMove != CantMove.No && (Mode == EngineerMode.Road || Mode == EngineerMode.Yard || Mode == EngineerMode.Waypoints))
                 GiveUp(train, ref output);
+            // A slow-air train can creep below the wrong-way threshold
+            // even under full service. Secure the cars after giving up,
+            // including when the train only comes to a stand on a later tick.
+            var failedUphill = cantMoveStatus != null && cantMoveReason == EngineerReason.Traction
+                && !gaveUpUnderWay && gaveUpGrade >= Tuning.GradeStartFrom;
+            var coolingOnGrade = controller.CoolingOnClimb && output.Toward.HasValue
+                && (output.Toward == ConsistEnd.A ? train.RiseTowardA : -train.RiseTowardA) >= Tuning.GradeStartFrom;
+            // Road zero can precede a departure on the same tick sequence.
+            // Secure the standing cut before its air is released, including
+            // when an external change has just taken the hand brakes off.
+            var uphillRoadHold = Mode == EngineerMode.Road && RoadSpeed <= 0.01
+                && NeedsUphillHold(train, Toward == ConsistEnd.A ? train.RiseTowardA : -train.RiseTowardA);
+            if ((failedUphill || coolingOnGrade || uphillRoadHold) && train.Controls.SlowAir
+                && Math.Abs(train.SpeedTowardA) < Tuning.StandingBelow && train.HandbrakesOn < train.HandbrakeCars)
+            {
+                output.ReleaseHandbrakes = false;
+                output.SetHandbrakes = train.HandbrakeCars - train.HandbrakesOn;
+            }
+            ProtectIndependent(train, dt, ref output.Controls);
             return output;
+        }
+
+        private void ProtectIndependent(TrainState train, double dt, ref ControlOutput brakes)
+        {
+            if (!train.Controls.ManualLapLocoBrake || Math.Abs(train.SpeedTowardA) < Tuning.StandingBelow)
+            {
+                independentCeiling = 1;
+                return;
+            }
+
+            // With the H-6 set, S-6 Running alone cannot vent the application. Bail the
+            // engine while its wheels slide, leaving the cars' service reduction in place.
+            if (train.LocoWheelSliding && (brakes.LocoBrake > 0 || brakes.TrainBrake > 0 || train.LocoBrakeCylinderShare > 0))
+            {
+                var applied = train.LocoBrakeCylinderShare > 0 ? train.LocoBrakeCylinderShare : brakes.LocoBrake;
+                independentCeiling = Math.Min(independentCeiling, Math.Max(Tuning.SlideFloor, applied - Tuning.SlideInitialCut));
+                brakes.Throttle = 0;
+                brakes.LocoBrake = 0;
+                brakes.BailOff = brakes.TrainBrake > 0.01;
+                brakes.Sand = true;
+            }
+            else if (independentCeiling < 1)
+            {
+                independentCeiling = Math.Min(1, independentCeiling + Tuning.SlideRecovery * dt);
+                brakes.LocoBrake = Math.Min(brakes.LocoBrake, independentCeiling);
+            }
         }
 
         // ---- A train it can't move ----
@@ -835,36 +1144,40 @@ namespace AIEngineer.Core.Driving
 
         // What the engineer says it does, holding a train it gave up on, until its next order.
         private string cantMoveStatus;
+        private EngineerReason cantMoveReason;
 
         /// <summary>
         /// A fair try made (the sand, the easing, the take-up, rests for the
         /// motors) and the train not moving, or not keeping moving: the
         /// orders end, and the train is held on its brakes until the next.
         /// </summary>
-        private void GiveUp(TrainState train, ref EngineerOutput output)
+        private void GiveUp(TrainState train, ref EngineerOutput output, CantMove? cause = null)
         {
-            gaveUp = controller.CantMove;
-            gaveUpUnderWay = controller.Progress > 50;
+            gaveUp = cause ?? controller.CantMove;
+            gaveUpUnderWay = controller.Progress > 50 && !controller.GuardedStart;
             var toward = output.Toward ?? lastToward ?? ConsistEnd.A;
             gaveUpGrade = toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
+            RepeatStops = false;
             queue.Clear();
             Mode = EngineerMode.Waypoints;
             ClearRoute();
             cantMoveStatus = gaveUpUnderWay ? "Can't keep the train moving here" : "Can't get the train moving here";
-            Status = cantMoveStatus;
+            Explain(cantMoveReason = EngineerReason.Traction, cantMoveStatus);
             output.Controls = Hold(train);
         }
 
-        private void RefuseHoldCharge(TrainState train, ref EngineerOutput output)
+        private void RefuseDescent(TrainState train, ref EngineerOutput output, CantMove cause)
         {
-            gaveUp = CantMove.HoldCharge;
+            gaveUp = cause;
             gaveUpUnderWay = false;
             gaveUpGrade = Math.Abs(train.RiseTowardA);
+            RepeatStops = false;
             queue.Clear();
             Mode = EngineerMode.Waypoints;
             ClearRoute();
-            cantMoveStatus = "Can't hold the train to charge here";
-            Status = cantMoveStatus;
+            cantMoveStatus = cause == CantMove.InsufficientBrakes
+                ? "Full braking cannot hold this descent" : "Can't hold the train to charge here";
+            Explain(cantMoveReason = EngineerReason.CannotHold, cantMoveStatus);
             output.Controls = Hold(train, emergency: true);
         }
 
@@ -886,17 +1199,38 @@ namespace AIEngineer.Core.Driving
 
         private void TickWaypoints(double dt, TrainState train, IEngineerWorld world, ref EngineerOutput output)
         {
+            approachingCut = false;
             if (Holding != null)
             {
-                Status = Holding;
-                output.Controls = Hold(train);
+                Explain(HoldReason, Holding);
+                // A long wait is held as firmly while something else holds the train too.
+                output.Controls = Hold(train, longStand: AtLongWait(train));
                 return;
             }
             if (queue.Count == 0)
             {
-                Status = cantMoveStatus ?? "Waiting for orders";
+                if (cantMoveStatus == null)
+                    Status = "Waiting for orders";
+                else
+                    Explain(cantMoveReason, cantMoveStatus);
                 output.Controls = Hold(train);
                 return;
+            }
+            // Renew even on the ticks spent standing clear or waiting for a replan.
+            // An expired claim must not be reclaimed over a newer maneuver.
+            if (ChosenSiding.HasValue)
+            {
+                var track = ChosenSiding.Value;
+                if (world.Meets == null || world.Meets.SidingClaimed(track, this)
+                    || world.Occupancy.IsOccupied(track, owner)
+                    || !Refuge(world.Graph, track, train.Length))
+                {
+                    ClearRoute();
+                    output.Controls = Hold(train);
+                    Explain(EngineerReason.GivingWay, "Meet siding unavailable; replanning");
+                    return;
+                }
+                Report(world, train, -1);
             }
             var wp = detour ?? queue[0];
             if (carsAtOrderStart < 0)
@@ -925,11 +1259,19 @@ namespace AIEngineer.Core.Driving
             // An order carried out where the train stands: no route, once it stands.
             if (wp.Here)
             {
-                output.Controls = Hold(train);
-                if (Math.Abs(train.SpeedTowardA) < StandingSpeed)
-                    ArriveAt(wp, train, ref output);
+                var wait = wp.WaitCondition;
+                var atRest = Math.Abs(train.SpeedTowardA) < StandingSpeed;
+                var waiting = atRest && wait != null && !wait.Ready(train, world);
+                // Released, the brakes come off at once; until then a long wait is held as firmly as an
+                // empty queue: the independent alone may not hold a grade.
+                output.Controls = Hold(train, longStand: atRest && wait != null && wait.LongStand
+                    && (waiting || wait.Kind == WaitKind.Duration));
+                if (!atRest)
+                    Status = wait != null ? "Stopping to wait" : "Stopping to cut off cars";
+                else if (waiting)
+                    Explain(wait.Impossible ? EngineerReason.WaitImpossible : EngineerReason.ScheduledWait, wait.Status);
                 else
-                    Status = "Stopping to cut off cars";
+                    ArriveAt(wp, train, ref output);
                 return;
             }
 
@@ -947,29 +1289,69 @@ namespace AIEngineer.Core.Driving
             // Stood aside for a train met face to face: not off again toward it until it has passed.
             if (route == null && waitingToPass >= 0 && clock < passCheckAt)
             {
+                Explain(EngineerReason.GivingWay, "Stood aside; waiting for the other train to pass");
                 output.Controls = Hold(train);
                 return;
             }
 
             if (route == null)
             {
+                var priorStop = blockage.Other.HasValue ? blockage : retryStop;
+                retryStop = default;
                 if (!Plan(wp, train, world))
                 {
-                    // Giving way, with no way round it: step aside, off its route, until it has passed.
-                    if (detour == null && givingWayTo >= 0 && planFailures > 0 && lastPlanAttempt == clock)
-                        StepAside(train, world);
+                    if (planFailures > 0 && lastPlanAttempt == clock)
+                    {
+                        if (detour != null)
+                        {
+                            // The place to step aside can't be reached any more: back to the order, and look again.
+                            detour = null;
+                            ChosenSiding = null;
+                            if (givingWayTo < 0)
+                                givingWayTo = asideFor;
+                            // Still in that meet, and still the one to give way until the other takes over.
+                            metWith = givingWayTo;
+                            metGives = true;
+                            asideFor = -1;
+                            planFailures = 0;
+                            lastPlanAttempt = double.NegativeInfinity;
+                        }
+                        else if (givingWayTo >= 0)
+                        {
+                            // Giving way, with no way round it: step aside, off its route, until it has passed.
+                            nowhereToGo = !StepAside(train, world);
+                        }
+                    }
+                    // Still in the meet with no route of its own: the other train may be the one that can move.
+                    if (detour == null && givingWayTo >= 0)
+                        Report(world, train, givingWayTo);
+                    if (priorStop.Other.HasValue && (Reason == EngineerReason.NoRoute || Reason == EngineerReason.RouteFouled
+                        || Reason == EngineerReason.WrongArrival))
+                    {
+                        blockage = priorStop;
+                        if (ConfirmedBlocker(train, world).HasValue)
+                            retryStop = blockage;
+                        else
+                            blockage = default;
+                    }
                     output.Controls = Hold(train);
                     return;
                 }
                 givingWayTo = -1;
+                // Stepping aside, its own way still stands behind it: the other train goes by it should the refuge be lost.
+                if (detour == null)
+                    metRoute = null;
+                nowhereToGo = false;
                 if (detour == null && waitingToPass >= 0 && StillToPass(world))
                 {
                     Replan();
                     passCheckAt = clock + PassCheckInterval;
-                    Status = "Stood aside; waiting for the other train to pass";
+                    Explain(EngineerReason.GivingWay, "Stood aside; waiting for the other train to pass");
                     output.Controls = Hold(train);
                     return;
                 }
+                if (waitingToPass >= 0)
+                    ChosenSiding = null;
                 waitingToPass = -1;
             }
 
@@ -1037,6 +1419,7 @@ namespace AIEngineer.Core.Driving
             var cap = train.DrivetrainMaxSpeed > 0 ? Math.Min(Settings.MaxSpeed, train.DrivetrainMaxSpeed) : Settings.MaxSpeed;
             cap = Math.Min(cap, SnowDowngradeSpeed(Adhesion(train), Downhill(train, leader)));
             var stopAt = legEnd;
+            var obstruction = EngineerReason.None;
             var reason = lastLeg ? "waypoint" : "reversal";
             var lookahead = Math.Max(300, braking.DistanceToSlow(Math.Max(speed, cap), 0) + 150);
             // Switches are set only as the train needs them: within its braking distance and a margin.
@@ -1047,8 +1430,36 @@ namespace AIEngineer.Core.Driving
             // switch it may want.
             var letThrough = metWith >= 0 && !metGives && GivingWayAhead(world);
 
+            // Keep the exit and everything beyond it free for the oncoming
+            // crew. Physical obstructions closer than this stop still win.
+            var opposing = -1;
+            if (!letThrough && !OnMeetDetour && world.Meets?.HasOther(owner) == true)
+            {
+                for (var i = 0; i < leg.Switches.Count; i++)
+                {
+                    var exit = leg.Switches[i];
+                    if (exit.AtDistance <= progress)
+                        continue;
+                    if (exit.AtDistance > progress + lookahead || exit.AtDistance - AsideClear >= stopAt)
+                        break;
+                    var before = leg.Pieces[leg.PieceIndexAt(exit.AtDistance - 0.01)];
+                    if (before.Track == world.Graph.Junction(exit.Junction).StemTrack)
+                        continue;
+                    opposing = world.Meets.Opponent(world.Graph, exit, this, owner, train.Length);
+                    if (opposing < 0)
+                        continue;
+                    stopAt = exit.AtDistance - AsideClear;
+                    switchReach = Math.Min(switchReach, stopAt - progress);
+                    obstruction = EngineerReason.GivingWay;
+                    reason = "an opposing train on the single line";
+                    break;
+                }
+            }
+
             // Switches ahead: set them, or stop short of one that can't be.
             var waitingForSwitch = false;
+            SwitchSetting? blockedSwitch = null;
+            var foulingReach = 0.0;
             var legSwitches = leg.Switches;
             for (var i = 0; i < legSwitches.Count && !letThrough; i++)
             {
@@ -1076,7 +1487,9 @@ namespace AIEngineer.Core.Driving
                 {
                     stopAt = before;
                     reason = "a switch that can't be set";
+                    obstruction = EngineerReason.SwitchBlocked;
                     waitingForSwitch = true;
+                    blockedSwitch = sw;
                 }
                 break;
             }
@@ -1091,6 +1504,7 @@ namespace AIEngineer.Core.Driving
             {
                 stopAt = Math.Min(stopAt, progress);
                 reason = "a train giving way";
+                obstruction = EngineerReason.GivingWay;
             }
 
             // Another train coming this way: it brakes too (or should), and each takes half the gap.
@@ -1101,19 +1515,23 @@ namespace AIEngineer.Core.Driving
             {
                 stopAt = obstacle - Settings.CarGap;
                 reason = "cars ahead";
+                obstruction = EngineerReason.CarsAhead;
             }
-            var fouledStop = FouledSwitchAhead(leg, progress, lookahead, world, out var fouled);
+            var fouledStop = FouledSwitchAhead(leg, progress, lookahead, world, out var fouled, out var foulReach);
             if (fouledStop < stopAt)
             {
                 stopAt = fouledStop;
                 reason = "cars fouling a switch";
-                if (target && fouled < obstacle)
+                obstruction = EngineerReason.SwitchBlocked;
+                blockedSwitch = fouled;
+                foulingReach = foulReach;
+                if (target && fouled.AtDistance < obstacle)
                     target = false;
             }
 
             Progress = progress;
             output.Toward = leader;
-            if (target && waitingForSwitch && stopAt < obstacle)
+            if (target && (waitingForSwitch || opposing >= 0) && stopAt < obstacle)
             {
                 // A switch it can't set comes first: wait there before running in to couple.
                 target = false;
@@ -1125,16 +1543,31 @@ namespace AIEngineer.Core.Driving
             }
 
             StopAt = stopAt;
+            // On direct-release air the train may reach a steep stop before
+            // it has held a steady brake long enough to measure the grade.
+            var steepStop = train.AmericanAir && train.Controls.SlowAir && !IndependentOnly(train)
+                && stopAt - progress <= 550 && StopDescent(world.Graph, leg, stopAt, train.Length) >= 0.015;
+            if (steepStop)
+            {
+                braking = new BrakingModel(Math.Min(braking.Deceleration, 0.022), braking.Delay);
+                StoppingDistance = braking.DistanceToSlow(Math.Max(speed, 0), 0);
+                cap = Math.Min(cap, braking.SpeedToMeet(2.2, Math.Max(0, stopAt - progress - 400)));
+            }
             TargetSpeed = planner.TargetSpeed(progress, cap, stopAt, braking);
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
             var downhill = uphill < -controller.Tuning.GradeStartFrom;
             var needHoldHb = NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes);
-            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var willWait = DepartureWait(train, uphill, speed);
             var holdForHandbrakes = willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
             var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
             var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
             output.Controls = controller.Update(new ControlInput
             {
+                SteepStop = steepStop,
+                EmptyAmericanCylinders = train.AmericanAir && train.AirKnown && train.AuxKnown
+                    && train.CarCylinderMax < Settings.ReleasedCylinder && train.CarAuxMin < Settings.ChargedAuxDownhill,
+                CanResetMixedAir = train.AuxKnown && train.CarAuxMin >= Settings.ChargedAuxDownhill
+                    && train.CarCylinderMax > Settings.ReleasedCylinder,
                 Speed = speed,
                 Target = TargetSpeed,
                 TargetAhead = planner.TargetSpeed(progress + Math.Max(0, speed) * braking.Delay, cap, stopAt, braking),
@@ -1143,6 +1576,7 @@ namespace AIEngineer.Core.Driving
                 Dt = dt,
                 BrakesDragging = !AirReady(train, downhill),
                 HandbrakesOn = train.HandbrakesOn > 0,
+                ProvePull = ProvePullBeforeRelease(train, uphill),
                 HoldForHandbrakes = holdForHandbrakes,
                 PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
@@ -1174,8 +1608,16 @@ namespace AIEngineer.Core.Driving
 
             var stopped = Math.Abs(speed) < 0.05;
             var atStop = stopAt - progress <= Math.Max(2, controller.Tuning.FinalStopDistance + 0.5);
+            // Below 0.1 m/s stock rolling brake force fades. At the mark,
+            // put on the freight handbrakes needed for the next recharge
+            // while the train brake is still fully applied.
+            if (atStop && uphill <= -0.022 && train.Controls.SlowAir && !stopped
+                && Math.Abs(speed) < Tuning.StandingBelow && output.Controls.TrainBrake >= 0.99
+                && output.Controls.Throttle <= 0 && !train.WheelSliding && !train.Slipping
+                && needHoldHb > train.HandbrakesOn)
+                output.SetHandbrakes = needHoldHb - train.HandbrakesOn;
             // Cars standing on the waypoint, or just past it: alongside them is as near as it gets.
-            var carsAtWaypoint = lastLeg && !coupling && reason == "cars ahead" && !world.Occupancy.IsMoving(obstacleOwner)
+            var carsAtWaypoint = lastLeg && !coupling && obstruction == EngineerReason.CarsAhead && !world.Occupancy.IsMoving(obstacleOwner)
                 && (obstacle >= legEnd - 1 || world.Occupancy.IsOccupiedBy(wp.Position.Track, wp.Position.Offset - 1, wp.Position.Offset + 1, obstacleOwner));
             if (stopped && atStop && (stopAt >= legEnd - 0.01 || carsAtWaypoint))
             {
@@ -1206,7 +1648,9 @@ namespace AIEngineer.Core.Driving
 
             if (stopped && atStop && letThrough)
             {
-                Status = "Waiting for the train giving way to clear the line";
+                Explain(EngineerReason.GivingWay, "Waiting for the train giving way to clear the line");
+                if (!target && obstacleOwner == metWith && obstacle - progress <= Settings.CarGap + 2)
+                    RecordStop(null);
                 // Still held up by it, as it sees: it goes on giving way.
                 Report(world, train, metWith);
                 return;
@@ -1215,8 +1659,12 @@ namespace AIEngineer.Core.Driving
             {
                 if (double.IsNaN(blockedSince))
                     blockedSince = clock;
-                Status = "Waiting: " + reason;
-                var heldBy = reason == "cars ahead" ? obstacleOwner : -1;
+                Explain(obstruction, "Waiting: " + reason);
+                // Held at a switch counts too, by the train that keeps it from being set: two trains can
+                // meet at the points, one of them held there and the other by its cars.
+                var heldBy = obstruction == EngineerReason.GivingWay ? opposing
+                    : obstruction == EngineerReason.CarsAhead ? obstacleOwner
+                    : obstruction == EngineerReason.SwitchBlocked ? BlockerAt(StopHere(blockedSwitch), world) ?? -1 : -1;
                 Report(world, train, heldBy);
                 // Another engineer's train, held up by this one: met face to face on one line. One gives
                 // way, looking for a way round or a place to step aside; the other waits for it, and
@@ -1225,13 +1673,29 @@ namespace AIEngineer.Core.Driving
                 if (heldBy >= 0 && board != null && board.TryGet(heldBy, out var other, out var otherWaitsOn, out var otherLength)
                     && !ReferenceEquals(other, this) && otherWaitsOn == owner)
                 {
-                    metWith = heldBy;
-                    metGives = MeetBoard.Gives(train.Length, owner, otherLength, heldBy);
+                    if (metWith != heldBy)
+                    {
+                        // If one crew has decided, the other takes the complementary role.
+                        // A tablet press between ticks must never make both crews back up.
+                        metGives = other.metWith == owner ? !other.metGives
+                            : MeetBoard.Gives(train.Length, owner, MeetPreference, otherLength, heldBy, other.MeetPreference);
+                        metWith = heldBy;
+                    }
+                    // The one giving way has nowhere to go: this one tries instead.
+                    if (!metGives && other.nowhereToGo && other.givingWayTo == owner)
+                    {
+                        metGives = true;
+                        // Told at once, whatever holds it just then: it now waits for this one, and doesn't
+                        // follow it as it backs off, even once it finds a way again.
+                        if (other.metWith == owner)
+                            other.metGives = false;
+                    }
                 }
                 if (heldBy >= 0 && heldBy == metWith)
                 {
                     // Still the train met, though it no longer waits (it's off to give way): the same rule.
                     Status = metGives ? "Waiting: a train coming the other way; giving way" : "Waiting: a train coming the other way";
+                    Reason = EngineerReason.GivingWay;
                     if (!metGives)
                         after *= Settings.MeetHoldFactor;
                 }
@@ -1239,12 +1703,26 @@ namespace AIEngineer.Core.Driving
                 {
                     heldBy = -1;
                 }
+                // A switch wait that isn't mutual stays out of the meet: it must not trigger a reversal.
+                if (obstruction == EngineerReason.CarsAhead || obstruction == EngineerReason.SwitchBlocked)
+                    RecordStop(obstruction == EngineerReason.SwitchBlocked ? blockedSwitch : null);
+                if (obstruction == EngineerReason.GivingWay && heldBy < 0)
+                    return;
                 if (clock - blockedSince > after)
                 {
                     // Look for a way round whatever stands in the way.
                     blockedSince = double.NaN;
                     avoidOccupied = true;
                     givingWayTo = heldBy;
+                    // On the way to a refuge, the way it wants is still the one it met the other train on.
+                    if (heldBy >= 0 && (detour == null || metRoute == null))
+                    {
+                        metRoute = route;
+                        metLeg = legIndex;
+                        metPiece = pieceHint;
+                    }
+                    // A hold or partial scan can intervene before the first retry.
+                    retryStop = blockage;
                     Replan();
                 }
                 return;
@@ -1253,10 +1731,23 @@ namespace AIEngineer.Core.Driving
             if (!letThrough)
                 metWith = -1;
             Report(world, train, -1);
-            if (waitingForSwitch)
+            if (waitingForSwitch || obstruction == EngineerReason.GivingWay)
                 Status = "Stopping: " + reason;
             else
                 SayRunning(wp, legIndex + 1, route.Legs.Count);
+
+            Blockage StopHere(SwitchSetting? points) => new Blockage
+            {
+                Owner = owner, Graph = world.Graph, Front = front, Leg = leg, Piece = pieceHint,
+                Progress = progress, Range = Settings.CarGap + Math.Max(2, controller.Tuning.FinalStopDistance + 0.5),
+                Switch = points, FoulingReach = foulingReach,
+            };
+
+            void RecordStop(SwitchSetting? points)
+            {
+                blockage = StopHere(points);
+                blockage.Other = BlockerAt(blockage, world);
+            }
         }
 
         /// <summary>
@@ -1268,16 +1759,20 @@ namespace AIEngineer.Core.Driving
             int obstacleOwner, double cap, BrakingModel braking, ref EngineerOutput output)
         {
             var gap = obstacle - progress;
+            approachingCut = true;
             StopAt = obstacle;
             // Down the braking curve to a fast walk for the run in, and to coupling speed a few
             // meters short of the cars; then on at that speed into them, held closely to it.
-            var slowest = Math.Min(Settings.CouplingSpeed, cap);
+            // Settle early below the rescue cutoff, leaving room for the
+            // controller's close-work tolerance and a small grade.
+            var slowest = Math.Min(Settings.CouplingSpeed, wp.RescueApproach ? Math.Min(0.45, cap) : cap);
+            var settle = wp.RescueApproach ? 12 : CoupleSettle;
             var runIn = Math.Max(slowest, Math.Min(Settings.CouplingRunInSpeed, Math.Min(Settings.YardSpeed, cap)));
             double Approach(double at, double gapThen)
             {
                 var v = planner.TargetSpeed(at, cap, double.PositiveInfinity, braking);
                 v = Math.Min(v, braking.SpeedToMeet(runIn, gapThen - CoupleRunIn));
-                v = Math.Min(v, braking.SpeedToMeet(slowest, gapThen - CoupleSettle));
+                v = Math.Min(v, braking.SpeedToMeet(slowest, gapThen - settle));
                 return Math.Max(v, slowest);
             }
             TargetSpeed = Approach(progress, gap);
@@ -1285,7 +1780,7 @@ namespace AIEngineer.Core.Driving
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
             var downhill = uphill < -controller.Tuning.GradeStartFrom;
             var needHoldHb = NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes);
-            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var willWait = DepartureWait(train, uphill, speed);
             var holdForHandbrakes = willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
             var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
             var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
@@ -1302,6 +1797,7 @@ namespace AIEngineer.Core.Driving
                     Dt = dt,
                     BrakesDragging = !AirReady(train, downhill),
                     HandbrakesOn = train.HandbrakesOn > 0,
+                    ProvePull = ProvePullBeforeRelease(train, uphill),
                     HoldForHandbrakes = holdForHandbrakes,
                     PipeEmptyForBrake = pipeEmptyForBrake,
                     Slipping = train.Slipping,
@@ -1351,6 +1847,7 @@ namespace AIEngineer.Core.Driving
                     legIndex = route.Legs.Count;
                     couplingSince = double.NaN;
                     Status = "Couldn't couple at " + (wp.Label ?? "the waypoint");
+                    Reason = EngineerReason.CouplingFailed;
                     output.CoupleAt = null;
                     wp.Outcome = OrderOutcome.NotCoupled;
                     Note = "couldn't couple at " + (wp.Label ?? "the waypoint") + ": the couplers met and wouldn't take";
@@ -1399,7 +1896,6 @@ namespace AIEngineer.Core.Driving
                     Note = "had no cars to leave at " + (wp.Label ?? "the waypoint");
                     queue.RemoveAt(0);
                     ClearRoute();
-                    Status = queue.Count == 0 ? "Waiting for orders" : "Next order";
                     return;
                 }
                 expectedCarsAfterCut = train.CarCount - cars;
@@ -1413,7 +1909,9 @@ namespace AIEngineer.Core.Driving
             if (clock < waitUntil)
             {
                 if (wp.WaitSeconds > 0)
-                    Status = $"At {wp.Label ?? "waypoint"}; waiting {waitUntil - clock:F0} s";
+                    Explain(EngineerReason.ScheduledWait, wp.WaitCondition != null
+                        ? $"Waiting {waitUntil - clock:F0} s"
+                        : $"At {wp.Label ?? "waypoint"}; waiting {waitUntil - clock:F0} s");
                 return;
             }
             if (expectedCarsAfterCut.HasValue && train.CarCount != expectedCarsAfterCut.Value)
@@ -1429,8 +1927,15 @@ namespace AIEngineer.Core.Driving
                     Note = wp.DoneNote;
             }
             queue.RemoveAt(0);
+            if (RepeatStops && wp.Outcome == OrderOutcome.Done)
+            {
+                wp.Outcome = OrderOutcome.None;
+                wp.ArrivalMet = true;
+                queue.Add(wp);
+            }
+            else
+                RepeatStops = false;
             ClearRoute();
-            Status = queue.Count == 0 ? "Waiting for orders" : "Next order";
         }
 
         // ---- Two trains met face to face ----
@@ -1490,7 +1995,9 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         private bool StepAside(TrainState train, IEngineerWorld world)
         {
-            if (board == null || !board.TryGet(givingWayTo, out var other, out _, out _) || other.route == null)
+            // Not while the other is already stepping aside for this one: one moves, the other stays.
+            if (board == null || !board.TryGet(givingWayTo, out var other, out _, out _) || other.WayAhead(out _, out _) == null
+                || other.StepsAsideFor(owner))
                 return false;
             var graph = world.Graph;
             var seen = new HashSet<int>();
@@ -1517,13 +2024,15 @@ namespace AIEngineer.Core.Driving
                         }
                     }
                 }
-                if (!Refuge(graph, track, train.Length) || other.UsesAhead(track) || world.Occupancy.IsOccupied(track, int.MinValue))
+                if (other.UsesAhead(track) || !CanStepAside(world, track, train.Length, owner))
                     continue;
                 tries++;
                 var aside = AsideOn(graph, track, train.Length);
                 var plan = RoutePlanner.Plan(aside, train, world, null, avoidOccupied: true);
                 if (plan.Route == null)
                     continue;
+                ChosenSiding = track;
+                Report(world, train, -1);
                 detour = aside;
                 asideFor = givingWayTo;
                 givingWayTo = -1;
@@ -1538,6 +2047,41 @@ namespace AIEngineer.Core.Driving
 
         /// <summary>How far onto a track stepped aside onto the whole train stands, from each end with a switch, m: clear of the switch's fouling reach.</summary>
         public const double AsideClear = Fouling.Reach + 5;
+
+        /// <summary>Do not pick a refuge whose far turnout is already fouled.
+        /// The route planner only sees turnouts actually crossed on the way in.</summary>
+        public static bool CanStepAside(IEngineerWorld world, int track, double length, int owner)
+        {
+            var graph = world.Graph;
+            if (world.Occupancy.ScanIncomplete || !Refuge(graph, track, length)
+                || world.Occupancy.IsOccupied(track, int.MinValue) || world.Meets?.SidingClaimed(track) == true)
+                return false;
+            return EndsClear(world, track, TrackEnd.Start, owner) && EndsClear(world, track, TrackEnd.End, owner);
+        }
+
+        private static bool EndsClear(IEngineerWorld world, int track, TrackEnd end, int owner)
+        {
+            // Stock turnout legs often join the siding by a plain joint several
+            // metres from the points. Follow the rail up to the fouling limit.
+            var graph = world.Graph;
+            var remaining = Fouling.Reach;
+            var links = graph.Links(track, end);
+            for (var hops = 0; links.Length == 1 && !links[0].NeedsJunction; hops++)
+            {
+                var leg = links[0];
+                remaining -= graph.Length(leg.Track);
+                if (remaining < 0 || hops >= graph.TrackCount)
+                    return true;
+                links = graph.Links(leg.Track, leg.End.Other());
+            }
+            foreach (var link in links)
+            {
+                if (link.NeedsJunction && (world.Jammed(link.Junction, owner)
+                    || Fouling.OtherBranchesFouled(world.Graph, world.Occupancy, link.Junction, link.Branch, owner)))
+                    return false;
+            }
+            return true;
+        }
 
         /// <summary>Whether a track holds a train of <paramref name="trainLength"/> whole, clear of the switches at its ends.</summary>
         private static bool Refuge(TrackGraph graph, int track, double trainLength)
@@ -1578,7 +2122,7 @@ namespace AIEngineer.Core.Driving
             planFailures = 0;
             Replan();
             controller.Reset();
-            Status = "Stood aside; waiting for the other train to pass";
+            Explain(EngineerReason.GivingWay, "Stood aside; waiting for the other train to pass");
         }
 
         /// <summary>
@@ -1588,7 +2132,7 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         private bool StillToPass(IEngineerWorld world)
         {
-            if (route == null || board == null || !board.TryGet(waitingToPass, out var other, out _, out _) || other.route == null)
+            if (route == null || board == null || !board.TryGet(waitingToPass, out var other, out _, out _) || other.WayAhead(out _, out _) == null)
                 return false;
             if (clock - passWaitSince > Settings.PassWaitMax)
             {
@@ -1619,15 +2163,26 @@ namespace AIEngineer.Core.Driving
             return false;
         }
 
-        /// <summary>Whether this engineer's route, from where its train is now, runs over a track.</summary>
+        /// <summary>Its route and where its train is on it; without one, the way it wanted before the train it met.</summary>
+        private Route WayAhead(out int leg, out int piece)
+        {
+            leg = route != null ? legIndex : metLeg;
+            piece = Math.Max(0, route != null ? pieceHint : metPiece);
+            return route ?? metRoute;
+        }
+
+        private bool StepsAsideFor(int train) => detour != null && asideFor == train || waitingToPass == train;
+
+        /// <summary>Whether this engineer's way, from where its train is now, runs over a track.</summary>
         private bool UsesAhead(int track)
         {
-            if (route == null)
+            var way = WayAhead(out var leg, out var piece);
+            if (way == null)
                 return false;
-            for (var l = legIndex; l < route.Legs.Count; l++)
+            for (var l = leg; l < way.Legs.Count; l++)
             {
-                var pieces = route.Legs[l].Pieces;
-                for (var i = l == legIndex ? Math.Max(0, pieceHint) : 0; i < pieces.Count; i++)
+                var pieces = way.Legs[l].Pieces;
+                for (var i = l == leg ? piece : 0; i < pieces.Count; i++)
                 {
                     if (pieces[i].Track == track)
                         return true;
@@ -1636,15 +2191,16 @@ namespace AIEngineer.Core.Driving
             return false;
         }
 
-        /// <summary>Whether this engineer's route, from where its train is now, runs any track of <paramref name="other"/> the other way.</summary>
+        /// <summary>Whether this engineer's way, from where its train is now, runs any track of <paramref name="other"/> the other way.</summary>
         private bool OpposesAhead(Route other)
         {
-            if (route == null)
+            var way = WayAhead(out var leg, out var piece);
+            if (way == null)
                 return false;
-            for (var l = legIndex; l < route.Legs.Count; l++)
+            for (var l = leg; l < way.Legs.Count; l++)
             {
-                var pieces = route.Legs[l].Pieces;
-                for (var i = l == legIndex ? Math.Max(0, pieceHint) : 0; i < pieces.Count; i++)
+                var pieces = way.Legs[l].Pieces;
+                for (var i = l == leg ? piece : 0; i < pieces.Count; i++)
                 {
                     var mine = pieces[i];
                     for (var ol = 0; ol < other.Legs.Count; ol++)
@@ -1671,23 +2227,43 @@ namespace AIEngineer.Core.Driving
                 var since = clock - lastPlanAttempt;
                 var wait = Math.Min(Settings.ReplanIntervalMax, Settings.ReplanInterval * Math.Pow(2, Math.Min(planFailures - 1, 16)));
                 if (since < Settings.ReplanInterval || (since < wait && world.Occupancy.StandingStamp == failedStamp))
+                {
+                    // A temporary hold or partial scan can replace what was
+                    // displayed without changing the outstanding route failure.
+                    if (Reason != retryExplanation.Reason || Status != retryExplanation.Text)
+                        Explain(retryExplanation.Reason, retryExplanation.Text);
                     return false;
+                }
             }
             lastPlanAttempt = clock;
             var avoid = avoidOccupied;
             if (!wp.Resize(train))
             {
                 Status = "Waiting for the order to be replanned";
+                retryExplanation = (Reason, Status);
                 return false;
             }
             var wanted = Leader(wp.Arrival, train, wp.IntoDeadEnd, wp.Action == WaypointAction.Couple);
             if (!TryPlan(wp, train, world, avoid, wanted, out var failure, out var missed))
             {
+                if (failure == RouteFailure.NoPath && Math.Abs(train.SpeedTowardA) < 0.1
+                    && !world.Occupancy.ScanIncomplete && world is ITurntableControl tables
+                    && tables.TryAlign(wp, train, wanted, avoid, Settings.MaxSpeed))
+                {
+                    planFailures = 0;
+                    Explain(EngineerReason.None, "Lining up the turntable");
+                    return false;
+                }
                 Status = failure == RouteFailure.GoalUnderTrain ? "The waypoint is under the train"
                     : failure == RouteFailure.BadTrack ? "Train or waypoint not on the network"
                     : fouledOnTheWay ? "No route to the waypoint: cars foul a switch on the way"
                     : wrongWayOnly ? $"No route to the waypoint {Describe(wp.Arrival)}"
                     : "No route to the waypoint";
+                Reason = failure == RouteFailure.GoalUnderTrain ? EngineerReason.GoalUnderTrain
+                    : failure == RouteFailure.BadTrack ? EngineerReason.BadTrack
+                    : fouledOnTheWay ? EngineerReason.RouteFouled
+                    : wrongWayOnly ? EngineerReason.WrongArrival : EngineerReason.NoRoute;
+                retryExplanation = (Reason, Status);
                 if (planFailures == 0)
                     Note = Status + ". Waiting and retrying";
                 planFailures++;
@@ -1695,6 +2271,7 @@ namespace AIEngineer.Core.Driving
                 return false;
             }
             planFailures = 0;
+            retryExplanation = default;
             // Asked to arrive a certain way, or at a certain end, and no route does: go anyway, and say so.
             wp.ArrivalMet = !missed;
             var label = wp.Label ?? "the waypoint";
@@ -1808,6 +2385,12 @@ namespace AIEngineer.Core.Driving
         /// </summary>
         public string Holding { get; set; }
 
+        /// <summary>Whether the order at the head of the queue is a wait only the player's release ends.</summary>
+        public bool AwaitsRelease => Mode == EngineerMode.Waypoints && detour == null && queue.Count > 0
+            && queue[0].WaitCondition?.NeedsRelease == true;
+
+        public EngineerReason HoldReason { get; set; } = EngineerReason.ExternalHold;
+
         /// <summary>Plans the order's cheapest route (<see cref="RoutePlanner"/>) and readies the engineer to run it.</summary>
         private bool TryPlan(Waypoint wp, TrainState train, IEngineerWorld world, bool avoid, ConsistEnd? lastLeader,
             out RouteFailure failure, out bool missed)
@@ -1884,7 +2467,7 @@ namespace AIEngineer.Core.Driving
         {
             if (Holding != null)
             {
-                Status = Holding;
+                Explain(HoldReason, Holding);
                 output.Controls = Hold(train);
                 return;
             }
@@ -1940,7 +2523,7 @@ namespace AIEngineer.Core.Driving
                 stopAt = obstacle - Settings.CarGap;
                 reason = "cars ahead";
             }
-            var fouledStop = FouledSwitchAhead(walk, progress, lookahead, world, out _);
+            var fouledStop = FouledSwitchAhead(walk, progress, lookahead, world, out _, out _);
             if (fouledStop < stopAt)
             {
                 stopAt = fouledStop;
@@ -1954,7 +2537,7 @@ namespace AIEngineer.Core.Driving
             var uphill = output.Toward == ConsistEnd.B ? -train.RiseTowardA : train.RiseTowardA;
             var downhill = uphill < -controller.Tuning.GradeStartFrom;
             var needHoldHb = cap > 0.01 ? NeededHoldHandbrakes(train, uphill, downhill, extraHoldHandbrakes) : 0;
-            var willWait = controller.DepartureWaiting || Math.Abs(speed) < 0.05 || train.HandbrakesOn > 0;
+            var willWait = DepartureWait(train, uphill, speed);
             var holdForHandbrakes = cap > 0.01 && willWait && !AirReady(train, downhill) && needHoldHb > 0 && train.HandbrakesOn < needHoldHb;
             var availableHb = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
             var pipeEmptyForBrake = train.AirKnown && train.CarPipeMin < 1.5 && availableHb > 0 && train.HandbrakesOn >= availableHb;
@@ -1969,6 +2552,7 @@ namespace AIEngineer.Core.Driving
                 Dt = dt,
                 BrakesDragging = !AirReady(train, downhill),
                 HandbrakesOn = train.HandbrakesOn > 0,
+                ProvePull = ProvePullBeforeRelease(train, uphill),
                 HoldForHandbrakes = holdForHandbrakes,
                 PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
@@ -2090,15 +2674,17 @@ namespace AIEngineer.Core.Driving
         /// <summary>
         /// Where on the leg the train must stop for the first switch ahead
         /// with cars fouling it from another branch, and the switch's own
-        /// distance (<paramref name="at"/>); infinity if none. Facing the
+        /// setting (<paramref name="at"/>). Returns infinity if none. Facing the
         /// points (from the stem), that is short of the points: the cars
         /// stand alongside the track beyond them. Trailing (down a branch),
         /// it is short of where the branches close on each other, the reach
         /// back from the points; and a train already within that reach is
         /// held only by cars nearer the points than it is.
         /// </summary>
-        private double FouledSwitchAhead(RouteLeg leg, double progress, double lookahead, IEngineerWorld world, out double at)
+        private double FouledSwitchAhead(RouteLeg leg, double progress, double lookahead, IEngineerWorld world,
+            out SwitchSetting at, out double foulReach)
         {
+            foulReach = Fouling.Reach;
             var switches = leg.Switches;
             for (var i = 0; i < switches.Count; i++)
             {
@@ -2115,7 +2701,7 @@ namespace AIEngineer.Core.Driving
                         break;
                     if (Fouling.OtherBranchesFouled(world.Graph, world.Occupancy, sw.Junction, sw.Branch, owner))
                     {
-                        at = sw.AtDistance;
+                        at = sw;
                         return sw.AtDistance - Settings.CarGap;
                     }
                     continue;
@@ -2123,11 +2709,12 @@ namespace AIEngineer.Core.Driving
                 var reach = Math.Min(Fouling.Reach, sw.AtDistance - progress + TrailingMargin);
                 if (Fouling.OtherBranchesFouled(world.Graph, world.Occupancy, sw.Junction, sw.Branch, owner, reach))
                 {
-                    at = sw.AtDistance;
+                    at = sw;
+                    foulReach = reach;
                     return sw.AtDistance - Fouling.Reach - Settings.CarGap;
                 }
             }
-            at = double.PositiveInfinity;
+            at = default;
             return double.PositiveInfinity;
         }
 
@@ -2145,21 +2732,31 @@ namespace AIEngineer.Core.Driving
             // reverser already set this way, only a real roll back counts; from
             // neutral, any motion against the way it should go.
             var reverser = train.Reverser ?? lastToward;
+            var uphill = leader == ConsistEnd.A ? train.RiseTowardA : -train.RiseTowardA;
+            var slowRollback = train.Controls.SlowAir && uphill >= Tuning.GradeStartFrom && speed < 0;
             bool ok;
             if (!reverser.HasValue)
                 ok = speed >= -StandingSpeed;
             else if (reverser.Value != leader)
                 ok = Math.Abs(speed) <= StandingSpeed;
             else
-                ok = speed >= -WrongWaySpeed;
+                ok = slowRollback ? speed > -Tuning.StandingBelow : speed >= -WrongWaySpeed;
             if (ok)
                 return false;
+            if (slowRollback && (controller.GuardedStart || (controller.StartingUphill
+                && !train.Controls.ContinuousThrottle && Adhesion(train) < Tuning.PoorRailAdhesion)))
+            {
+                output.Toward = leader;
+                GiveUp(train, ref output, CantMove.Grip);
+                output.Toward = null;
+                return true;
+            }
             controller.Reset();
             TargetSpeed = 0;
             output.Toward = null;
             output.Controls = new ControlOutput
             {
-                TrainBrake = train.Controls.HasTrainBrake ? 0.8 : 0,
+                TrainBrake = train.Controls.HasTrainBrake ? (slowRollback ? 1 : 0.8) : 0,
                 LocoBrake = 1,
                 DynamicBrake = 0,
             };
@@ -2179,6 +2776,38 @@ namespace AIEngineer.Core.Driving
             if (adhesion >= SpeedController.SnowAdhesion || downhill < 0.01)
                 return double.PositiveInfinity;
             return Math.Max(15.0, 30.0 - 1000.0 * (downhill - 0.01)) / 3.6;
+        }
+
+        /// <summary>Mean downgrade under the consist when its leading end reaches the stop.</summary>
+        public static double StopDescent(TrackGraph graph, RouteLeg leg, double stop, double length)
+        {
+            var drop = 0.0;
+            var span = 0.0;
+            for (var i = leg.Pieces.Count - 1; i >= 0; i--)
+            {
+                var start = leg.PieceStart(i);
+                var piece = leg.Pieces[i];
+                if (start >= stop)
+                    continue;
+                if (start + piece.Length <= stop - length)
+                    break;
+                var grades = graph.Grades(piece.Track);
+                if (grades == null)
+                    continue;
+                var sign = (int)piece.Direction;
+                var a = piece.From + sign * Math.Max(0, stop - length - start);
+                var b = piece.From + sign * Math.Min(piece.Length, stop - start);
+                var width = graph.Length(piece.Track) / grades.Length;
+                var lo = Math.Min(a, b);
+                var hi = Math.Max(a, b);
+                for (var j = Math.Max(0, (int)(lo / width)); j < grades.Length && j * width < hi; j++)
+                {
+                    var meters = Math.Min(hi, (j + 1) * width) - Math.Max(lo, j * width);
+                    drop -= sign * grades[j] * meters;
+                    span += meters;
+                }
+            }
+            return span > 0 ? Math.Max(0, drop / span) : 0;
         }
 
         /// <summary>The grade under the train falling the way it is led, 0 on the level or uphill.</summary>
@@ -2263,17 +2892,74 @@ namespace AIEngineer.Core.Driving
         public static BrakingModel SlowAirModel(BrakingModel planned, double holding) =>
             new BrakingModel(planned.Deceleration * Math.Max(0.25, 1 - Math.Max(0, holding)), planned.Delay);
 
+        private double holdTarget;
+
+        // Use the normal service stop and wheel-slide controls until stationary.
+        // There is no marker to overrun and a hold must never ask for power.
+        private ControlOutput StopForHold(TrainState train, double dt)
+        {
+            var speed = Math.Abs(train.SpeedTowardA);
+            var uphill = train.SpeedTowardA >= 0 ? train.RiseTowardA : -train.RiseTowardA;
+            var braking = Braking(train, train.SpeedTowardA >= 0 ? ConsistEnd.A : ConsistEnd.B);
+            // Start about half service (1.5 m/s over the target), then lower
+            // the target at the planned service rate if the brakes fall behind.
+            // Follow faster deceleration down so we never release a reduction.
+            holdTarget = Math.Max(0, Math.Min(speed - 1.5, holdTarget - braking.Deceleration * dt));
+            var controls = controller.Update(new ControlInput
+            {
+                Speed = speed,
+                Target = holdTarget,
+                // Use the close-work threshold through the gap above HoldStopped.
+                Tight = speed <= controller.Tuning.BrakeOnOverspeed,
+                ToStop = double.PositiveInfinity,
+                Halt = true,
+                Dt = dt,
+                Slipping = train.Slipping,
+                SlipLevel = train.SlipLevel,
+                MotorHeat = train.MotorHeat,
+                Uphill = uphill,
+                AmpsShare = train.MotorAmpsShare,
+                MotorCurrentKnown = train.HasMotorCurrent,
+                GripShare = train.GripShare,
+                ChestKnown = train.Steam && train.SteamFeed > 1 && !double.IsNaN(train.SteamChest),
+                ChestPressure = train.SteamChest,
+                FeedPressure = train.SteamFeed,
+                TrainMass = train.TrainMass,
+                GripForce = train.GripForce,
+                FinalDeceleration = FinalDecelerationFor(train, braking),
+                UnsandedGripShare = train.UnsandedGripShare,
+                PowerCut = train.PowerCut,
+                LocoMassShare = train.LocoMassShare,
+                LocoBrakeCylinderShare = train.LocoBrakeCylinderShare,
+                CarCount = train.CarCount,
+                RailAdhesion = train.RailAdhesion,
+                SandLevel = train.SandLevel,
+                WheelSliding = train.WheelSliding,
+                WheelSlideLevel = train.WheelSlideLevel,
+                LocoWheelSliding = train.LocoWheelSliding,
+            }, Controls(train));
+            controls.Throttle = 0;
+            controls.FinishGradeStop &= !train.WheelSliding && !train.Slipping;
+            return controls;
+        }
+
         /// <summary>
         /// The train held where it stands. Under slow air the train brake
         /// stays as set between orders (setting it would only mean waiting
         /// for it to come off again), and goes on for a long stand with no
         /// orders, or to stop a train still on the move.
         /// </summary>
-        private ControlOutput Hold(TrainState train, bool emergency = false)
+        /// <summary>Whether the train stands at the start of a long wait, whatever else holds it just then.</summary>
+        private bool AtLongWait(TrainState train) => Mode == EngineerMode.Waypoints && queue.Count != 0 && detour == null
+            && queue[0].Here && queue[0].WaitCondition?.LongStand == true && Math.Abs(train.SpeedTowardA) < StandingSpeed;
+
+        private ControlOutput Hold(TrainState train, bool emergency = false, bool longStand = false)
         {
             controller.Reset();
             var caps = emergency ? train.Controls : Controls(train);
-            return controller.Held(caps, firm: queue.Count == 0 || emergency, speed: train.SpeedTowardA, grade: train.RiseTowardA);
+            var held = controller.Held(caps, firm: queue.Count == 0 || emergency || longStand, speed: train.SpeedTowardA, grade: train.RiseTowardA);
+            held.FinishGradeStop &= !train.WheelSliding && !train.Slipping;
+            return held;
         }
 
         /// <summary>
@@ -2290,6 +2976,19 @@ namespace AIEngineer.Core.Driving
                 Status = train.Steam
                     ? $"Can't get the train moving; shut off for a minute (try {controller.Stalls})"
                     : $"Can't get the train moving; resting the motors (try {controller.Stalls})";
+                Reason = EngineerReason.Traction;
+                return true;
+            }
+            // A full pipe cannot make up a shortage of brake force. Decide
+            // before taking off a hand brake, including on an already charged cut.
+            if (TargetSpeed > 0.01 && uphill < -Tuning.GradeStartFrom && train.Controls.SlowAir
+                && train.FullBrakeResistance > 0 && train.GradePull > train.FullBrakeResistance
+                && (Math.Abs(train.SpeedTowardA) < StandingSpeed
+                    || (train.HandbrakesOn > 0 && Math.Abs(train.SpeedTowardA) < Tuning.StandingBelow)))
+            {
+                RefuseDescent(train, ref output, CantMove.InsufficientBrakes);
+                output.ReleaseHandbrakes = false;
+                output.SetHandbrakes = Math.Max(0, train.HandbrakeCars - train.HandbrakesOn);
                 return true;
             }
             if (!controller.WaitingForAir)
@@ -2308,7 +3007,7 @@ namespace AIEngineer.Core.Driving
             var available = train.HandbrakeCars > 0 ? train.HandbrakeCars : train.WagonCount;
             if (needCharge && available > 0 && train.HandbrakesOn >= available && controller.AirWaitCreep >= Settings.MaxAirWaitCreep)
             {
-                RefuseHoldCharge(train, ref output);
+                RefuseDescent(train, ref output, CantMove.HoldCharge);
                 return true;
             }
             if (controller.RollingDuringAirWait)
@@ -2317,13 +3016,14 @@ namespace AIEngineer.Core.Driving
                 // once stopped, add more hand brakes if any freight cars remain unset.
                 if (available > 0 && Math.Abs(train.RiseTowardA) >= controller.Tuning.GradeStartFrom)
                     extraHoldHandbrakes = Math.Min(available, Math.Max(extraHoldHandbrakes, train.HandbrakesOn) + Math.Max(2, available / 4));
-                Status = "Stopping before charging the train";
+                Explain(EngineerReason.Air, "Stopping before charging the train");
                 return true;
             }
             if (holdTargetHandbrakes > 0 && train.HandbrakesOn < holdTargetHandbrakes)
             {
                 output.SetHandbrakes = holdTargetHandbrakes - train.HandbrakesOn;
                 Status = $"Setting {holdTargetHandbrakes} hand brake{(holdTargetHandbrakes == 1 ? "" : "s")} to charge the train";
+                Reason = EngineerReason.Air;
                 return true;
             }
             // The line charged, a cylinder stuck a little full: once it has stopped falling for
@@ -2347,19 +3047,17 @@ namespace AIEngineer.Core.Driving
             {
                 lingerSince = double.NaN;
             }
-            var cylindersReady = !train.AirKnown
-                || train.CarCylinderMax < Settings.ReleasedCylinder
-                || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder);
+            var cylindersReady = CylindersReleased(train);
             // On a grade, keep the hand brakes set while charging and releasing the cars' air so a
             // heavy consist can't creep away before it is ready to depart. Once charged and released,
             // let them off with the independent brake still held full on.
             if (train.HandbrakesOn > 0 && ((!needCharge && cylindersReady) || Math.Abs(train.RiseTowardA) < controller.Tuning.GradeStartFrom))
-                output.ReleaseHandbrakes = true;
+                output.ReleaseHandbrakes = !ProvePullBeforeRelease(train, uphill) || (controller.PullReady && !train.Supply.Interrupted());
             // Track charging progress so a shut angle cock or parted hose warns within ~90 s
             // without falsely warning on a long train that is steadily charging.
             if (needCharge)
             {
-                var phase = train.CarPipeMin < Settings.ChargedPipe ? 1 : 2;
+                var phase = train.CarPipeMin < RequiredPipe(train) ? 1 : 2;
                 var bottleneck = phase == 1 ? train.CarPipeMin : train.CarAuxMin;
                 if (phase != airChargePhase || double.IsNaN(airProgressSince))
                 {
@@ -2392,6 +3090,7 @@ namespace AIEngineer.Core.Driving
                 Note = $"its brakes haven't come off in {Settings.AirWaitWarning / 60:F0} minutes ({AirStatus(train, downhill).ToLowerInvariant()}): is a hose apart or an angle cock shut?";
             }
             Status = controller.TakingUpPower ? "Taking up power against the brakes" : AirStatus(train, downhill);
+            Reason = EngineerReason.Air;
             return true;
         }
     }

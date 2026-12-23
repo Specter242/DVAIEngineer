@@ -1,8 +1,14 @@
 using System;
 using System.Collections.Generic;
+#if COMMS_TABLET
+using CommsTablet.Core.Tracks;
+
+namespace CommsTablet.Core.Routing
+#else
 using AIEngineer.Core.Tracks;
 
 namespace AIEngineer.Core.Routing
+#endif
 {
     /// <summary>The two ends of a consist, as the caller names them.</summary>
     public enum ConsistEnd : byte

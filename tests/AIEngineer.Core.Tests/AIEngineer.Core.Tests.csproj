@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="../../src/AIEngineer/UI/Tablet/Languages/*.json" Link="Languages/%(Filename).json" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/AIEngineer.Core/AIEngineer.Core.csproj" />
   </ItemGroup>
 

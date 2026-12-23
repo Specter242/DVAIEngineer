@@ -17,6 +17,24 @@ namespace AIEngineer
     /// </summary>
     public static class Main
     {
+        /// <summary>Optional read-only dispatch link for Railroad Contracts. Call on the game thread.</summary>
+        public static string JobCrew(string jobId)
+        {
+            if (string.IsNullOrEmpty(jobId) || Host.Instance == null)
+                return null;
+            foreach (var session in Host.Sessions)
+            {
+                var run = session.Jobs;
+                if (session.Loco == null || run == null)
+                    continue;
+                if (run.Has(jobId))
+                    return session.Name + " · " + run.Status;
+                if (run.Queued(jobId))
+                    return session.Name + " · Queued";
+            }
+            return null;
+        }
+
         private static bool notifyWarned;
 
         public static UnityModManager.ModEntry Mod { get; private set; }

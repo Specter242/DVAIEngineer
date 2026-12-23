@@ -75,6 +75,8 @@ namespace AIEngineer.UI.Tablet
             public TrackPosition At;
             public string Name;
             public Cut Cut;
+            public int Available;
+            public int? Quantity;
             public TrainCar Loco;
         }
 
@@ -82,6 +84,7 @@ namespace AIEngineer.UI.Tablet
         {
             public string Label;
             public Action Do;
+            public Func<int, string> QuantityLabel;
 
             /// <summary>Offered with no loco chosen: it isn't an order for one.</summary>
             public bool Always;
@@ -177,6 +180,8 @@ namespace AIEngineer.UI.Tablet
 #endif
 
 #if !PUBLIC_RELEASE
+        public static Rect QuantityButtonForTest { get; private set; }
+
         /// <summary>Picks a spot on a track, as a press on it does; returns the index of the order labeled so, or -1.</summary>
         public static int PickTrackForTest(World world, TrackPosition at, string label)
         {
@@ -189,6 +194,8 @@ namespace AIEngineer.UI.Tablet
             }
             return verbs.FindIndex(v => v.Label == label);
         }
+
+        public static int VerbForTest(string label) => verbs.FindIndex(v => v.Label == label);
 
         /// <summary>Presses one of the pick's orders, as on the panel.</summary>
         public static string DoForTest(int index)
@@ -572,7 +579,7 @@ namespace AIEngineer.UI.Tablet
                 return;
             DrawMarks(world, page);
             DrawTitle(page);
-            var panelTop = pick != null ? MapH - PanelHeight(verbs.Count) : MapH - 60f;
+            var panelTop = pick != null ? MapH - PanelHeight(verbs.Count + (pick.Available > 1 ? 1 : 0)) : MapH - 60f;
             DrawTabs(book, page, world, panelTop);
             DrawColumn(book, page, world, panelTop);
             if (pick != null)
@@ -622,6 +629,8 @@ namespace AIEngineer.UI.Tablet
             var queue = chosen.Engineer.Queue;
             for (var i = 0; i < queue.Count; i++)
             {
+                if (queue[i].WaitCondition != null)
+                    continue;
                 var p = page.PointOf(queue[i].Position);
                 if (p == null)
                     continue;
@@ -865,23 +874,25 @@ namespace AIEngineer.UI.Tablet
                 list.Add(new Verb { Label = "Go to", Do = () => TabletUi.Order($"Go to {named.Id}", after, s => Dispatch.GoToTrack(s, world, named, after, Arrival.CarsFirstIntoDeadEnd)) });
                 list.Add(new Verb { Label = "Go to, cars first", Do = () => TabletUi.Order($"Go to {named.Id} (cars first)", after, s => Dispatch.GoToTrack(s, world, named, after, Arrival.CarsFirst)) });
                 list.Add(new Verb { Label = "Go to, loco first", Do = () => TabletUi.Order($"Go to {named.Id} (loco first)", after, s => Dispatch.GoToTrack(s, world, named, after, Arrival.LocoFirst)) });
-                // Its leading end at the spot pressed, not the whole train onto the track.
-                list.Add(new Verb { Label = "Stop here", Do = () => TabletUi.Order($"Stop on {name}", after, s => Give(s, new Waypoint(p) { Label = name })) });
             }
-            else
-            {
-                list.Add(new Verb { Label = "Go here", Do = () => TabletUi.Order($"Go to {name}", after, s => Give(s, new Waypoint(p) { Label = name })) });
-            }
+            // Place the leading end at the point pressed, on yard and open track alike.
+            list.Add(new Verb { Label = "Stop at marker", Do = () => TabletUi.Order($"Stop at marker on {name}", after, s => Give(s, new Waypoint(p) { Label = name })) });
             var n = TabletUi.CarsOf(TabletUi.Chosen);
             if (n > 0)
-                list.Add(new Verb { Label = $"Leave my {Plural(n, "car")} here", Do = () => TabletUi.Order($"Leave {Plural(n, "car")} on {name}", after, s => Give(s, new Waypoint(p, WaypointAction.Uncouple) { CarCount = n, Label = name })) });
+                list.Add(new Verb { Label = $"Leave my {Plural(n, "car")} here", Do = () =>
+                {
+                    var count = pick.Quantity ?? n;
+                    TabletUi.Order($"Leave {Plural(count, "car")} on {name}", after,
+                        s => Give(s, new Waypoint(p, WaypointAction.Uncouple) { CarCount = count, Label = name }));
+                }, QuantityLabel = count => TabletLanguage.Format("Leave here: {0}", count) });
             if (ConductorDesk.CanPlan)
                 list.Add(new Verb { Label = "Conductor", Always = true, Do = () => PlanConductor(world, named, p, name) });
             var bowl = Dispatch.BowlForTrack(network, p.Track);
             if (bowl != null)
                 list.Add(new Verb { Label = $"Sort {bowl.Name}", Always = true, Do = () => TabletUi.OpenSort(bowl) });
             var room = named != null ? $", {named.Length:F0} m{(named.DeadEnd ? ", stub" : "")}" : "";
-            Set(new Pick { Kind = PickKind.Track, At = p, Name = $"<b>{name}</b>{room}" }, list);
+            list.Add(new Verb { Label = "Queue wait…", Do = () => WaitSheet.Open(p.Track, name, null) });
+            Set(new Pick { Kind = PickKind.Track, At = p, Available = n, Name = $"<b>{name}</b>{room}" }, list);
             Changed();
         }
 
@@ -905,7 +916,7 @@ namespace AIEngineer.UI.Tablet
             var loco = Host.LocoOf(car);
             if (loco != null)
             {
-                PickLoco(loco);
+                PickLoco(loco, car);
                 return;
             }
             var cut = Dispatch.Cuts(world, Dispatch.MapPosition(car), 100, null).FirstOrDefault(c => c.Set == car.trainset);
@@ -922,7 +933,18 @@ namespace AIEngineer.UI.Tablet
             {
                 var side = end == 0 ? CutSide.End0 : CutSide.End1;
                 var label = $"Couple, {cut.EndNames[end]} end";
-                list.Add(new Verb { Label = label, Do = () => TabletUi.Order($"Couple to {cut.Short}, {cut.EndNames[end]} end", after, s => Dispatch.PickUp(s, world, cut, after, side)) });
+                list.Add(new Verb
+                {
+                    Label = label,
+                    QuantityLabel = count => string.Format(TabletLanguage.Text("Take {0} ({1})"), count, TabletLanguage.Text(cut.EndNames[end])),
+                    Do = () =>
+                    {
+                        var keep = pick.Quantity;
+                        var action = keep.HasValue ? $"Take {keep.Value} from" : "Couple to";
+                        TabletUi.Order($"{action} {cut.Short}, {cut.EndNames[end]} end", after,
+                            s => Dispatch.PickUp(s, world, cut, after, side, keepCars: keep));
+                    }
+                });
             }
             // Its cars' jobs the player holds: one press hands one over.
             var held = Jobs.Taken();
@@ -934,7 +956,8 @@ namespace AIEngineer.UI.Tablet
             var bowl = Dispatch.BowlForTrack(network, p.Track);
             if (bowl != null)
                 list.Add(new Verb { Label = $"Sort {bowl.Name}", Always = true, Do = () => TabletUi.OpenSort(bowl) });
-            Set(new Pick { Kind = PickKind.Cut, At = p, Cut = cut, Name = $"<b>{cut.Short}</b>{(cut.Jobs != null ? ", " + cut.Jobs : "")}" }, list);
+            list.Add(new Verb { Label = "Queue wait…", Do = () => WaitSheet.Open(p.Track, network.Describe(p.Track), car) });
+            Set(new Pick { Kind = PickKind.Cut, At = p, Cut = cut, Available = cut.Cars, Name = $"<b>{cut.Short}</b>{(cut.Jobs != null ? ", " + cut.Jobs : "")}" }, list);
             Changed();
         }
 
@@ -960,7 +983,7 @@ namespace AIEngineer.UI.Tablet
         }
 
         /// <summary>Hands jobs to the chosen loco, planned together (<see cref="JobRun"/>).</summary>
-        public static void WorkJobs(World world, List<Job> jobs, bool? queue = null)
+        public static bool WorkJobs(World world, List<Job> jobs, bool? queue = null)
         {
             var views = new List<JobView>();
             foreach (var job in jobs)
@@ -974,30 +997,41 @@ namespace AIEngineer.UI.Tablet
                     Main.Warn($"tablet: couldn't read job {job.ID}: {e.GetType().Name}: {e.Message}");
                 }
             }
+            return WorkJobViews(world, views, queue ?? after);
+        }
+
+        internal static bool WorkJobViews(World world, List<JobView> views, bool add)
+        {
             if (views.Count == 0)
-                return;
-            var add = queue ?? after;
+            {
+                TabletUi.Said("Couldn't read the selected jobs.");
+                return false;
+            }
+            foreach (var view in views)
+            {
+                var crew = Main.JobCrew(view.Id);
+                if (crew == null)
+                    continue;
+                TabletUi.Said($"{view.Id} already assigned to {crew}");
+                return false;
+            }
+            var accepted = false;
             var ids = string.Join(", ", views.Select(v => v.Id));
             TabletUi.Order($"working {ids}", add, s =>
             {
-                // Added to the queue behind a run: worked when it ends, the run kept.
-                if (add && s.Jobs != null)
-                {
-                    s.Jobs.Then(views);
-                    return;
-                }
-                if (s.Jobs != null)
-                    s.Jobs.Cancel(s, "it was handed other jobs");
-                s.Jobs = null;
                 var started = JobRun.Start(s, world, views, add, Arrival.BackFirst, out var problems);
+                accepted = started != null;
+                if (accepted)
+                    s.EndDepot();
                 if (problems.Count > 0)
                     Main.Notify($"AI engineer: {s.Name}: left out: {string.Join("; ", problems)}.");
                 if (started == null)
-                    TabletUi.Said($"Nothing {s.Name} can do for {ids}.");
+                    TabletUi.Said(problems.Count == 1 ? problems[0] : $"Nothing {s.Name} can do for {ids}.");
             });
+            return accepted;
         }
 
-        private static void PickLoco(TrainCar loco)
+        private static void PickLoco(TrainCar loco, TrainCar selectedCar = null)
         {
             var list = new List<Verb>();
             var s = Host.SessionFor(loco, false);
@@ -1011,8 +1045,20 @@ namespace AIEngineer.UI.Tablet
                     list.Add(new Verb { Label = label, Do = () => TabletUi.Order(label, false, x => x.SetYard(f, count * Session.CarLength)) });
                 }
                 list.Add(new Verb { Label = "Jobs…", Do = () => TabletUi.Go(TabletTab.Jobs) });
-                if (s != null && s.Engineer.Mode != EngineerMode.Off)
-                    list.Add(new Verb { Label = "Stop here", Do = () => { s.StopHere(); TabletUi.Said($"{loco.ID}: stopped where it is"); } });
+                if (s != null && s.ActiveOrders == null && !s.Rescuing && s.Engineer.CanRepeatStops)
+                    list.Add(new Verb { Label = s.Engineer.RepeatStops ? "End shuttle" : "Repeat stops", Do = () =>
+                    {
+                        if (s.ActiveOrders != null || s.Rescuing || !s.Engineer.CanRepeatStops)
+                        {
+                            TabletUi.Said("Queue at least two ordinary stops first.");
+                            return;
+                        }
+                        s.Engineer.SetRepeatStops(!s.Engineer.RepeatStops);
+                        TabletUi.Said(s.Engineer.RepeatStops ? "Repeating stops." : "Finishing the remaining stops once.");
+                        PickLoco(loco, selectedCar);
+                    } });
+                if (HeldBack.DepotDuty)
+                    list.Add(new Verb { Label = "Depot…", Do = () => DepotSheet.Open(loco) });
             }
             else
             {
@@ -1030,9 +1076,25 @@ namespace AIEngineer.UI.Tablet
                         },
                     });
                 }
-                if (s != null && s.Engineer.Mode != EngineerMode.Off)
-                    list.Add(new Verb { Label = "Stop it here", Do = () => { s.StopHere(); TabletUi.Said($"{loco.ID}: stopped where it is"); } });
             }
+            var rescueLead = PlayerManager.Car;
+            if (s?.RescueHelping == true)
+                list.Add(new Verb { Label = "Detach and return", Do = () =>
+                {
+                    var why = s.ReturnFromRescue();
+                    TabletUi.Said(why ?? $"{loco.ID} detached and returning to its starting point.");
+                } });
+            else if (HeldBack.Rescue && Session.CanOfferRescue(loco, rescueLead))
+                list.Add(new Verb { Label = "Rescue my train", Do = () =>
+                {
+                    var crew = Host.SessionFor(loco, true);
+                    var why = crew == null ? "Only the host can dispatch a helper." : crew.StartRescue(rescueLead);
+                    TabletUi.Said(why ?? $"{loco.ID} approaching {rescueLead.ID}. Keep its handbrake set and its throttle closed.");
+                } });
+            if (s != null && s.Engineer.Mode != EngineerMode.Off)
+                list.Add(new Verb { Label = s.Helper != null ? "Stop helping" : TabletUi.StopLabel, Do = () => TabletUi.StopNow(s) });
+            if (TabletUi.Chosen != null)
+                list.Add(new Verb { Label = "Queue wait…", Do = () => WaitSheet.Open(-1, null, selectedCar ?? loco) });
             var cars = TabletUi.CarsOf(loco);
             Set(new Pick { Kind = PickKind.Loco, Loco = loco, Name = $"<b>{loco.ID}</b> ({Dispatch.TypeName(loco)}){(cars > 0 ? $", with {Plural(cars, "car")}" : "")} · {TabletUi.Short(loco)}" }, list);
             Changed();
@@ -1047,7 +1109,7 @@ namespace AIEngineer.UI.Tablet
         /// <summary>The pick's name and its orders, over the bottom of the map; a press sends one. Returns the panel's rect.</summary>
         private static Rect DrawPanel(World world)
         {
-            var height = PanelHeight(verbs.Count);
+            var height = PanelHeight(verbs.Count + (pick.Available > 1 ? 1 : 0));
             var r = S(0, MapH - height, MapW, height);
             Box(r, Panel);
             var forLoco = pick.Kind == PickKind.Loco;
@@ -1074,11 +1136,24 @@ namespace AIEngineer.UI.Tablet
                 Changed();
             }
             var w = (MapW - 20 - 8 * 5) / 6f;
-            for (var i = 0; i < Math.Min(12, verbs.Count); i++)
+            var offset = pick.Available > 1 ? 1 : 0;
+            var quantityButton = new Rect(r.x + 10, r.y + 74, w, 80);
+#if !PUBLIC_RELEASE
+            QuantityButtonForTest = offset == 0 ? default : quantityButton;
+#endif
+            if (offset != 0 && Button(quantityButton,
+                pick.Quantity.HasValue ? TabletLanguage.Format("Cars: {0}", pick.Quantity.Value) : "Cars: all", PlateOn))
+            {
+                pick.Quantity = MoveQuantity.Next(pick.Available, pick.Quantity);
+                Changed();
+            }
+            for (var i = 0; i < Math.Min(12 - offset, verbs.Count); i++)
             {
                 var v = verbs[i];
-                var cell = new Rect(r.x + 10 + (i % 6) * (w + 8), r.y + 8 + 60 + 6 + (i / 6) * 88, w, 80);
-                if (Button(cell, v.Label, TabletSkin.Verb, TabletUi.Chosen != null || forLoco || v.Always))
+                var slot = i + offset;
+                var cell = new Rect(r.x + 10 + (slot % 6) * (w + 8), r.y + 74 + (slot / 6) * 88, w, 80);
+                var label = pick.Quantity.HasValue && v.QuantityLabel != null ? v.QuantityLabel(pick.Quantity.Value) : v.Label;
+                if (Button(cell, label, TabletSkin.Verb, TabletUi.Chosen != null || forLoco || v.Always))
                 {
                     v.Do();
                     Unpick();

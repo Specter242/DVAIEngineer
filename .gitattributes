@@ -1,0 +1,4 @@
+# Keep shared routing source hashes stable on Windows checkouts.
+/src/AIEngineer.Core/Booklet/*.cs text eol=lf
+/src/AIEngineer.Core/Routing/*.cs text eol=lf
+/src/AIEngineer.Core/Tracks/*.cs text eol=lf

@@ -125,15 +125,9 @@ namespace AIEngineer.Core.Driving
         private readonly ControlTuning tuning;
         private double clock;
         private double throttle;
-        private double slipCeiling = 1;
-        private double slipHold;
-        private double sandFor;
-        private double lastSlipLevel;
-        private bool wasSlipping;
+        private SlipControl slip = SlipControl.Initial;
         private double sandBurstUntil = double.NegativeInfinity;
         private double sandCooldownUntil = double.NegativeInfinity;
-        private double slipUntil = double.NegativeInfinity;
-        private double sandUntil = double.NegativeInfinity;
 
         public HelperController(ControlTuning tuning = null)
         {
@@ -143,15 +137,9 @@ namespace AIEngineer.Core.Driving
         public void Reset()
         {
             throttle = 0;
-            slipCeiling = 1;
-            slipHold = 0;
-            sandFor = 0;
-            lastSlipLevel = 0;
-            wasSlipping = false;
+            slip = SlipControl.Initial;
             sandBurstUntil = double.NegativeInfinity;
             sandCooldownUntil = double.NegativeInfinity;
-            slipUntil = double.NegativeInfinity;
-            sandUntil = double.NegativeInfinity;
         }
 
         public HelperOutput Tick(HelperInput input)
@@ -164,8 +152,8 @@ namespace AIEngineer.Core.Driving
             {
                 throttle = 0;
                 sandBurstUntil = double.NegativeInfinity;
-                wasSlipping = false;
-                lastSlipLevel = 0;
+                slip.WasSlipping = false;
+                slip.LastLevel = 0;
                 double? idleSteamRev = null;
                 if (input.HelperIsSteam && Math.Abs(input.LocoForwardSpeed) >= SteamGear.MovingSpeed)
                     idleSteamRev = input.LocoForwardSpeed > 0 ? 1.0 : 0.0;
@@ -233,8 +221,8 @@ namespace AIEngineer.Core.Driving
             {
                 throttle = 0;
                 sandBurstUntil = double.NegativeInfinity;
-                wasSlipping = input.Slipping;
-                lastSlipLevel = input.Slipping ? input.SlipLevel : 0;
+                slip.WasSlipping = input.Slipping;
+                slip.LastLevel = input.Slipping ? input.SlipLevel : 0;
             }
             else
             {
@@ -266,48 +254,27 @@ namespace AIEngineer.Core.Driving
                 // 1. Wheelslip cut & recovery ceiling (helper's own wheels only).
                 if (input.Slipping)
                 {
-                    var catching = wasSlipping && input.SlipLevel > 0 && lastSlipLevel > 0
-                        && input.SlipLevel < lastSlipLevel * 0.85 && input.GripShare < 1;
-                    if (catching)
-                        throttle = Math.Min(throttle, throttleWas);
-                    else
-                    {
-                        var cut = t.SlipCut * dt + (wasSlipping ? 0 : t.SlipInitialCut);
-                        throttle = Math.Max(0, Math.Min(throttle, throttleWas) - cut);
-                    }
-                    slipCeiling = throttle;
-                    if (!wasSlipping)
-                    {
-                        slipHold = clock - slipUntil < t.SlipRepeatWithin
-                            ? Math.Min(t.SlipHoldMost, Math.Max(t.SlipHold, slipHold * 2))
-                            : t.SlipHold;
-                        sandFor = clock - sandUntil < t.SandRepeatWithin
-                            ? Math.Min(t.SandMost, Math.Max(t.SandFor, sandFor * 2))
-                            : t.SandFor;
-                    }
-                    var hold = slipCeiling < 0.05 ? Math.Min(slipHold, 2.0) : slipHold;
-                    slipUntil = clock + hold;
-                    sandUntil = clock + sandFor;
+                    throttle = slip.Cut(t, throttle, throttleWas, input.SlipLevel, input.GripShare, clock, dt);
                     limit = HelperLimit.WheelSlip;
                 }
-                else if (slipCeiling < 1)
+                else if (slip.Ceiling < 1)
                 {
-                    if (clock >= slipUntil)
-                        slipCeiling = Math.Min(1, slipCeiling + t.SlipRecovery * dt);
-                    if (throttle > slipCeiling)
+                    if (clock >= slip.Until)
+                        slip.Ceiling = Math.Min(1, slip.Ceiling + t.SlipRecovery * dt);
+                    if (throttle > slip.Ceiling)
                     {
-                        throttle = slipCeiling;
+                        throttle = slip.Ceiling;
                         if (limit == HelperLimit.None)
                             limit = HelperLimit.WheelSlip;
                     }
                 }
-                wasSlipping = input.Slipping;
-                lastSlipLevel = input.Slipping ? input.SlipLevel : 0;
+                slip.WasSlipping = input.Slipping;
+                slip.LastLevel = input.Slipping ? input.SlipLevel : 0;
 
                 // 2. Motor / transmission overheating ease (100..115 °C normalized band).
                 if (!input.HelperIsSteam && input.MotorHeat > t.MotorEaseFrom)
                 {
-                    var most = Math.Max(t.MotorEaseFloor, 1.0 - (input.MotorHeat - t.MotorEaseFrom) / t.MotorEaseSpan);
+                    var most = t.HeatCap(input.MotorHeat, currentKnown: false);
                     if (throttle > most)
                     {
                         throttle = most;
@@ -336,19 +303,19 @@ namespace AIEngineer.Core.Driving
                     }
                     if (input.GripShare > t.GripMost)
                     {
-                        var backed = Math.Max(throttleWas * t.GripEaseFrom / input.GripShare, Math.Min(throttle, throttleWas) - t.GripCut * dt);
+                        var backed = t.EaseGrip(throttleWas, throttle, input.GripShare, t.GripEaseFrom, dt);
                         if (backed < throttle)
                         {
                             throttle = backed;
                             limit = HelperLimit.RailGrip;
                         }
-                        slipCeiling = Math.Min(slipCeiling, throttle);
-                        if (slipUntil < clock + t.GripHold)
-                            slipUntil = clock + t.GripHold;
+                        slip.Ceiling = Math.Min(slip.Ceiling, throttle);
+                        if (slip.Until < clock + t.GripHold)
+                            slip.Until = clock + t.GripHold;
                     }
                     else if (!input.Standing && unsandedGrip > t.SandEaseMost && (poorRail || lowSand || unsandedGrip > input.GripShare * 1.05))
                     {
-                        var backed = Math.Max(throttleWas * t.SandEaseHold / unsandedGrip, Math.Min(throttle, throttleWas) - t.GripCut * dt);
+                        var backed = t.EaseGrip(throttleWas, throttle, unsandedGrip, t.SandEaseHold, dt);
                         if (backed < throttle)
                         {
                             throttle = backed;
@@ -383,7 +350,7 @@ namespace AIEngineer.Core.Driving
                 }
                 sand = input.Slipping
                     || (!input.Standing && !input.PowerCut && (
-                        (clock < sandUntil && (throttle > 0.01 || wanted > 0.05))
+                        (clock < slip.SandUntil && (throttle > 0.01 || wanted > 0.05))
                         || (!lowSand && throttle > 0.01 && clock < sandBurstUntil)));
             }
 

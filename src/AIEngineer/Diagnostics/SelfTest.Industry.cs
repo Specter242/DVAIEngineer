@@ -180,7 +180,14 @@ namespace AIEngineer.Diagnostics
                     var unloadTask = unload.tasks.FirstOrDefault();
                     Check(held, suspended == 3 && unloadTask != null && unloadTask.state != TaskState.Done,
                         $"{suspended} of 3 suspended; {unload.ID}'s first task {unloadTask?.state}");
+                    var pending = Jobs.Read(world, unload);
+                    Check("warehouse: offer restoration at the yard holding the suspended job", !pending.CanAssign
+                        && pending.SuspendedAt == station.stationInfo.YardID,
+                        $"held at {pending.SuspendedAt}, expected {station.stationInfo.YardID}, assignable {pending.CanAssign}");
                     yield return BringBackSuspended(station);
+                    var restored = Jobs.Read(world, unload);
+                    Check("warehouse: restored job can be handed to a crew", restored.SuspendedAt == null && restored.CanAssign,
+                        $"{restored.SuspendedAt} {restored.Blocked}");
                     Check("warehouse: the three cars brought back, the loaded one still loaded",
                         Enumerable.Range(0, 3).All(k => Live(k) != null) && Full(2) && EmptyCar(0) && EmptyCar(1),
                         $"back {Enumerable.Range(0, 3).Count(k => Live(k) != null)} of 3; loaded {Full(2)}, the pair empty {EmptyCar(0) && EmptyCar(1)}");
@@ -460,11 +467,7 @@ namespace AIEngineer.Diagnostics
                 Fail(derails, detail);
 
             // Clear the industry for the parts after.
-            if (s.Jobs != null)
-            {
-                s.Jobs.Cancel(s, "the self-test ended it");
-                s.Jobs = null;
-            }
+            s.CancelAssignment("the self-test ended it");
             s.Engineer.ClearQueue();
             CarSpawner.Instance.DeleteTrainCars(spawned.Where(c => c != null).ToList(), true);
             yield return new WaitForSeconds(3);

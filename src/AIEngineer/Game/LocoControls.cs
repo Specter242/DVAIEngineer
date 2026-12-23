@@ -94,7 +94,8 @@ namespace AIEngineer.Game
             if (Mathf.Abs(value - seen) <= Deadband)
                 return null;
             var cabSettling = now < cabSettleUntil;
-            var onNotch = cabNotches > 1 && Mathf.Abs(value * (cabNotches - 1) - Mathf.Round(value * (cabNotches - 1))) < 0.02f;
+            // Onto a notch beside where it was set. Further than that, it is the player's hand.
+            var onNotch = cabNotches > 1 && Mathf.Abs(value - seen) <= 1f / (cabNotches - 1) + 0.02f && Mathf.Abs(value * (cabNotches - 1) - Mathf.Round(value * (cabNotches - 1))) < 0.02f;
             if (!cabSettling && !(now < settleUntil && onNotch))
                 return null;
             var said = $"{seen:F2} to {value:F2}";
@@ -415,6 +416,9 @@ namespace AIEngineer.Game
         /// <summary>The reverser, 0 back, 0.5 neutral, 1 forward.</summary>
         public float Reverser => reverser.Value;
 
+#if !PUBLIC_RELEASE
+        internal bool BailRequested { get; private set; }
+#endif
         /// <summary>The throttle (a steam loco's regulator), 0 to 1.</summary>
         public float Throttle => throttle.Value;
         public bool Sanding => sander != null && sander.Value > 0.5f;
@@ -462,6 +466,7 @@ namespace AIEngineer.Game
                 }
                 cutoutsBefore.Clear();
             }
+            RestoreRescueValve();
             throttleCeiling = 1f;
             ceilingUntil = float.NegativeInfinity;
             heldAtIdleSince = float.NaN;
@@ -529,21 +534,111 @@ namespace AIEngineer.Game
         /// <summary>Gets the loco ready to be driven: brake valve cut in, loco hand brake off.</summary>
         public void Prepare()
         {
-            overrider?.BrakeCutout?.Set(1f);
+            CutIn();
             ReleaseHandbrake();
+        }
+
+        /// <summary>Cuts in the brake valve, to work the train's brake from this loco.</summary>
+        public void CutIn()
+        {
+            overrider?.BrakeCutout?.Set(1f);
+            // Cut in for its own work: nothing of a rescue is left to put back.
+            loco.TrainsetChanged -= RescueTrainChanged;
+            rescueValveBefore = float.NaN;
         }
 
         private readonly Dictionary<TrainCar, float> cutoutsBefore = new Dictionary<TrainCar, float>();
 
+        // A rescue joins a live player pipe. Keep the valve isolated even if
+        // the crew stands down while still attached. A fresh independent
+        // departure cuts it back in through Prepare after separation.
+        private float rescueValveBefore = float.NaN;
+
+        /// <summary>Whether the brake valve is still cut out from a rescue that ended coupled.</summary>
+        internal bool RescueValveIsolated => !float.IsNaN(rescueValveBefore);
+
+        private void RescueTrainChanged(Trainset set)
+        {
+            if (set != null && set.cars.Count == 1)
+                RestoreRescueValve();
+        }
+
+        private void RestoreRescueValve()
+        {
+            if (!RescueValveIsolated)
+                return;
+            try
+            {
+                // On the player's train still, its open valve would work the train's brakes.
+                if (loco == null || loco.trainset == null)
+                    return;
+                if (loco.trainset.cars.Count > 1)
+                {
+                    // Nothing ticks once the crew has stood down: put back when the player uncouples it.
+                    loco.TrainsetChanged -= RescueTrainChanged;
+                    loco.TrainsetChanged += RescueTrainChanged;
+                    return;
+                }
+                loco.TrainsetChanged -= RescueTrainChanged;
+                loco.SimController?.controlsOverrider?.BrakeCutout?.Set(rescueValveBefore);
+                rescueValveBefore = float.NaN;
+            }
+            catch (Exception e)
+            {
+                Main.Warn($"a rescue helper's brake valve couldn't be put back: {e.GetBaseException().Message}");
+            }
+        }
+
+        internal bool IsolateRescueValve()
+        {
+            var valve = loco.SimController?.controlsOverrider?.BrakeCutout;
+            if (valve == null)
+                return false;
+            if (!RescueValveIsolated)
+                rescueValveBefore = valve.Value;
+            valve.Set(0f);
+            return valve.Value <= 0.01f;
+        }
+
+        /// <summary>Cuts a helper's brake valve out, noting how it stood.</summary>
+        internal void CutOutForHelping() => EnsureBrakeCutout(loco);
+
+        internal void CutOutForHelping(TrainCar partner) => EnsureBrakeCutout(partner);
+
+        // A partner that has left the helper's MU group gets its brake valve back as it stood.
+        private void RestoreDeparted(IReadOnlyList<TrainCar> muGroup)
+        {
+            TrainCar departed = null;
+            foreach (var kv in cutoutsBefore)
+            {
+                var stays = ReferenceEquals(kv.Key, loco);
+                for (var i = 0; i < muGroup.Count && !stays; i++)
+                    stays = ReferenceEquals(muGroup[i], kv.Key);
+                if (!stays)
+                {
+                    departed = kv.Key;
+                    break;
+                }
+            }
+            if (ReferenceEquals(departed, null))
+                return;
+            var before = cutoutsBefore[departed];
+            cutoutsBefore.Remove(departed);
+            if (departed != null)
+                departed.SimController?.controlsOverrider?.BrakeCutout?.Set(before);
+        }
+
         private void EnsureBrakeCutout(TrainCar car)
         {
-            if (car == null || cutoutsBefore.ContainsKey(car))
-                return;
-            var cutout = car.SimController?.controlsOverrider?.BrakeCutout;
+            var cutout = car != null ? car.SimController?.controlsOverrider?.BrakeCutout : null;
             if (cutout == null)
                 return;
-            cutoutsBefore[car] = cutout.Value;
-            cutout.Set(0f);
+            // A rescue's own valve is put back by itself, as the two part.
+            if (!cutoutsBefore.ContainsKey(car) && !(car == loco && RescueValveIsolated))
+                cutoutsBefore[car] = cutout.Value;
+            // Checked each time: starting its engine cuts the valve in.
+            if (cutout.Value > 0.01f)
+                cutout.Set(0f);
         }
 
         /// <summary>
@@ -556,10 +651,13 @@ namespace AIEngineer.Game
         /// </summary>
         public void ApplyHelper(HelperOutput output, bool standing, float now, double speed, bool slipping, IReadOnlyList<TrainCar> muGroup = null)
         {
-            EnsureBrakeCutout(loco);
+            CutOutForHelping();
             if (muGroup != null)
+            {
                 for (var i = 0; i < muGroup.Count; i++)
                     EnsureBrakeCutout(muGroup[i]);
+                RestoreDeparted(muGroup);
+            }
 
             var power = (float)output.Throttle;
             var dyn = 0f;
@@ -683,12 +781,36 @@ namespace AIEngineer.Game
         /// <summary>Takes off the loco's own hand brake, by its cab control so the wheel follows.</summary>
         public void ReleaseHandbrake() => overrider?.Handbrake?.Set(0f);
 
+        /// <summary>Opens a steam loco's air pump, if it has one shut.</summary>
+        public void StartAirPump()
+        {
+            var pump = overrider?.AirPump;
+            if (pump != null && pump.Value < 0.5f)
+                pump.Set(1f);
+        }
+
+        /// <summary>Sets the loco's hand brake, by its cab control where it has one: an S282's is its tender's.</summary>
+        public void ApplyHandbrake()
+        {
+            var wheel = overrider?.Handbrake;
+            if (wheel != null)
+            {
+                if (wheel.Value < 0.95f)
+                    wheel.Set(1f);
+            }
+            else if (loco != null && loco.brakeSystem != null && loco.brakeSystem.hasHandbrake && loco.brakeSystem.handbrakePosition < 0.95f)
+                loco.brakeSystem.SetHandbrakePosition(1f);
+        }
+
         /// <param name="forward">Whether the loco moves toward its own front; null leaves the reverser.</param>
         /// <param name="standing">Whether the train stands: the reverser moves only then.</param>
         /// <param name="speed">Speed, m/s, either way: a steam loco's cutoff is notched up with it.</param>
         /// <param name="slipping">Whether driven wheels are currently slipping.</param>
         public void Apply(ControlOutput output, bool? forward, bool standing, float now, double speed = 0, bool slipping = false)
         {
+#if !PUBLIC_RELEASE
+            BailRequested = output.BailOff;
+#endif
             var power = (float)output.Throttle;
             var dyn = (float)output.DynamicBrake;
             if (now < ceilingUntil)

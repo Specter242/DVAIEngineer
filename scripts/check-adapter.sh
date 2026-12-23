@@ -27,7 +27,7 @@ if grep -q -E "warning CS" <<<"$build"; then
     grep -E "warning CS" <<<"$build" | sort -u >&2
     exit 1
 fi
-# The Multiplayer mod, its API, Realistic Firing, and Skin Manager are checked in place when installed; they are
+# The Multiplayer mod, its API, Realistic Firing, Passenger Jobs, and Skin Manager are checked in place when installed; they are
 # never copied. SKIN_MANAGER names a Skin Manager build that isn't installed.
 skin="${SKIN_MANAGER:-$dv/Mods/SkinManagerMod/SkinManagerMod.dll}"
-DV_INSTALL_DIR="$dv" mono "$project/bin/Release/net48/AIEngineer.AdapterCheck.exe" "$dv/Mods/Multiplayer/MultiplayerAPI.dll" "$dv/Mods/Multiplayer/Multiplayer.dll" "$dv/Mods/RealisticFiring/RealisticFiring.dll" "$skin" "$@"
+DV_INSTALL_DIR="$dv" mono "$project/bin/Release/net48/AIEngineer.AdapterCheck.exe" "$dv/Mods/Multiplayer/MultiplayerAPI.dll" "$dv/Mods/Multiplayer/Multiplayer.dll" "$dv/Mods/RealisticFiring/RealisticFiring.dll" "$skin" "$dv/Mods/PassengerJobs/PassengerJobs.dll" "$@"

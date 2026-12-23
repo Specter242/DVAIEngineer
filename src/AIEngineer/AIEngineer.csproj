@@ -13,6 +13,11 @@
     <DefineConstants>$(DefineConstants);PUBLIC_RELEASE</DefineConstants>
   </PropertyGroup>
 
+  <!-- Hides what a release holds back (HeldBack.cs), keeping the self-test. -->
+  <PropertyGroup Condition="'$(HoldBack)' == 'true'">
+    <DefineConstants>$(DefineConstants);HOLD_BACK</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup Condition="'$(PublicRelease)' == 'true'">
     <Compile Remove="Diagnostics/**;UI/WhistleMenu.cs" />
   </ItemGroup>
@@ -69,6 +74,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="UI/Tablet/Languages/*.json" LogicalName="Tablet.%(Filename).json" WithCulture="false" />
     <None Include="Info.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

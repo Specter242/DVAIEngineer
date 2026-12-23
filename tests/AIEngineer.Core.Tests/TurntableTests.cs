@@ -6,6 +6,65 @@ namespace AIEngineer.Core.Tests;
 
 public class TurntableTests
 {
+    private sealed class TableWorld(TrackGraph graph) : FakeWorld(graph), ITurntableControl
+    {
+        public int Requests;
+
+        public bool TryAlign(Waypoint order, TrainState train, ConsistEnd? leader, bool avoid, double maxSpeed)
+        {
+            Requests++;
+            return true;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RequestsAlignmentOnlyAtRestAndWaitsForLiveLinks(bool moving)
+    {
+        var builder = new TrackGraphBuilder();
+        var stall = builder.AddTrack(100, default, default);
+        var bridge = builder.AddTrack(30, default, default);
+        var lead = builder.AddTrack(200, default, default);
+        var graph = builder.Build();
+        var world = new TableWorld(graph);
+        var train = new NetworkTrain(world, new TrackPosition(stall, 70), TrackDirection.Forward, 20).State();
+        train.SpeedTowardA = moving ? -1 : 0;
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(lead, 100)));
+        engineer.Tick(0.2, train, world);
+        Assert.Equal(moving ? 0 : 1, world.Requests);
+        Assert.Null(engineer.Route);
+        if (moving)
+            return;
+
+        Assert.False(engineer.RouteUnavailable);
+        var aligned = new TableWorld(graph.WithAlignedBridge(bridge, stall, TrackEnd.End, lead, TrackEnd.Start));
+        engineer.Tick(0.2, train, aligned);
+        Assert.True(Turntables.UsesBridge(engineer.Route, bridge));
+        Assert.Equal(0, aligned.Requests);
+    }
+
+    [Theory]
+    [InlineData(TrackEnd.Start, 2, 35)]
+    [InlineData(TrackEnd.End, 98, 65)]
+    public void PitChecksIncludeOverhangMovingApproachesAndIncompleteScans(TrackEnd end, double near, double far)
+    {
+        var cars = new OccupancyIndex();
+        bool Clear() => Turntables.ClearApproach(cars, 1, 100, end);
+        cars.Add(1, new OccupiedSpan(far, far, 7));
+        Assert.True(Clear());
+        cars.MarkMoving(7);
+        Assert.False(Clear());
+        cars.Clear();
+        cars.Add(1, new OccupiedSpan(near, near, 8));
+        Assert.False(Clear());
+        cars.Clear();
+        Assert.True(Clear());
+        cars.BeginScan();
+        Assert.False(Clear());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -29,6 +88,8 @@ public class TurntableTests
         engineer.GoTo(new Waypoint(new TrackPosition(reverse ? a : c, 100)));
         engineer.Tick(0.2, train.State(), world);
         var route = Assert.IsType<Route>(engineer.Route);
+        Assert.True(Turntables.UsesBridge(route, bridge));
+        Assert.False(Turntables.UsesBridge(route, d));
         Assert.True(route.StillConnected(aligned, 0));
         Assert.False(route.StillConnected(rotated, 0));
         Assert.False(route.StillConnected(isolated, 0));

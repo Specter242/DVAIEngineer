@@ -17,6 +17,11 @@ namespace AIEngineer
         internal readonly List<T> Active = new List<T>();
         private float reviewAt;
 
+        // A warehouse crew still needs a fresh scan to notice the player finished.
+        // Only retry on its scheduled idle check. Empty crews have no work to resume.
+        internal static bool NeedsScan(bool idle, bool hasJobs, bool incomplete) =>
+            !idle || (hasJobs && incomplete);
+
         internal void Invalidate() => reviewAt = 0;
 
         internal bool BeginReview(float now)
@@ -53,6 +58,7 @@ namespace AIEngineer
         private static Network network;
         private static float nextBuildAttempt;
         private static World world;
+        private static readonly TrafficWatch traffic = new TrafficWatch();
         private static readonly List<Session> sessions = new List<Session>();
         private static readonly FrameSchedule<Session> schedule = new FrameSchedule<Session>();
         private float nextScan;
@@ -141,6 +147,7 @@ namespace AIEngineer
             DisposeAll();
             network = null;
             world = null;
+            AssignmentSaves.Load();
             try
             {
                 UI.Radio.InjectAll();
@@ -189,6 +196,7 @@ namespace AIEngineer
 
         public static void OnUnload()
         {
+            AssignmentSaves.Unload();
             try
             {
                 DisposeAll();
@@ -232,6 +240,7 @@ namespace AIEngineer
                     Main.Error($"Couldn't let go of {s.Name}", e);
                 }
             }
+            traffic.Reset();
             sessions.Clear();
             schedule.Active.Clear();
             schedule.Invalidate();
@@ -346,6 +355,7 @@ namespace AIEngineer
                 MaxSpeed = Mathf.Clamp(s.MaxSpeedKmh, 5, 120) / 3.6,
                 YardSpeed = Mathf.Clamp(s.YardSpeedKmh, 3, 30) / 3.6,
                 CarGap = Mathf.Clamp(s.CarGap, 2, 50),
+                RelineConductorSwitches = s.RelineConductorSwitches,
                 TrainBraking = new BrakingModel(Math.Max(0.05, s.TrainDeceleration), 4),
                 LightBraking = new BrakingModel(Math.Max(0.05, s.LightDeceleration), 1.5),
                 SlowAirBraking = new BrakingModel(Math.Max(0.03, s.SlowAirDeceleration), 10),
@@ -428,7 +438,7 @@ namespace AIEngineer
 
             if (active.Count == 0)
                 return;
-            var anyDriving = false;
+            var needsScan = false;
             var anyOn = false;
             for (var i = active.Count - 1; i >= 0; i--)
             {
@@ -453,12 +463,12 @@ namespace AIEngineer
                 if (!working)
                     continue;
                 anyOn = true;
-                if (!idle)
-                    anyDriving = true;
+                if (FrameSchedule<Session>.NeedsScan(idle, !s.Paused && s.Jobs != null, world?.Occupancy.ScanIncomplete == true))
+                    needsScan = true;
             }
             if (!anyOn || world == null)
                 return;
-            if (anyDriving && now >= nextScan)
+            if (needsScan && now >= nextScan)
             {
                 nextScan = now + ScanInterval;
 #if !PUBLIC_RELEASE
@@ -469,6 +479,7 @@ namespace AIEngineer
                 SlowestScanMs = Math.Max(SlowestScanMs, ElapsedMs(started));
                 ScheduledScans++;
 #endif
+                traffic.Observe(active, now, world);
                 // A scan is this frame's work; engineers tick on the next.
                 return;
             }

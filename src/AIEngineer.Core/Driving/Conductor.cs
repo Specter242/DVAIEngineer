@@ -65,6 +65,7 @@ namespace AIEngineer.Core.Driving
         SwitchBlocked,
         SwitchFouled,
         CarsAhead,
+        PositionsUnknown,
     }
 
     /// <summary>One thing the conductor tells the driver.</summary>
@@ -94,6 +95,7 @@ namespace AIEngineer.Core.Driving
                     case ConductorCallKind.SwitchBlocked:
                     case ConductorCallKind.SwitchFouled:
                     case ConductorCallKind.CarsAhead:
+                    case ConductorCallKind.PositionsUnknown:
                     case ConductorCallKind.Derailed:
                         return ConductorCallLevel.Stop;
                     case ConductorCallKind.Reverse:
@@ -129,6 +131,8 @@ namespace AIEngineer.Core.Driving
                     return "Off the route; finding a new one";
                 case ConductorCallKind.NoRoute:
                     return $"No route to {place} from here";
+                case ConductorCallKind.PositionsUnknown:
+                    return "Stop until car positions are known";
                 case ConductorCallKind.Derailed:
                     return "Stop: the train is off the rails";
                 case ConductorCallKind.Reverse:
@@ -341,6 +345,11 @@ namespace AIEngineer.Core.Driving
                 Say(new ConductorCall(ConductorCallKind.Derailed), default);
                 return;
             }
+            if (world.Occupancy.ScanIncomplete)
+            {
+                Say(new ConductorCall(ConductorCallKind.PositionsUnknown), default);
+                return;
+            }
             if (lastGraph != world.Graph)
             {
                 lastGraph = world.Graph;
@@ -351,7 +360,8 @@ namespace AIEngineer.Core.Driving
                     lastPlanAttempt = double.NegativeInfinity;
                 }
             }
-            WatchSwitches(world);
+            if (!settings.RelineConductorSwitches)
+                WatchSwitches(world);
             if (route != null && (train.CarCount != plannedCars || Math.Abs(train.Length - plannedLength) > LengthChange))
                 route = null;
             if (route == null && !Replan(train, world))
@@ -529,6 +539,10 @@ namespace AIEngineer.Core.Driving
                         relied[sw.Junction] = sw.Branch;
                     continue;
                 }
+                // A changed lie may be for traffic waiting just clear of the points.
+                if (settings.RelineConductorSwitches && canThrow &&
+                    Fouling.TrafficNear(world.Graph, world.Occupancy, sw.Junction, owner))
+                    canThrow = false;
                 // Not with the leading end all but on it: the cars' places are half a second old.
                 if (canThrow && sw.AtDistance > progress + 1 && !world.PointsOccupied(sw.Junction))
                 {

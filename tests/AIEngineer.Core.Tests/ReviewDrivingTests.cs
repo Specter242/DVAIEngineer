@@ -61,6 +61,24 @@ public class ReviewDrivingTests
     }
 
     [Theory]
+    [InlineData(true, 3, 0.45)]
+    [InlineData(true, 10, 0.45)]
+    [InlineData(false, 3, 0.8)]
+    public void RescueSettlesBelowTheCouplingLimitWithoutSlowingNormalPickups(bool rescue, int gap, double target)
+    {
+        var world = Line(6000);
+        var train = new NetworkTrain(world, new TrackPosition(0, 3000 - gap), TrackDirection.Forward, 8);
+        var engineer = new Engineer();
+        var order = new Waypoint(new TrackPosition(0, 3000), WaypointAction.Couple) { PickupOwner = 9 };
+        if (rescue)
+            _ = new RescueMission(order);
+        engineer.GoTo(order);
+        world.Occupancy.Add(0, new OccupiedSpan(3000, 3060, owner: 9));
+        engineer.Tick(0.2, train.State(), world);
+        Assert.Equal(target, engineer.TargetSpeed, 5);
+    }
+
+    [Theory]
     [InlineData("stock", 60, 0)]
     [InlineData("stock", 400, 0)]
     [InlineData("stock", 60, -0.01)]

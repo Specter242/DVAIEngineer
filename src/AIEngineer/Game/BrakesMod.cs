@@ -7,6 +7,25 @@ namespace AIEngineer.Game
     internal static class BrakesMod
     {
         private static bool looked;
+        private static PropertyInfo settings;
+        private static FieldInfo loadBraking, brakeForceFromCar, shoeFriction;
+
+        // Api.Equipment alone cannot distinguish Period from load-compensated cars.
+        // If this optional setting cannot be read, do not infer a force limit.
+        public static bool PeriodRigging
+        {
+            get
+            {
+                try
+                {
+                    var current = settings?.GetValue(null);
+                    return current != null && loadBraking?.GetValue(current)?.ToString() == "Period"
+                        && brakeForceFromCar?.GetValue(current) is true && shoeFriction?.GetValue(current) is false;
+                }
+                catch (Exception) { return false; }
+            }
+        }
+
         private static Func<bool> active;
         private static Func<TrainCar, string> equipment;
         private static Func<TrainCar, string, float> pressure;
@@ -19,6 +38,7 @@ namespace AIEngineer.Game
         private static PropertyInfo layoutStockNotches;
         private static MethodInfo handleZoneOf;
         private static MethodInfo handleClearZone;
+        private static object handleTravel;
 
         /// <summary>
         /// The stock notches of the train brake handle on <paramref name="lever"/>
@@ -37,6 +57,8 @@ namespace AIEngineer.Game
                     layoutStockNotches = handleLayout?.PropertyType.GetProperty("StockNotches", BindingFlags.Public | BindingFlags.Instance);
                     handleZoneOf = handleType?.GetMethod("ZoneOf", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(DV.Simulation.Brake.BrakeSystem) }, null);
                     handleClearZone = handleType?.GetMethod("ClearZone", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(DV.Simulation.Brake.BrakeSystem) }, null);
+                    // Travel is the ordinary range. The zero-valued zone is Fill (H-6 Release).
+                    handleTravel = handleZoneOf?.ReturnType.GetField("Travel", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
                     if (handleType != null && layoutStockNotches == null)
                         Main.Warn("Realistic Brakes' train brake handle found, but not its layout (another version?): its added notches are read as none");
                 }
@@ -63,6 +85,8 @@ namespace AIEngineer.Game
             }
         }
 
+        private static bool lastActive, activeWarned;
+
         public static bool Active
         {
             get
@@ -73,6 +97,10 @@ namespace AIEngineer.Game
                     try
                     {
                         var api = AccessTools.TypeByName("RealisticBrakes.Api");
+                        settings = api?.Assembly.GetType("RealisticBrakes.Main")?.GetProperty("Settings", BindingFlags.Static | BindingFlags.Public);
+                        loadBraking = settings?.PropertyType.GetField("LoadBraking");
+                        brakeForceFromCar = settings?.PropertyType.GetField("BrakeForceFromCar");
+                        shoeFriction = settings?.PropertyType.GetField("ShoeFriction");
                         var getter = api?.GetProperty("Active", BindingFlags.Public | BindingFlags.Static)?.GetGetMethod();
                         if (getter != null && getter.ReturnType == typeof(bool))
                             active = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), getter);
@@ -97,12 +125,16 @@ namespace AIEngineer.Game
                 }
                 try
                 {
-                    return active != null && active();
+                    lastActive = active != null && active();
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
-                    return false;
+                    // Not proof that it stopped: driving slow air as if it were stock air overruns.
+                    if (!activeWarned)
+                        Main.Warn($"Realistic Brakes didn't say whether it runs ({e.GetBaseException().Message}); taken as {(lastActive ? "running" : "off")}, as before");
+                    activeWarned = true;
                 }
+                return lastActive;
             }
         }
 
@@ -225,12 +257,12 @@ namespace AIEngineer.Game
                 return false;
             if (!lookedForHandle)
                 WidenedHandleStockNotches(null);
-            if (handleZoneOf == null || handleClearZone == null)
+            if (handleZoneOf == null || handleClearZone == null || handleTravel == null)
                 return false;
             try
             {
                 var zone = handleZoneOf.Invoke(null, new object[] { car.brakeSystem });
-                if (zone != null && Convert.ToInt32(zone) != 0)
+                if (zone != null && !handleTravel.Equals(zone))
                 {
                     handleClearZone.Invoke(null, new object[] { car.brakeSystem });
                     return true;

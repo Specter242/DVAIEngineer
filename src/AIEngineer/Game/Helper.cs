@@ -37,6 +37,7 @@ namespace AIEngineer.Game
         private readonly bool leadIsSteam;
         // The way it works, relative to the lead (true: the lead's forward); null while it waits.
         private bool? workAhead;
+        internal bool AwaitingSignal => !workAhead.HasValue;
         private bool lastAhead = true;
         private readonly bool sameWay;
         private float answerFrom = -1;

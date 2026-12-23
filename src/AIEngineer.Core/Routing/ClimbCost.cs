@@ -1,7 +1,13 @@
 using System;
+#if COMMS_TABLET
+using CommsTablet.Core.Tracks;
+
+namespace CommsTablet.Core.Routing
+#else
 using AIEngineer.Core.Tracks;
 
 namespace AIEngineer.Core.Routing
+#endif
 {
     /// <summary>Extra uphill running time in equivalent meters at the order's speed cap.</summary>
     public readonly struct ClimbCost

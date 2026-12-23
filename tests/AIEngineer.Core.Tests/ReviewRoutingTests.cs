@@ -164,6 +164,11 @@ public class ReviewRoutingTests
         engineer.GoTo(new Waypoint(new TrackPosition(1, 200)));
         Drive.Run(engineer, train, world, maxSeconds: 30);
         Assert.Equal("No route to the waypoint: cars foul a switch on the way", engineer.Status);
+        Assert.Equal(EngineerReason.RouteFouled, engineer.Reason);
+        Assert.True(engineer.RouteUnavailable);
+        engineer.SetOff();
+        Assert.False(engineer.RouteUnavailable);
+        Assert.Equal(EngineerReason.None, engineer.Reason);
         Assert.InRange(train.EndA.Offset, 379, 381);
     }
 

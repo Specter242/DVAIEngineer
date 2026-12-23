@@ -1,5 +1,20 @@
 # AI Engineer: changelog
 
+## 0.21.0 (2026-12-23)
+
+- Hold and resume orders, preview jobs, queue waits and restore saved assignments from Engineers.
+- See every crew in Fleet, check its next stop and read its decision log.
+- Pick a freight job to drive with the conductor, or hand it to an engineer.
+- Railroad Contracts can show the crew working a job or waiting to start it.
+- Repeat stops as a shuttle or hand over a Passenger Jobs express or local service.
+- Check a locomotive before departure, send it to the service pit or have a light engine shut down after its last order.
+- Steam crews start the air pump and dynamo and tend the oil cups and lubricator using onboard oil.
+- Engineers can line up an empty turntable for a straight crossing.
+- Choose who yields at a meet. Crews handle blocked sidings, opposing traffic and obstructed yard moves more reliably.
+- With Realistic Brakes, engineers wait for air on grades, make better loaded stops and keep an American freight train secured when its brakes cannot hold the descent.
+- Moving the throttle yourself takes control. Wheel slip and overheat protection no longer hand it back by accident.
+- Some tablet controls follow the game's language in Czech, Polish, Russian, Chinese, Japanese and Korean.
+
 ## 0.20.0 (2026-12-16)
 
 - Engineers load and unload their jobs' cars at warehouse machines. Turn this off in settings to work the machines yourself.

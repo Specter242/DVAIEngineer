@@ -93,6 +93,51 @@ namespace AIEngineer.Core.Driving
             return goals;
         }
 
+        /// <summary>
+        /// Stop with the coaches inside a platform, which may occupy only part of a track.
+        /// When the whole train fits, either end can lead. Otherwise the goal depends on
+        /// which end leads, so the router must honor that choice.
+        /// </summary>
+        public static Waypoint PlatformStop(TrackGraph graph, int track, double lower, double upper,
+            double trainLength, double coachLength, string label)
+        {
+            if (graph == null || track < 0 || track >= graph.TrackCount ||
+                !(lower >= 0 && upper <= graph.Length(track) && coachLength > 0 &&
+                  trainLength >= coachLength && trainLength < double.PositiveInfinity))
+                return null;
+
+            var length = graph.Length(track);
+            var fromStart = graph.Links(track, TrackEnd.Start).Length > 0;
+            var fromEnd = graph.Links(track, TrackEnd.End).Length > 0;
+            var first = fromStart ? 0 : BufferMargin;
+            var last = fromEnd ? length : length - BufferMargin;
+            lower = Math.Max(lower, first);
+            upper = Math.Min(upper, last);
+            if ((!fromStart && !fromEnd) || upper - lower < coachLength)
+                return null;
+
+            var middle = (lower + upper) / 2;
+            var goals = new List<WaypointGoal>(4);
+            void Add(double ahead, Arrival arrival)
+            {
+                if (fromStart && middle + ahead <= last)
+                    goals.Add(new WaypointGoal(new TrackPosition(track, middle + ahead), TrackDirection.Forward, requiredArrival: arrival));
+                if (fromEnd && middle - ahead >= first)
+                    goals.Add(new WaypointGoal(new TrackPosition(track, middle - ahead), TrackDirection.Backward, requiredArrival: arrival));
+            }
+
+            if (upper - lower >= trainLength)
+                Add(trainLength / 2, Arrival.Any);
+            else
+            {
+                // A short platform can fit just the coaches. Offer both approaches,
+                // so a train coming out of a stub needn't turn on a wye first.
+                Add(trainLength - coachLength / 2, Arrival.LocoFirst);
+                Add(coachLength / 2, Arrival.CarsFirst);
+            }
+            return goals.Count == 0 ? null : new Waypoint(goals) { Label = label };
+        }
+
         /// <summary>How far short of cars already standing on a track a set-out stops, m.</summary>
         public const double SpotGap = 8;
 
@@ -104,6 +149,12 @@ namespace AIEngineer.Core.Driving
                 && graph.Links(track, TrackEnd.Start).Length > 0 && graph.Links(track, TrackEnd.End).Length > 0
                 ? Arrival.Any : Arrival.CarsFirst;
         }
+
+        /// <summary>Room for a freight delivery, including a legal shove of standing cars.</summary>
+        public static bool CanSetOut(TrackGraph graph, int track, double length,
+            IReadOnlyList<OccupiedSpan> standing, Func<int, bool> movable) =>
+            SpotOn(graph, track, length, standing).Count != 0 ||
+            (standing.Count != 0 && ShoveIn(graph, track, length, standing, movable: movable).HasValue);
 
         /// <summary>
         /// Goals that set <paramref name="cutLength"/> meters of cars, shoved
@@ -264,6 +315,7 @@ namespace AIEngineer.Core.Driving
             return new Waypoint(Goals(null), WaypointAction.Couple)
             {
                 PickupOwner = owner,
+                PreferredPickupEnd = preferred,
                 GoalsFor = train => Goals(train),
                 Arrival = arrival,
                 Label = label,

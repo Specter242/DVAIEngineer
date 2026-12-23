@@ -63,14 +63,52 @@ namespace AIEngineer.Game
             var session = Host.SessionFor(loco, true);
             if (session == null)
                 return "Only the host has a conductor in multiplayer";
-            StandDown();
             // The cars are scanned only while someone needs them.
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return "Car positions unavailable. Try again shortly";
             var state = session.Read();
             if (!state.OnTrack)
                 return "The train isn't on the rails";
+            StandDown();
             var waypoint = destination(state);
             return session.Conductor.Plan(waypoint, anywhereOnTrack, state, world) ? null : $"No route to {waypoint.Label}";
+        }
+
+        // A job route covers one movement. Re-read the booklet and consist on every request.
+        public static string PlanJob(World world, string id, int legIndex)
+        {
+            var loco = PlayerLoco;
+            if (loco == null || loco.trainset == null)
+                return "Get aboard your train first";
+            if (Current != null)
+                return "Finish or cancel the current conductor route first";
+            var crew = Main.JobCrew(id);
+            if (crew != null)
+                return crew;
+            var job = Jobs.Taken().Find(j => j.ID == id);
+            if (job == null)
+                return "That job is no longer active";
+            var view = Jobs.Read(world, job);
+            if (view.Blocked != null || legIndex < 0 || legIndex >= view.Legs.Count)
+                return view.Blocked ?? "Check the new job step";
+            var leg = view.Legs[legIndex];
+            if (leg.There || leg.Cars.Count == 0)
+                return "Check the cars at the destination";
+            var car = leg.Cars.Find(c => c.trainset != loco.trainset);
+            if (car == null)
+                return Plan(state => OrderGoals.ToTrack(world.Graph, leg.ToTrack, state.Length,
+                    $"{id} · {leg.ToName}"), true);
+
+            var cut = car.trainset;
+            if (cut == null || cut.locoIndices.Count != 0 || cut.cars.Exists(c => c == null || c.derailed))
+                return "Check the cut for a locomotive or derailed car";
+            if (!world.TryPlace(cut.GetEndmost(true), out var a, out var oa)
+                || !world.TryPlace(cut.GetEndmost(false), out var b, out var ob))
+                return "Can't locate both ends of the cut";
+            var ends = new[] { new CutEnd(a, oa), new CutEnd(b, ob) };
+            return Plan(_ => OrderGoals.PickUp(world.Graph, ends, cut.id, null, null,
+                world.SelectedBranchFunc, Arrival.BackFirst, $"{id} · pick up {car.ID}"), false);
         }
 
         /// <summary>The word to go. Returns what the player should be told.</summary>
@@ -83,9 +121,12 @@ namespace AIEngineer.Game
             if (Host.EngineerOn(session.Loco.trainset))
                 return "Hand back the engineer on this train first";
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return "Car positions unavailable. Try again shortly";
             switch (session.Conductor.Execute(session.Read(), world))
             {
                 case ConductorExecution.Started:
+                    AssignmentSaves.Accepted(session);
                     Host.Wake(session);
                     return $"Conductor at work, bound for {session.Conductor.Destination.Label}";
                 case ConductorExecution.RouteChanged:

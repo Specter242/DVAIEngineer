@@ -46,9 +46,29 @@ namespace AIEngineer.Core.Routing
 
         public bool CanThrow(int junction, int owner, double now)
         {
-            if (holds.TryGetValue(junction, out var hold) && hold.Owner != owner && hold.Until > now)
+            if (occupancy.ScanIncomplete || (holds.TryGetValue(junction, out var hold) && hold.Owner != owner && hold.Until > now))
                 return false;
             return !IsFouled(junction, owner) && !Approached(junction, owner);
+        }
+
+        public int? BlockingOwner(int junction, int owner, double now)
+        {
+            if (occupancy.ScanIncomplete)
+                return null;
+            var info = graph.Junction(junction);
+            if (Points(info.StemTrack, info.StemEnd, out var id))
+                return id >= 0 ? id : (int?)null;
+            foreach (var (track, end) in info.Branches)
+                if (Points(track, end, out id))
+                    return id >= 0 ? id : (int?)null;
+            return holds.TryGetValue(junction, out var hold) && hold.Owner >= 0 && hold.Owner != owner && hold.Until > now
+                ? hold.Owner : (int?)null;
+
+            bool Points(int track, TrackEnd end, out int occupant)
+            {
+                var at = graph.OffsetOf(track, end);
+                return occupancy.TryOccupant(track, at - FoulingDistance, at + FoulingDistance, owner, false, out occupant);
+            }
         }
 
         /// <summary>Whether another train's cars stand at rest across the switch's points.</summary>

@@ -57,6 +57,28 @@ namespace AIEngineer.Game
             }
         }
 
+        // Look up the actual suspended car, not the job's origin. A cut
+        // may have been moved to another station before the handover.
+        internal static string StationOf(string guid)
+        {
+            if (string.IsNullOrEmpty(guid) || !Present)
+                return null;
+            try
+            {
+                if (suspendedByStation.GetValue(null) is IDictionary stations)
+                    foreach (DictionaryEntry station in stations)
+                        if (station.Value is IEnumerable cars)
+                            foreach (var car in cars)
+                                if (guid.Equals(car))
+                                    return station.Key as string;
+            }
+            catch (Exception)
+            {
+                // An unavailable or changing index is not proof of suspension.
+            }
+            return null;
+        }
+
         /// <summary>Whether Persistent Jobs holds cars of <paramref name="yardId"/> suspended now.</summary>
         public static bool Suspended(string yardId)
         {

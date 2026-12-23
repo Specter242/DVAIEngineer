@@ -15,6 +15,25 @@ namespace AIEngineer.Game
         private static bool apiFound;
         private static bool warned;
         private static Func<bool> mayDrive;
+        private static Func<bool> disconnected;
+
+        // A host may drive, but the shared job list doesn't identify local booklets.
+        internal static bool SinglePlayer
+        {
+            get
+            {
+                try
+                {
+                    if (!looked)
+                        Look();
+                    return !apiFound || disconnected?.Invoke() == true;
+                }
+                catch (Exception)
+                {
+                    return false;
+                }
+            }
+        }
 
         public static bool MayDrive
         {
@@ -77,6 +96,11 @@ namespace AIEngineer.Game
             var instance = (Func<TApi>)Delegate.CreateDelegate(typeof(Func<TApi>), getInstance);
             var connected = (Func<TApi, bool>)Delegate.CreateDelegate(typeof(Func<TApi, bool>), getConnected);
             var host = (Func<TApi, bool>)Delegate.CreateDelegate(typeof(Func<TApi, bool>), getHost);
+            disconnected = () =>
+            {
+                var api = instance();
+                return api != null && !connected(api);
+            };
             return () =>
             {
                 var api = instance();

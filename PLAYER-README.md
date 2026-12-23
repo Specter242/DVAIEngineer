@@ -17,6 +17,12 @@ so when it takes the loco. On stock steam the engineer fires it itself:
 coal into the firebox as the work asks, the injector for the water, the
 blower while it stands.
 
+When taking a steam locomotive, the engineer opens the air pump and dynamo.
+The engineer also tops up the oil cups and primes the mechanical
+lubricator, even on a helper or when you fire. Keep oil in the locomotive
+or tender. The engineer warns you if it needs oil and the supply runs out.
+If DV Auto-Oiler is active, its settings control both jobs.
+
 To fire it yourself, press **Fire: crew** on the loco's card on the Engineers
 page so it reads **Fire: you**. The engineer then drives and leaves the fire,
 water, blower, and damper to you, and gives Realistic Firing's fireman no
@@ -24,7 +30,16 @@ orders. It tells you if the fire goes out or the steam or water runs low. With
 no steam left, or the water out of sight in the glass, it stops and holds the
 train, and carries on by itself once you've put that right.
 
+On an electric locomotive with a recognized overhead supply, the engineer
+coasts through gaps in power and keeps the orders. If it stops without
+power, check the pantograph, line voltage and main breaker. You operate
+these controls. Check that your route has wire before sending the crew.
+
 ## Giving orders
+
+The tablet follows the game's language. Some controls are available in
+Czech, Polish, Russian, Chinese, Japanese and Korean. The rest appear
+in English.
 
 - **The engineer's tablet.** A tablet you hold, or fit to a large gadget
   mount in a cab, like Realistic Firing's firing tablet. You get one in
@@ -43,21 +58,48 @@ train, and carries on by itself once you've put that right.
     your locos light, the chosen loco's route in yellow, its orders
     numbered, and each switch's setting as a green bar. Press a track, a
     cut of cars, or a loco: its orders come up at the bottom (Go to, cars
-    first or loco first, or Stop here; Couple on either end; Work a job its cars belong
+    first or loco first, or Stop at marker; Couple on either end; Work a job its cars belong
     to; Back or Ahead by car lengths), Now or After its orders.
+    Press **Cars: all** to cycle through 1, 2 or 5 cars and back to all.
+    Only smaller quantities appear. Choose **Leave** on a track or pick
+    an end of a cut to take cars from. The engineer stops and secures
+    the cars left behind. A new selection starts at all.
     For several cuts on one track, queue them in order from the near end.
     The engineer continues to the next reachable cut along the track.
-  - **Engineers:** your own locos, those with engineers, and the loco
+  - **Engineers:** use **Previous** and **Next** to select one loco at a
+    time, or open **Fleet** for the list. The roster includes your own locos, those with engineers, and the loco
     you're on with those coupled to it (a button at the top gives it
     orders); what each is doing and its orders, each with ✕; Give
-    orders, Stop, Hand back. **Hand back** clears pending orders and
+    orders, Stop now / Cancel orders, Hand back. **Hand back** clears pending orders and
     returns control to you. **Fuel** sends it to the nearest service
-    station selling what it runs on (diesel, coal or water, charge), and
-    **Service** to the nearest that repairs, loco end first, stopped over
-    the station's spot.
+    station selling what it runs on. **Service** opens a check of the
+    train's brakes, supplies and equipment. **Route to service** replaces
+    the orders and stops the loco at a repair pit. Pay at the station.
+  - **Fleet** shows where crews are, who's waiting and who needs help.
+    Press **Review** for an incident or **Map** to find the train.
+    The ETA covers travel to the next stop only. Allow extra time for
+    traffic, weather, shunting and work at the stop.
+  - **Log:** on an engineer's card, review recent activity for this session.
+    **Copy report** copies the locomotive's state and history to your clipboard.
+    You can review it before sharing it in a bug report. Choose **Auto**,
+    **Priority** or **Yield** for future meets. A crew already giving way
+    finishes that move. The log shows the siding it has claimed. If crews
+    report a circular wait, check the map and send one to a clear siding.
+  - **Drive a job yourself.** Board your locomotive and tick one freight job on Jobs.
+    Tap the movement to cycle through destinations. Plan pickup routes to
+    the cut containing the first missing car. Plan delivery routes to the
+    destination once the cars are coupled. Review the plan and press Execute.
+    You handle the train, coupling and brakes. After each movement, dismiss
+    the route and return to Jobs for the next one. To delegate the remaining
+    work, select an engineer and use Do it now or Add to the queue.
   - **Jobs:** the jobs you hold (their booklets; Railroad Contracts'
-    waybills become these); tick one or several and hand them over, Do it
-    now or Add to the queue. If your loco is coupled to cars that aren't
+    waybills become these). Tick one or several and press **Preview** to
+    check pickups, set-outs and the first approach from here. **Do it now**
+    replaces work. **Add to the queue** leaves the current run in place.
+    If Persistent Jobs has put cars away, tick the job and press
+    **Restore cars** for the yard shown. Wait for the cars to return,
+    then check the preview again before sending the crew.
+    The crew checks the job again when it starts. If your loco is coupled to cars that aren't
     the jobs', it uncouples from them first, where they stand. Then it
     fetches each job's cars, wherever they are: from several tracks for
     one job, and buried behind other cuts, which it couples on through and
@@ -72,6 +114,12 @@ train, and carries on by itself once you've put that right.
     the machine yourself, turn off **Work warehouse machines for assigned
     jobs** in AI Engineer settings. The crew will wait for you. Turn in the booklets
     afterward. Queued jobs wait until the current jobs are done.
+  - **Passenger Jobs:** Hand over one express or local service at a time.
+    Use a light engine or one coupled only to that train's coaches. Keep the
+    coaches together in one cut. The engineer collects them, waits for
+    boarding, and stops for passengers at each platform in booklet order.
+    Passenger Jobs handles the transfers even when warehouse work is off.
+    The engine stays coupled after the last passengers get off.
   - **Sorting a yard:** on the map, a yard with two or more freight tracks
     (an Interchange Yard, or a station's freight yard) has **Sort** for it,
     on its page or on a track or cut in it. It shows the plan track by
@@ -122,14 +170,39 @@ train, and carries on by itself once you've put that right.
     Your brake handle works the whole train; its automatic brake valve (and any
     MU-linked partners') is cut out while it helps. **Helping** on its card,
     uncoupling it, or connecting MU between it and your lead stops it cleanly.
-    **Stop** on a helper shuts it off and brakes it, leaving you in charge of
+    **Stop helping** on a helper shuts it off and brakes it, leaving you in charge of
     the train brake. An independent order ends helper duty before it starts.
 - **Comms Radio, AI ENGINEER mode** (also in VR). Point at a loco and click
   to take it. Then point at track; the radio's arrow buttons choose the
-  order (GO HERE, ADD STOP, GO COUPLE, ADD COUPLE, ADD LEAVE 1/2/3/5, HAND
-  BACK, BACK), and a click gives it.
+  order (GO TO MARK, ADD STOP, GO COUPLE, ADD COUPLE, ADD LEAVE 1/2/3/5,
+  STOP + CANCEL, HAND BACK, BACK), and a click gives it. GO TO MARK sends
+  the train to the point you aim at. STOP + CANCEL brakes immediately and
+  clears its orders. On a helper this reads STOP HELPER.
 
 ## Orders
+
+**Queue wait…** Press a track, car or locomotive on the map. A wait goes
+after the orders already given. With no orders, the train brakes here.
+Leave room for other crews to get by. Wait for a set time, sand, your
+release, all other cars to clear a track, another crew to finish its
+current orders, or a car to be loaded, emptied or coupled. On the
+Engineers page, release a wait or remove it with ✕.
+
+**Shuttles.** Queue at least two ordinary stops. Select that engine on
+the map and press **Repeat stops**. Each completed stop goes to the back
+of the queue. **End shuttle** runs the remaining stops once. Changing the
+queue also ends repetition. Coupling, set-outs, conditional waits and jobs
+cannot repeat. Turn repetition back on after loading a saved assignment.
+
+**Automatic shutdown.** Turn on **Shut down a light engine after its last
+order** in settings to park a solo engine after a successful stop or job.
+It applies the hand brake before switching off. Engines with cars, steam
+engines, helpers and locomotives with a driver or paired remote stay on.
+
+**Service round trip.** Start with a stopped single locomotive with no other orders
+on the spot where you want it back. Choose **Service and return** on
+the Service sheet. The crew waits at the pit until you finish service and
+press **Release** on Engineers. Paying alone never sends it away.
 
 - **Stop:** the leading end stops at the waypoint.
 - **Couple:** runs on up to ten car lengths past the waypoint to the cars
@@ -139,9 +212,13 @@ train, and carries on by itself once you've put that right.
 
 Its routes keep to the main line rather than passing sidings and yards the
 train only passes, keep right on double track, and take a longer, easier way
-round a climb too steep for a heavy train. A route crosses a turntable only
-when its bridge already lines up at both ends; you turn it. When two AI
-trains meet head-on, the shorter one steps aside and the other waits.
+round a climb too steep for a heavy train. For a train starting or ending on a turntable
+approach, the engineer can line up an empty bridge for a straight
+crossing. Keep the pit clear. Turning a train on the bridge still takes
+manual control. When two AI
+trains meet head-on, the shorter one steps aside and the other waits,
+unless you set a preference on its log. If the one stepping aside has
+nowhere to go, the other tries instead.
 
 It keeps to the posted speed limits (a custom map's own track speeds
 included, and a cap on yard tracks), never
@@ -157,9 +234,16 @@ three short before backing up, long–long–short–long approaching a road
 crossing, one long approaching a station or yard from the main line, and one
 short on stopping (a setting turns these off).
 
-**Stopping it.** **Stop** (Engineers page) and **Stop here** (a loco's
-orders on the map) end whatever it is doing, a job run included, and hold
-the train; **Hand back** also gives the controls back. Taking a lever yourself, aboard
+**Hold and resume.** On the Engineers page, press **Hold** to brake and
+keep the work and queued orders. Once stopped, press **Resume** to continue
+after the engineer checks the train and route. Giving orders during a hold
+keeps the hold in effect. If you changed the consist, cancel the orders and
+assign the work again. Helpers take their signals from the lead instead.
+
+**Stopping it.** **Stop at marker** on the map sends the train to the
+point you pressed. **Stop now / Cancel orders** on the loco's card or
+map menu starts braking immediately, ends any job or sort, clears queued
+orders and keeps the engineer aboard. **Hand back** also gives the controls back. Taking a lever yourself, aboard
 the train or with a remote paired to the loco, hands it straight to you,
 and the message says which lever. Stepping into the cab doesn't count,
 even where a lever springs into a notch as the cab loads. A
@@ -184,6 +268,11 @@ brakes, or reverser. A switch you throw the other way stays as you left it;
 the conductor plans around it and says so. On arrival it tells you it's
 done. **Stand down** ends it at any time and leaves the switches as they lie.
 A train has an engineer or a conductor, not both.
+
+If other traffic changes switches, turn on **Conductor re-lines changed switches**
+before assigning a crew. The conductor keeps the route and waits for nearby
+traffic to clear before setting the switch again. This includes switches you
+throw by hand or radio. Stand down first to take control of the switches.
 
 ## With Realistic Brakes
 
@@ -220,7 +309,8 @@ Hover a setting's ? in the mod manager's window for more.
 - **Realistic Firing** newer than 1.23.0: its fireman, as above.
 - **The Comms Tablet:** the pages become its Engineers app.
 - **Skin Manager:** the tablet is kept in saves and comes from the shops.
-- **Railroad Contracts:** its waybills are jobs on the Jobs page.
+- **Railroad Contracts:** its waybills are jobs on the Jobs page. Dispatch can
+  show which crew has a job and whether it is queued.
 
 ## Limits
 
@@ -229,8 +319,11 @@ Hover a setting's ? in the mod manager's window for more.
 - **Multiplayer:** only the host gives orders and drives; a client has no
   tablet pages. Every player needs the mod. Not yet tried in a
   multiplayer session.
-- Orders aren't saved with the game: after loading a save, give your
-  engineers their orders again.
+- After loading, check **Engineers → Saved**. Nothing sets off on its
+  own. Resume a draft to check its cars and orders, or discard it.
+  **Resume valid** skips held work and drafts needing review. Timed waits
+  start over. Check crew and car conditions yourself before releasing a
+  restored wait. Give road moves and helper duty again.
 - A job whose cars stand in two lots on one track, with other cars between
   them, may be set out with the second lot left uncoupled; couple it
   yourself to turn the job in.

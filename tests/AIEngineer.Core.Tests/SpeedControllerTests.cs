@@ -51,6 +51,23 @@ public class SpeedControllerTests
     private static readonly ControlCapabilities Freight = new() { HasTrainBrake = true };
 
     [Fact]
+    public void StockCarsHelpAsDynamicBrakingBuildsOnADescent()
+    {
+        ControlOutput RunAt(double grade, bool dynamicBrake = true) =>
+            new SpeedController().Update(new ControlInput
+            {
+                Speed = 8, Target = 7, ToStop = 500, Dt = 0.2, Uphill = grade,
+            }, new ControlCapabilities { HasTrainBrake = true, HasDynamicBrake = dynamicBrake });
+        var level = RunAt(0);
+        var hill = RunAt(-0.021);
+        Assert.True(hill.DynamicBrake > 0);
+        Assert.Equal(level.DynamicBrake, hill.DynamicBrake);
+        Assert.Equal(level.TrainBrake, RunAt(0.02).TrainBrake);
+        Assert.InRange(RunAt(-0.014).TrainBrake, level.TrainBrake + 0.01, hill.TrainBrake - 0.01);
+        Assert.Equal(RunAt(-0.021, false).TrainBrake, hill.TrainBrake, 6);
+    }
+
+    [Fact]
     public void AFreightStopsAtTheMark()
     {
         var run = Drive(new SimTrain(), Freight, stopAt: 2000, maxSpeed: 20);

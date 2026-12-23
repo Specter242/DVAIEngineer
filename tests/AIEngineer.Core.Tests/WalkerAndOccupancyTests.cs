@@ -1,3 +1,4 @@
+using AIEngineer.Core.Driving;
 using AIEngineer.Core.Routing;
 using AIEngineer.Core.Tracks;
 
@@ -13,6 +14,99 @@ public class WalkerAndOccupancyTests
         var diverging = b.AddTrack(300, new MapPoint(0, 0), new MapPoint(-300, -30));
         var j = b.AddJunction(stem, TrackEnd.Start, new[] { (straight, TrackEnd.Start), (diverging, TrackEnd.Start) }, new MapPoint(0, 0));
         return (b.Build(), j);
+    }
+
+    [Fact]
+    public void FailedScansKeepTheLastObstacleAndPreventSwitchThrowsUntilRecovery()
+    {
+        var (graph, junction) = Wye();
+        var index = new OccupancyIndex();
+        var locks = new Interlocking(graph, index);
+        var first = index.BeginScan();
+        first.Add(0, new OccupiedSpan(100, 120, 2));
+        index.CommitScan();
+        var stamp = index.StandingStamp;
+        Assert.True(locks.CanThrow(junction, 1, 0));
+
+        // No spawner, followed by an interrupted scan of the same parked car.
+        index.BeginScan();
+        Assert.True(index.IsStanding(0, 100, 120, 1));
+        var partial = index.BeginScan();
+        partial.MarkMoving(2);
+        partial.Add(1, new OccupiedSpan(10, 30, 3));
+        Assert.True(index.IsStanding(0, 100, 120, 1));
+        Assert.False(index.IsOccupied(1, 1));
+        Assert.False(locks.CanThrow(junction, 1, 1));
+        Assert.Equal(stamp, index.StandingStamp);
+        var frozen = index.Copy();
+
+        var recovered = index.BeginScan();
+        recovered.Add(2, new OccupiedSpan(50, 70, 2));
+        index.CommitScan();
+        Assert.True(locks.CanThrow(junction, 1, 2));
+        Assert.False(index.IsOccupied(0, 1));
+        Assert.False(index.IsOccupied(1, 1));
+        Assert.True(index.IsStanding(2, 50, 70, 1));
+        Assert.NotEqual(stamp, index.StandingStamp);
+        Assert.True(frozen.ScanIncomplete);
+        Assert.True(frozen.IsStanding(0, 100, 120, 1));
+    }
+
+    [Fact]
+    public void UnreadableCarProtectsNearbyTracksWhileOtherTrafficKeepsUpdating()
+    {
+        var (graph, junction) = Wye();
+        var index = new OccupancyIndex();
+        var locks = new Interlocking(graph, index);
+        var nearby = new List<(int Track, double Offset)> { (0, 5), (1, 0), (2, 0) };
+        for (var i = 0; i < 5; i++)
+        {
+            var next = index.BeginScan();
+            Assert.True(next.ProtectNearby(graph, nearby, 35));
+            next.Add(2, new OccupiedSpan(150 + 20 * i, 160 + 20 * i, 3));
+            index.CommitScan();
+            Assert.False(index.ScanIncomplete);
+            Assert.False(locks.CanThrow(junction, 1, i));
+            Assert.True(index.IsStanding(1, 0, 5, 1));
+            Assert.True(index.IsMovingWithin(0, 0, 5, 1));
+            Assert.False(index.IsOccupied(1, 150, 240, 1));
+            Assert.True(index.IsOccupiedBy(2, 150 + 20 * i, 160 + 20 * i, 3));
+            Assert.False(index.IsOccupiedBy(2, 130 + 20 * i, 140 + 20 * i, 3));
+        }
+        // No trustworthy position: leave the last protection in place.
+        nearby.Clear();
+        Assert.False(index.BeginScan().ProtectNearby(graph, nearby, 35));
+        Assert.True(index.ScanIncomplete);
+        Assert.True(index.IsStanding(1, 0, 5, 1));
+        var recovered = index.BeginScan();
+        recovered.Add(0, new OccupiedSpan(90, 110, 2));
+        index.CommitScan();
+        Assert.True(locks.CanThrow(junction, 1, 6));
+        Assert.False(index.IsOccupied(1, 1));
+        Assert.True(index.IsOccupiedBy(0, 90, 110, 2));
+    }
+
+    [Fact]
+    public void ApproachingTrainBrakesWithoutLosingItsOrderDuringAnIncompleteScan()
+    {
+        var (graph, _) = Wye();
+        var world = new FakeWorld(graph);
+        var train = new NetworkTrain(world, new TrackPosition(0, 150), TrackDirection.Backward, 60);
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 100)));
+        var state = train.State();
+        state.SpeedTowardA = 5;
+        world.Occupancy.BeginScan();
+        var held = engineer.Tick(0.2, state, world);
+        Assert.Equal(0, held.Controls.Throttle);
+        Assert.True(held.Controls.TrainBrake > 0);
+        Assert.Empty(world.Throws);
+        Assert.Single(engineer.Queue);
+        world.Occupancy.BeginScan();
+        world.Occupancy.CommitScan();
+        Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0);
+        Assert.Empty(engineer.Queue);
+        Assert.Equal(2, train.EndA.Track);
     }
 
     [Fact]

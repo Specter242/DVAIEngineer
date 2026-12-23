@@ -69,6 +69,24 @@ public class ConductorTests
     }
 
     [Fact]
+    public void MissingPositionsSuspendSwitchWorkUntilTheNextGoodScan()
+    {
+        var (world, _) = Wye();
+        var train = OnStem(world, 100);
+        var conductor = Executing(world, train, new TrackPosition(2, 300));
+        world.Occupancy.BeginScan();
+        Stand(conductor, train, world, 2);
+        Assert.Empty(world.Throws);
+        Assert.Equal(ConductorCallLevel.Stop, conductor.Call.Level);
+        Assert.Equal(ConductorCallKind.PositionsUnknown, conductor.Call.Kind);
+        Assert.Single(Notices(conductor), kind => kind == ConductorCallKind.PositionsUnknown);
+        world.Occupancy.CommitScan();
+        Stand(conductor, train, world);
+        Assert.Single(world.Throws);
+        Assert.NotEqual(ConductorCallKind.PositionsUnknown, conductor.Call.Kind);
+    }
+
+    [Fact]
     public void NothingIsThrownBeforeExecute()
     {
         var (world, _) = Wye();
@@ -196,6 +214,34 @@ public class ConductorTests
         var stopping = new EngineerSettings().TrainBraking.DistanceToSlow(10, 0);
         Assert.True(nose >= stopping, $"called {nose:F0} m out, {stopping:F0} m to stop");
         Assert.Contains(ConductorCallKind.SwitchBlocked, Notices(conductor));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void TrafficModeKeepsTheRouteButWaitsForTheOtherCrewAndItsCars(int track)
+    {
+        var (world, j) = Wye();
+        var train = OnStem(world, 100);
+        var conductor = new Conductor(new EngineerSettings { RelineConductorSwitches = true });
+        Assert.True(conductor.Plan(new Waypoint(new TrackPosition(2, 300)), false, train.State(), world));
+        Assert.Equal(ConductorExecution.Started, conductor.Execute(train.State(), world));
+        Stand(conductor, train, world);
+        var route = conductor.Route;
+        world.Now = 10;
+        world.Throw(j, 0, 9);
+        Stand(conductor, train, world);
+        Assert.Equal(0, world.Selected[j]);
+        world.Now = 20;
+        world.Occupancy.Add(track, new OccupiedSpan(40, 45, owner: 9));
+        Stand(conductor, train, world);
+        Assert.Equal(0, world.Selected[j]);
+        world.Occupancy.Clear();
+        Stand(conductor, train, world);
+        Assert.Equal(1, world.Selected[j]);
+        Assert.Same(route, conductor.Route);
+        Assert.DoesNotContain(ConductorCallKind.SwitchLeft, Notices(conductor));
     }
 
     [Fact]

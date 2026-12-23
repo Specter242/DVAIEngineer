@@ -339,6 +339,35 @@ namespace AIEngineer.Diagnostics
             if (only != null)
                 Line($"only: {string.Join(", ", only)}");
             idleFrameTime = idleFrame;
+            if (only != null && only.Contains("rescue"))
+                yield return RunPart("rescue", Caught("rescue", RescuePart()));
+            if (only != null && only.Contains("savework"))
+                yield return RunPart("savework", Caught("savework", SaveWorkPart()));
+            if (only != null && only.Contains("loadwork"))
+                yield return RunPart("loadwork", Caught("loadwork", LoadWorkPart()));
+            if (only != null && only.Contains("rescuevalve"))
+            {
+                var valve = session.Loco.SimController.controlsOverrider.BrakeCutout;
+                var previous = valve?.Value ?? 1f;
+                try
+                {
+                    valve?.Set(1f);
+                    var isolated = session.Controls.IsolateRescueValve() && session.Controls.IsolateRescueValve() && valve.Value <= 0.01f;
+                    session.Stop(secure: false);
+                    Check("rescue valve", isolated && valve.Value >= 0.99f && !session.Controls.RescueValveIsolated,
+                        "a rescue that ends before coupling puts the loco's own valve back as it was");
+                }
+                finally { valve?.Set(previous); }
+            }
+            if (only != null && only.Contains("drafts"))
+            {
+                try
+                {
+                    AssignmentSaves.CheckRoundTrip();
+                    Pass("saved assignments", "stock read, resave, changed consist and clearing drafts");
+                }
+                catch (Exception e) { Fail("saved assignments", e.ToString()); }
+            }
             if (Part("settings"))
                 yield return RunPart("settings", SettingsPart());
             if (Part("drive"))
@@ -357,10 +386,14 @@ namespace AIEngineer.Diagnostics
                 yield return OffSecures(session);
                 Line($"sand (drive): {Session.SandSecondsForTest - driveSand:F1} s");
             }
-            if (Part("jobs") || Part("jobqueue") || Part("jobstray"))
+            if (only != null && only.Contains("depot"))
+                yield return RunPart("depot", Caught("depot", DepotPart(session)));
+            if (Part("jobs") || Part("jobqueue") || Part("preview") || Part("jobcrew") || Part("jobguide") || Part("jobstray"))
                 yield return RunPart("jobs", JobsWorked(session));
             if (Part("industry") || Part("warehouse"))
                 yield return RunPart("industry", Caught("industry", Industry(session)));
+            if (only != null && only.Contains("passenger"))
+                yield return RunPart("passenger", Caught("passenger", PassengerJobsPart(session)));
             if (Part("dispatcher"))
                 yield return RunPart("dispatcher", Dispatcher(session));
             if (Part("couplecars"))
@@ -375,9 +408,11 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("steam", SteamPart());
             if (Part("helper"))
                 yield return RunPart("helper", HelperPart());
+            else if (only != null && only.Contains("helper_mu"))
+                yield return RunPart("helper_mu", Caught("helper mu", HelperMuAndDynamicChecks(new HashSet<int>())));
             if (Part("turning"))
                 yield return RunPart("turning", TurningPart());
-            if (only != null && only.Contains("turntable"))
+            if (only != null && (only.Contains("turntable") || only.Contains("turntable_hb")))
                 yield return RunPart("turntable", Caught("turntable", TurntablePart()));
             if (only != null && only.Contains("firstpass"))
                 yield return RunPart("firstpass", Caught("firstpass", FirstPassPart(session)));
@@ -385,9 +420,23 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("map speeds", Caught("map speeds", MapSpeedsPart()));
             if (only != null && only.Contains("motors"))
                 yield return RunPart("motors", Caught("motors", MotorsPart()));
+            if (only != null && only.Contains("shutdown"))
+                yield return RunPart("shutdown", Caught("shutdown", ShutdownPart()));
+            if (only != null && only.Contains("coldpark"))
+                yield return RunPart("cold park", Caught("cold park", ColdParkPart()));
+            if (only != null && only.Contains("noair"))
+                yield return RunPart("no air", Caught("no air", NoAirPart()));
+            if (only != null && only.Contains("mupartner"))
+                yield return RunPart("MU partner", Caught("MU partner", MuPartnerPart()));
+            if (only != null && only.Contains("eased"))
+                yield return RunPart("eased throttle", Caught("eased throttle", EasedPart()));
+            if (only != null && only.Contains("delivered"))
+                yield return RunPart("delivered", Caught("delivered", DeliveredPart(session)));
+            if (only != null && only.Contains("sortheld"))
+                yield return RunPart("sort held", Caught("sort held", SortHeldPart(session)));
             if (only != null && only.Contains("deadloco"))
                 yield return RunPart("dead loco", Caught("dead loco", DeadLocoPart()));
-            if (only != null && only.Contains("gradestart"))
+            if (only != null && (only.Contains("gradestart") || only.Contains("wetstart") || only.Contains("drystart")))
                 yield return RunPart("grade start", Caught("grade start", GradeStartPart()));
             if (only != null && only.Contains("steamstart"))
                 yield return RunPart("steam start", Caught("steam start", SteamStartPart()));
@@ -397,6 +446,8 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("grip", Caught("grip", GripPart()));
             if (only != null && only.Contains("injectoronly"))
                 yield return RunPart("injector only", Caught("injector only", InjectorOnlyPart()));
+            if (only != null && only.Contains("oiling"))
+                yield return RunPart("oiling", Caught("oiling", OilingPart()));
             if (only != null && only.Contains("firing"))
                 yield return RunPart("firing", Caught("firing", FiringPart()));
             if (only != null && only.Contains("boarding"))
@@ -405,6 +456,8 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("main line", Caught("main line", MainLinePart()));
             if (only != null && only.Contains("meets"))
                 yield return RunPart("meets", Caught("meets", MeetsPart()));
+            if (only != null && only.Contains("lostsiding"))
+                yield return RunPart("lost siding", Caught("lost siding", MeetsPart(loseSiding: true)));
             if (only != null && only.Contains("farcars"))
                 yield return RunPart("far cars", Caught("far cars", FarCarsPart()));
             if (only != null && only.Contains("trainbrake"))
@@ -431,14 +484,24 @@ namespace AIEngineer.Diagnostics
                 yield return RunPart("whistle", Caught("whistle", WhistlePart()));
             if (only != null && only.Contains("bail"))
                 yield return RunPart("bail", Caught("bail", BailAndLightPart()));
+            if (only != null && only.Contains("dynamic_heat"))
+                yield return RunPart("dynamic_heat", Caught("dynamic_heat", DynamicHeatPart()));
             if (only != null && only.Contains("bail_downhill"))
                 yield return RunPart("bail_downhill", Caught("bail_downhill", BailDownhillPart()));
+            if (only != null && only.Contains("bail_loaded"))
+                yield return RunPart("bail_loaded", Caught("bail_loaded", LoadedApproachesPart()));
             if (only != null && only.Contains("bail_extra"))
                 yield return RunPart("bail_extra", Caught("bail_extra", BailExtraPart()));
             if (only != null && only.Contains("downhill_restart"))
                 yield return RunPart("downhill_restart", Caught("downhill_restart", DownhillRestartPart()));
+            if (only != null && only.Contains("grade_force"))
+                yield return RunPart("grade_force", Caught("grade_force", GradeForcePart()));
+            if (only != null && only.Contains("downhill_loaded"))
+                yield return RunPart("downhill_loaded", Caught("downhill_loaded", DownhillRestartPart(loadedOnly: true)));
             if (only != null && only.Contains("downhill_restart_ind"))
                 yield return RunPart("downhill_restart_ind", Caught("downhill_restart_ind", DownhillRestartIndPart()));
+            if (only != null && only.Contains("fleetbench"))
+                yield return RunPart("fleetbench", Caught("fleetbench", IdleCrews(benchmark: true)));
             if (only != null && only.Contains("idle"))
                 yield return RunPart("idle", Caught("idle", IdleCrews()));
             if (only != null && (only.Contains("icy") || only.Contains("icygrades") || only.Contains("icydeep") || only.Contains("icygentle")))
@@ -671,6 +734,7 @@ namespace AIEngineer.Diagnostics
             var lead = cars[0];
             var helperLoco = cars[helperAt];
             yield return new WaitForSeconds(3);
+            CoupleEveryCar(cars);
             DV.Simulation.Controllers.StartupHelper.Startup(lead);
             DV.Simulation.Controllers.StartupHelper.Startup(helperLoco);
             yield return new WaitForSeconds(10);
@@ -940,6 +1004,17 @@ namespace AIEngineer.Diagnostics
                     lc.Reverser.Set(1f);
                     lc.IndependentBrake?.Set(0f);
                     lc.Brake?.Set(0f);
+                    // Realistic Brakes requires a closed throttle after pipe pressure recovers.
+                    // Asking for power before the pressure switch resets holds the lead at idle.
+                    if (BrakesMod.Active)
+                    {
+                        lc.Throttle.Set(0f);
+                        BrakesMod.EnsureRunning(lead);
+                        for (var w = 0; w < 90 && lead.brakeSystem.brakePipePressure < 5.75f; w++)
+                            yield return new WaitForSeconds(0.5f);
+                        yield return new WaitForSeconds(1);
+                        Line($"helper DH4 charged: lead pipe={lead.brakeSystem.brakePipePressure:F2}, helper pipe={helperLoco.brakeSystem.brakePipePressure:F2} bar");
+                    }
                     // Blow two long on DH4 horn so helper starts working.
                     for (var b = 0; b < 2; b++)
                     {
@@ -948,8 +1023,11 @@ namespace AIEngineer.Diagnostics
                     }
                     lc.Horn.Set(0f);
                     lc.Throttle.Set(0.5f);
-                    yield return new WaitForSeconds(7);
+                    // Realistic Brakes' air lets go more slowly.
+                    for (var w = 0; w < 45 && (w < 7 || s.Controls.Throttle <= 0.3f); w++)
+                        yield return new WaitForSeconds(1);
                     var pullThrottle = s.Controls.Throttle;
+                    Line($"helper before dynamic braking: lead throttle={lc.Throttle.Value:F2}, dynamic={lc.DynamicBrake?.Value:F2}, helper throttle={pullThrottle:F2}, status='{s.Engineer.Status}'");
 
                     // Lead applies dynamic brake -> helper shuts off (throttle 0, dynamic 0).
                     lc.Throttle.Set(0f);
@@ -1026,7 +1104,8 @@ namespace AIEngineer.Diagnostics
                     }
                     lc.Horn.Set(0f);
                     lc.Throttle.Set(0.5f);
-                    yield return new WaitForSeconds(8);
+                    for (var w = 0; w < 45 && (w < 8 || s1.Controls.Throttle <= 0.3f); w++)
+                        yield return new WaitForSeconds(1);
                     var t1 = d1.SimController.controlsOverrider.Throttle.Value;
                     var t2 = d2.SimController.controlsOverrider.Throttle.Value;
                     var cut1 = d1.SimController.controlsOverrider.BrakeCutout?.Value ?? -1f;
@@ -1327,6 +1406,16 @@ namespace AIEngineer.Diagnostics
         {
             yield return OffTheLocos(s.Loco);
             Host.World.ScanCars();
+            if (only != null && only.Contains("servicetrip"))
+            {
+                UI.Tablet.TabletUi.Service(s.Loco, Host.World, false, roundTrip: true);
+                var orders = s.Engineer.Queue.ToArray();
+                UI.Tablet.TabletUi.Service(s.Loco, Host.World, false, roundTrip: true);
+                Check("service trip", orders.Length == 3 && orders[0].Label.StartsWith("service at")
+                    && orders[1].WaitCondition?.Kind == WaitKind.Player && orders[2].Goals.Count == 2
+                    && orders.SequenceEqual(s.Engineer.Queue), UI.Tablet.TabletUi.LastSaidForTest);
+                s.StopHere();
+            }
             var state = s.Read();
             var here = Abs(s.Loco);
             if (FindSwitchGoal(state, new MapPoint(here.x, here.z), 0, out var goal, out _, out _) != null)
@@ -1409,6 +1498,21 @@ namespace AIEngineer.Diagnostics
             UI.Tablet.TabletUi.Page = UI.Tablet.TabletTab.Engineers;
             yield return new WaitForSeconds(2);
             SaveScreen(screen, "tablet-engineers");
+            try
+            {
+                foreach (var code in new[] { "ru", "cs", "pl", "zh", "ja", "ko" })
+                {
+                    UI.Tablet.TabletLanguage.TestLanguage = code;
+                    SaveScreen(screen, "tablet-engineers-" + code);
+                    var label = UI.Tablet.TabletLanguage.Text("Engineers");
+                    Line($"Tablet language {code}: {(label == "Engineers" ? "English fallback" : "translated")}");
+                }
+            }
+            finally
+            {
+                UI.Tablet.TabletLanguage.TestLanguage = null;
+                screen.DrawNow();
+            }
             yield return HoldUp(tablet, camera);
             Line("SCREENSHOT tablet-world");
             Capture("tablet-world");
@@ -1428,6 +1532,67 @@ namespace AIEngineer.Diagnostics
             UI.Tablet.TabletUi.UndoForTest();
             yield return new WaitForSeconds(0.5f);
             Line($"after undo: {s.Engineer.Queue.Count} orders ({queued} before)");
+            // Hold the active crew through its own plate. A fresh order is needed
+            // when the original map-test goal was already reached.
+            if (!s.CanPause)
+            {
+                var front = s.Read().EndA;
+                var length = Host.World.Graph.Length(front.Track);
+                s.GiveOrder(new Waypoint(new TrackPosition(front.Track, front.Offset < length / 2 ? length - 1 : 1)) { Label = "hold test" }, false);
+            }
+            screen.DrawNow();
+            var beforeHold = s.Engineer.Queue.ToArray();
+            var holdSlot = UI.Tablet.TabletPages.HoldButtons.TryGetValue(s.Loco, out var holdPlate) ? screen.SlotAt(holdPlate.center) : -1;
+            var holdPressed = screen.PressSlotForTest(holdSlot);
+            yield return new WaitForSeconds(1);
+            for (var n = 0; n < 60 && s.Paused && Math.Abs(s.Loco.GetForwardSpeed()) >= Engineer.StandingSpeed; n++)
+                yield return new WaitForSeconds(0.5f);
+            SaveScreen(screen, "tablet-held");
+            if (only != null && only.Contains("drafts") && AssignmentSaves.Pending.Count == 0)
+            {
+                AssignmentSaves.ShowTestDraft(s);
+                screen.DrawNow();
+                var shown = screen.PressSlotForTest(screen.SlotAt(new Vector2(650, 882)));
+                yield return new WaitForSeconds(0.6f);
+                SaveScreen(screen, "tablet-saved");
+                Check("tablet saved", shown && UI.Tablet.TabletSaved.Visible && AssignmentSaves.Pending[0].Held,
+                    "held work shown without resuming");
+                AssignmentSaves.Discard(AssignmentSaves.Pending[0]);
+                UI.Tablet.TabletSaved.Close();
+                screen.DrawNow();
+            }
+            var kept = beforeHold.Length > 0 && beforeHold.SequenceEqual(s.Engineer.Queue);
+            Check("tablet hold", holdPressed && s.Paused && kept && Math.Abs(s.Loco.GetForwardSpeed()) < Engineer.StandingSpeed,
+                $"slot {holdSlot}, paused {s.Paused}, orders kept {kept}, speed {s.Loco.GetForwardSpeed():F2}");
+            var resumePressed = s.Paused && screen.PressSlotForTest(screen.SlotAt(holdPlate.center));
+            yield return new WaitForSeconds(0.5f);
+            Check("tablet resume", resumePressed && !s.Paused, $"pressed {resumePressed}, paused {s.Paused}, {UI.Tablet.TabletUi.LastSaidForTest}");
+            if (s.Paused)
+                s.StopHere();
+            screen.DrawNow();
+            var logSlot = screen.SlotAt(new Vector2(card.xMax - 12 - 170 - 188 - 208 - 52, card.y + 42));
+            var opened = screen.PressSlotForTest(logSlot);
+            yield return new WaitForSeconds(0.6f);
+            SaveScreen(screen, "tablet-history");
+            var historyOk = opened && UI.Tablet.TabletPages.ShowingHistoryForTest(s.Loco)
+                && s.HistoryCount > 0 && s.HistoryReport().Contains("Hold requested");
+            Check("tablet activity log", historyOk, $"log slot {logSlot}, events {s.HistoryCount}");
+            UI.Tablet.TabletPages.CloseHistory();
+            screen.DrawNow();
+            var fleetSlot = screen.SlotAt(new Vector2(840, 882));
+            var fleetOpened = screen.PressSlotForTest(fleetSlot);
+            yield return new WaitForSeconds(0.6f);
+            SaveScreen(screen, "tablet-fleet");
+            Check("tablet fleet", fleetOpened && UI.Tablet.TabletFleet.Visible, $"slot {fleetSlot}");
+            UI.Tablet.TabletFleet.Close();
+            UI.Tablet.TabletService.Open(s.Loco);
+            SaveScreen(screen, "tablet-service");
+            var drawErrors = screen.DrawErrorsForTest;
+            var serviceBack = screen.PressSlotForTest(screen.SlotAt(new Vector2(960, 120)));
+            yield return new WaitForSeconds(0.6f);
+            Check("tablet service back", serviceBack && !UI.Tablet.TabletService.Visible && screen.DrawErrorsForTest == drawErrors, "closed through the stock button");
+            UI.Tablet.TabletService.Close();
+            screen.DrawNow();
             // A press on the Jobs tab, through the game's own button over it (as a click: pushed in and let back).
             var slot = screen.SlotAt(new Vector2(12 + 2 * 158 + 75, 12 + 32));
             var used = screen.PressSlotForTest(slot);
@@ -1435,6 +1600,12 @@ namespace AIEngineer.Diagnostics
             (used && UI.Tablet.TabletUi.Page == UI.Tablet.TabletTab.Jobs ? (Action<string, string>)Pass : Fail)("tablet press",
                 $"the Jobs tab's button (slot {slot}) {(used ? "clicked" : "had no control")}: the page is {UI.Tablet.TabletUi.Page}");
             SaveScreen(screen, "tablet-jobs");
+            UI.Tablet.WaitSheet.Open(s.Read().EndA.Track, "Main line", cut?.FirstOrDefault());
+            SaveScreen(screen, "tablet-wait");
+            UI.Tablet.WaitSheet.Close();
+            UI.Tablet.DepotSheet.Open(s.Loco);
+            SaveScreen(screen, "tablet-depot");
+            UI.Tablet.DepotSheet.Close();
             UI.Tablet.TabletUi.Page = UI.Tablet.TabletTab.Map;
             UI.Tablet.TabletMap.ShowChosenNext();
             yield return new WaitForSeconds(2);
@@ -1460,15 +1631,19 @@ namespace AIEngineer.Diagnostics
             var upSlot = screen.SlotAt(up);
             (sets.SequenceEqual(new[] { set + 1, set, set + 1 }) && screen.HitInPlace(upSlot) ? (Action<string, string>)Pass : Fail)("tablet tabs",
                 $"the station tabs' arrows clicked down, up, down: set {set}, then {string.Join(", ", sets)}; the up arrow's button (slot {upSlot}) {(screen.HitInPlace(upSlot) ? "still over it" : "moved off it")}");
+            screen.DrawNow();
             var overview = UI.Tablet.TabletMap.PageShown;
             var letter = new Vector2(12 + 912 + 30, 84 + 238 + 30);
-            screen.PressSlotForTest(screen.SlotAt(letter));
-            yield return new WaitForSeconds(0.5f);
+            var letterSlot = screen.SlotAt(letter);
+            screen.PressSlotForTest(letterSlot);
+            yield return new WaitForSeconds(0.6f);
+            screen.DrawNow();
             var yard = UI.Tablet.TabletMap.PageShown;
             screen.PressSlotForTest(screen.SlotAt(letter));
-            yield return new WaitForSeconds(0.5f);
+            yield return new WaitForSeconds(0.6f);
+            screen.DrawNow();
             var back = UI.Tablet.TabletMap.PageShown;
-            (yard != overview && back == overview ? (Action<string, string>)Pass : Fail)("tablet up a level", $"a yard's letter pressed: {overview} to {yard}; pressed again: {back}");
+            (yard != overview && back == overview ? (Action<string, string>)Pass : Fail)("tablet up a level", $"yard letter slot {letterSlot}: {overview} to {yard}; pressed again: {back}");
             var car = cut != null && cut.Count > 0 ? cut[0] : null;
             // The cut, pressed on the map where it is drawn, through the map's press.
             var picked = false;
@@ -1490,7 +1665,13 @@ namespace AIEngineer.Diagnostics
                 SaveScreen(screen, "tablet-pick");
                 Line($"tablet-pick: {UI.Tablet.TabletMap.Describe()}");
                 var before = s.Engineer.Queue.Count;
+                var quantitySlot = screen.SlotAt(UI.Tablet.TabletMap.QuantityButtonForTest.center);
+                var selectedOne = screen.PressSlotForTest(quantitySlot);
+                yield return new WaitForSeconds(0.6f);
+                SaveScreen(screen, "tablet-pick-one");
                 var pressed = UI.Tablet.TabletMap.DoForTest(0);
+                Check("tablet pickup quantity", selectedOne && s.Engineer.Queue.FirstOrDefault()?.KeepCars == 1,
+                    $"quantity slot {quantitySlot}, keep {s.Engineer.Queue.FirstOrDefault()?.KeepCars}");
                 var after = s.Engineer.Queue.Count;
                 var head = after > 0 ? $"{s.Engineer.Queue[0].Action} {s.Engineer.Queue[0].Label}" : "nothing";
                 (pressed != null && after > 0 && s.Engineer.Queue[0].Action == WaypointAction.Couple ? (Action<string, string>)Pass : Fail)("tablet order",
@@ -1535,6 +1716,20 @@ namespace AIEngineer.Diagnostics
                 UI.Tablet.TabletUi.Page = UI.Tablet.TabletTab.Engineers;
                 yield return new WaitForSeconds(2);
                 SaveScreen(screen, "tablet-steam-crew");
+                var roster = UI.Tablet.TabletUi.Engineers;
+                if (roster.Count > 1)
+                {
+                    var first = roster[0] == steamLoco;
+                    var pageY = UI.Tablet.TabletPages.Cards[steamLoco].y - 40;
+                    screen.PressSlotForTest(screen.SlotAt(new Vector2(first ? 968 : 112, pageY)));
+                    yield return new WaitForSeconds(0.6f);
+                    SaveScreen(screen, "tablet-page");
+                    var selected = UI.Tablet.TabletUi.Chosen;
+                    Check("tablet page", selected != steamLoco && UI.Tablet.TabletPages.Cards.Count == 1
+                        && UI.Tablet.TabletPages.Cards.ContainsKey(selected), $"from {steamLoco.ID} to {selected?.ID}");
+                    UI.Tablet.TabletUi.Chosen = steamLoco;
+                    screen.DrawNow();
+                }
                 var shown = UI.Tablet.TabletPages.FireButtons.TryGetValue(steamLoco, out var fire);
                 var fireSlot = shown ? screen.SlotAt(fire.center) : -1;
                 screen.PressSlotForTest(fireSlot);
@@ -1623,6 +1818,38 @@ namespace AIEngineer.Diagnostics
                 $"{(took ? $", first {theirs.Engineer.Queue[0].Action}" : "")}; {s.Loco.ID} {s.Engineer.Queue.Count} orders, {sBefore} before");
             yield return new WaitForSeconds(1);
             UI.Tablet.TabletUi.UndoForTest();
+            if (theirs != null && theirs.Read().OnTrack)
+            {
+                var marker = theirs.Read().EndA;
+                var choice = UI.Tablet.TabletMap.PickTrackForTest(Host.World, marker, "Stop at marker");
+                yield return new WaitForSeconds(0.5f);
+                SaveScreen(screen, "tablet-stop-marker");
+                var selected = choice >= 0 && UI.Tablet.TabletMap.DoForTest(choice) == "Stop at marker";
+                var head = theirs.Engineer.Queue.FirstOrDefault();
+                Check("tablet stop at marker", selected && head?.Action == WaypointAction.Stop && head.Position.Equals(marker),
+                    $"choice {choice}, target {marker}, order {head?.Position}");
+                theirs.GiveOrder(new Waypoint(theirs.Read().EndB), true);
+                if (UI.Tablet.TabletMap.PickForTest(unowned))
+                {
+                    var toggle = UI.Tablet.TabletMap.VerbForTest("Repeat stops");
+                    if (toggle >= 0)
+                        UI.Tablet.TabletMap.DoForTest(toggle);
+                    Check("tablet shuttle", theirs.Engineer.RepeatStops, $"repeat button {toggle}");
+                    UI.Tablet.TabletMap.PickForTest(unowned);
+                    yield return new WaitForSeconds(0.5f);
+                    SaveScreen(screen, "tablet-shuttle");
+                }
+                // Run the radio's click without pointing at track.
+                EngineerRadioMode.CancelForTest(theirs);
+                Check("radio stop and cancel", theirs.Engineer.Queue.Count == 0 && theirs.Engineer.Mode == EngineerMode.Waypoints,
+                    $"{theirs.Engineer.Queue.Count} orders, mode {theirs.Engineer.Mode}");
+                if (UI.Tablet.TabletMap.PickForTest(unowned))
+                {
+                    yield return new WaitForSeconds(0.5f);
+                    SaveScreen(screen, "tablet-stop-now");
+                    UI.Tablet.TabletMap.Unpick();
+                }
+            }
             theirs?.Stop(secure: true);
             try
             {
@@ -1943,7 +2170,7 @@ namespace AIEngineer.Diagnostics
                     yield return WithCaboose(s, world, station, tracks[4], tracks[5]);
                 }
             }
-            if (Part("jobs") || Part("jobqueue"))
+            if (Part("jobs") || Part("jobqueue") || Part("preview") || Part("jobcrew") || Part("jobguide"))
             {
                 yield return BringBackSuspended(station, s);
                 yield return QueuedJob(s, world, station, tracks[0], tracks[1], tracks[2], tracks[3]);
@@ -2331,6 +2558,103 @@ namespace AIEngineer.Diagnostics
             Line($"{name}: the run {(s.Jobs == null ? "finished" : "still going: " + s.Jobs.Status)} after {elapsed:F0} s");
         }
 
+        // One delivery, then a second booklet taken from wherever the set-out left the loco, then a manual order.
+        private static IEnumerator DepotPart(Session nearby)
+        {
+            var world = Host.World;
+            world.ScanCars();
+            var at = Dispatch.MapPosition(nearby.Loco);
+            var spawned = new List<TrainCar>();
+            Session crew = null;
+            Job haul = null, second = null;
+            try
+            {
+                foreach (var yard in Dispatch.Yards(world.Network, at).Where(y => !y.Added).Take(4).OrderByDescending(y => y.Id == "OWN"))
+                {
+                    var station = StationController.allStations.Find(c => c != null && c.stationInfo?.YardID == yard.Id);
+                    if (station == null || PersistentJobs.Suspended(yard.Id))
+                        continue;
+                    var tracks = yard.Tracks.Where(t => t.Length >= 100 && !world.Occupancy.IsOccupied(t.Track, int.MinValue)
+                        && DepotPolicy.Yard(world.Network.Tracks[t.Track].LogicTrack()?.ID?.FullID, out _) == yard.Id)
+                        .OrderBy(t => t.Id == "OWN-C1S" ? 0 : t.Id == "OWN-C3I" ? 1 : 2)
+                        .ThenBy(t => (t.Middle - at).sqrMagnitude).ToList();
+                    if (tracks.Count < 2)
+                        continue;
+                    var from = tracks[0];
+                    var to = tracks[1];
+                    var engines = CarSpawner.Instance.SpawnCarTypesOnTrackStrict(
+                        new List<TrainCarLivery> { Livery("LocoDE2") }, world.Network.Tracks[from.Track], true, true, 25, flipTrainConsist: true);
+                    if (engines == null || engines.Count == 0)
+                        continue;
+                    spawned.AddRange(engines);
+                    var cut = CarSpawner.Instance.SpawnCarTypesOnTrackStrict(
+                        new List<TrainCarLivery> { TrainCarType.FlatbedEmpty.ToV2() }, world.Network.Tracks[from.Track], true, true, 66, flipTrainConsist: false);
+                    if (cut == null || cut.Count == 0)
+                    {
+                        Fail("depot", $"couldn't place the pickup on {from.Id}");
+                        yield break;
+                    }
+                    spawned.AddRange(cut);
+                    var loco = engines[0];
+                    yield return new WaitForSeconds(2);
+                    DV.Simulation.Controllers.StartupHelper.Startup(loco);
+                    yield return new WaitForSeconds(5);
+                    world.ScanCars();
+                    crew = Host.SessionFor(loco, true);
+                    haul = MakeHaul(world, station, cut, from, to);
+                    var taken = Jobs.Taken().Contains(haul);
+                    var error = crew == null ? "no session" : crew.ArmDepot(new DepotPolicy(yard.Id, null, DepotWork.Shunting));
+                    Check("depot arm", error == null && taken,
+                        $"{loco.ID} on {from.Id}, {haul.ID} to {to.Id}, accepted={taken}, {error ?? "armed"}");
+                    if (error != null || !taken)
+                        yield break;
+                    var deadline = Time.time + 25f;
+                    while (crew.Depot != null && crew.Jobs == null && Time.time < deadline)
+                        yield return null;
+                    var claimed = crew.Depot != null && crew.Jobs?.CurrentJobs.SingleOrDefault() == haul;
+                    Check("depot local job", claimed,
+                        $"expected {haul.ID}, working {crew.Jobs?.Ids}, duty {crew.DepotStatus}, engine {crew.Controls.EngineRunning}, {crew.Engineer.Status}");
+                    if (!claimed)
+                        yield break;
+                    var delivery = Time.time + 600f;
+                    while (crew.Depot != null && crew.Jobs != null && Time.time < delivery)
+                        yield return new WaitForSeconds(1);
+                    Check("depot delivery", crew.Depot != null && crew.Jobs == null,
+                        $"duty {crew.DepotStatus}, {crew.Engineer.Status}, loco on {loco.logicCar.CurrentTrack?.ID?.FullID ?? "no named track"}");
+                    if (crew.Depot == null || crew.Jobs != null)
+                        yield break;
+                    world.ScanCars();
+                    second = MakeHaul(world, station, cut, to, from);
+                    deadline = Time.time + 40f;
+                    while (crew.Depot != null && crew.Jobs == null && Time.time < deadline)
+                        yield return null;
+                    var again = crew.Depot != null && crew.Jobs?.CurrentJobs.SingleOrDefault() == second;
+                    Check("depot second job", again,
+                        $"expected {second.ID}, working {crew.Jobs?.Ids}, duty {crew.DepotStatus}, loco on {loco.logicCar.CurrentTrack?.ID?.FullID ?? "no named track"}");
+                    if (!again)
+                        yield break;
+                    var manual = new Waypoint(new TrackPosition(to.Track, to.Length / 2));
+                    crew.GiveOrder(manual, after: false);
+                    Check("depot manual override", crew.Depot == null && crew.Jobs == null
+                        && crew.Engineer.Queue.Count == 1 && crew.Engineer.Queue[0] == manual,
+                        $"duty ended={crew.Depot == null}, job released={crew.Jobs == null}, orders={crew.Engineer.Queue.Count}");
+                    yield break;
+                }
+                Fail("depot", "no free pair of local freight tracks for the test");
+            }
+            finally
+            {
+                crew?.Stop(secure: true);
+                foreach (var job in new[] { haul, second })
+                    if (job != null && job.State == JobState.InProgress)
+                        SingletonBehaviour<JobsManager>.Instance.AbandonJob(job);
+                var live = spawned.Where(c => c != null && c.logicCar != null).ToList();
+                if (live.Count > 0)
+                    CarSpawner.Instance.DeleteTrainCars(live, true);
+                world.ScanCars();
+            }
+        }
+
         /// <summary>A logistical haul of <paramref name="cars"/> within a station, taken: as Railroad Contracts builds its moves.</summary>
         private static Job MakeHaul(World world, StationController station, List<TrainCar> cars, NamedTrack from, NamedTrack to)
         {
@@ -2425,6 +2749,9 @@ namespace AIEngineer.Diagnostics
             yield return new WaitForSeconds(5);
             Line($"{name}: to {goal.Id}, a cut on track {blockTrack} ({Host.Network.Describe(blockTrack)}) in the way");
             Dispatch.GoToTrack(s, world, goal, queue: false);
+            var order = s.Engineer.Queue.FirstOrDefault();
+            var start = Abs(s.Loco);
+            var stayedPut = true;
             var elapsed = 0f;
             var hit = false;
             var last = 0f;
@@ -2439,8 +2766,29 @@ namespace AIEngineer.Diagnostics
                 foreach (var car in blockers)
                     hit |= car != null && car.derailed;
                 last = v;
+                stayedPut &= v < 0.1f && Vector3.Distance(start, Abs(s.Loco)) < 0.5f;
                 if (hit)
                     break;
+                // Standing cuts can rule out the only route before departure.
+                // Require the original order to resume once this cut goes away.
+                if (elapsed >= 20 && stayedPut && order != null && s.Engineer.Reason == EngineerReason.NoRoute
+                    && ReferenceEquals(order, s.Engineer.Queue.FirstOrDefault()))
+                {
+                    yield return ClearSpawned(blockers);
+                    var resumed = false;
+                    for (var i = 0; i < 90 && !s.Loco.derailed; i++)
+                    {
+                        if (s.Engineer.Route != null && ReferenceEquals(order, s.Engineer.Queue.FirstOrDefault())
+                            && Vector3.Distance(start, Abs(s.Loco)) > 2f)
+                        {
+                            resumed = true;
+                            break;
+                        }
+                        yield return new WaitForSeconds(1);
+                    }
+                    Check(name, resumed, $"held within 0.5 m for {elapsed:F0} s, resumed the same order after the cut cleared: {resumed}, {s.Engineer.Status}");
+                    yield break;
+                }
             }
             var after = s.Read();
             var reached = s.Engineer.Queue.Count == 0
@@ -2603,11 +2951,124 @@ namespace AIEngineer.Diagnostics
             return best;
         }
 
+        // --only rescue. Drive the actual dispatch and return paths, including
+        // the stock joint, brake valve and the player-in-cab requirement.
+        private static IEnumerator RescuePart()
+        {
+            var world = Host.World;
+            world.ScanCars();
+            // Use an ordinary level section, including the stock rail kinks.
+            var spot = Slopes(world, (h, length) => length >= 180 && h.Max() - h.Min() < 0.15)
+                .OrderBy(s => s.Grade).FirstOrDefault(s => Session.SteepestRail(world.Network.Tracks[s.Track],
+                    s.Length / 2 - 50, s.Length / 2 + 50) <= RescueMission.MaxDetachGrade);
+            if (spot == null)
+            {
+                Fail("rescue", "no clear level track");
+                yield break;
+            }
+            var mid = spot.Length / 2;
+            var grade = Session.SteepestRail(world.Network.Tracks[spot.Track], mid - 50, mid + 50);
+            Line($"rescue on track {spot.Track} at {mid:F0} m, maximum grade {grade * 100:F3}%");
+            var point = world.Network.WorldPointAt(new TrackPosition(spot.Track, mid));
+            PlayerManager.TeleportPlayer(point + Vector3.right * 12 + Vector3.up * 3, Quaternion.identity, null, useRotation: false);
+            yield return new WaitForSecondsRealtime(10);
+            var de2 = new List<TrainCarLivery> { Livery("LocoDE2") };
+            var track = world.Network.Tracks[spot.Track];
+            var a = SpawnTestTrain(de2, track, mid + 25, false);
+            var b = SpawnTestTrain(de2, track, mid - 35, false);
+            if (a?.Count != 1 || b?.Count != 1)
+                Fail("rescue", $"could not spawn both DE2s on {spot.Name}");
+            else
+            {
+                yield return Caught("rescue", RescueRun(a[0], b[0]));
+                Host.SessionFor(b[0], false)?.Stop(secure: true);
+                StandBeside(a[0]);
+                yield return new WaitForSeconds(2);
+            }
+            yield return ClearSpawned((a ?? new List<TrainCar>()).Concat(b ?? new List<TrainCar>()));
+        }
+
+        private static IEnumerator RescueRun(TrainCar lead, TrainCar loco)
+        {
+            yield return new WaitForSeconds(3);
+            DV.Simulation.Controllers.StartupHelper.Startup(lead);
+            DV.Simulation.Controllers.StartupHelper.Startup(loco);
+            yield return new WaitForSeconds(10);
+            PlayerManager.TeleportPlayerToCar(lead);
+            yield return new WaitForSeconds(4);
+            var levers = lead.SimController.controlsOverrider;
+            levers.Throttle.Set(0f);
+            levers.IndependentBrake.Set(1f);
+            lead.brakeSystem.SetHandbrakePosition(1f);
+            yield return new WaitForSeconds(4);
+            var home = Abs(loco);
+            var start = Abs(lead);
+            var crew = Host.SessionFor(loco, true);
+            var valve = loco.SimController.controlsOverrider.BrakeCutout;
+            var why = crew.StartRescue(lead);
+            if (why != null)
+            {
+                Fail("rescue dispatch", why);
+                yield break;
+            }
+            for (var i = 0; i < 120 && crew.Rescuing && !crew.RescueHelping; i++)
+                yield return new WaitForSeconds(1);
+            // Let the helper tick and the independent brake build before asking to detach.
+            for (var i = 0; i < 20 && crew.RescueHelping; i++)
+            {
+                yield return new WaitForSeconds(1);
+                if (i >= 4 && loco.brakeSystem.brakingFactor >= 0.5f
+                    && Mathf.Abs(loco.GetForwardSpeed()) < Engineer.StandingSpeed
+                    && Mathf.Abs(lead.GetForwardSpeed()) < Engineer.StandingSpeed)
+                    break;
+            }
+            var joint = loco.frontCoupler.IsCoupled() ? loco.frontCoupler : loco.rearCoupler;
+            var mate = joint.coupledTo;
+            var joined = crew.RescueHelping && crew.Helper?.Lead == lead && PlayerManager.Car == lead
+                && loco.trainset == lead.trainset && loco.trainset.cars.Count == 2
+                && mate != null && mate.train == lead && mate.coupledTo == joint
+                && Session.PickupAirAction(joint.hoseAndCock, mate.hoseAndCock) == Session.AirJoint.Leave
+                && valve.Value <= 0.01f && levers.BrakeCutout.Value >= 0.99f
+                && lead.brakeSystem.handbrakePosition >= 0.95f && Vector3.Distance(start, Abs(lead)) <= 0.5f;
+            Check("rescue joint", joined, $"{crew.Engineer.Status}, valve {valve?.Value}, lead valve {levers.BrakeCutout?.Value}, brake {loco.brakeSystem.brakingFactor:F2}, {crew.HistoryLine(0)}");
+            if (!joined)
+                yield break;
+
+            // Out of the cab and back: the helper stays on, and the rescue with it.
+            StandBeside(lead);
+            yield return new WaitForSeconds(4);
+            Check("rescue leave cab", crew.RescueHelping && loco.trainset == lead.trainset && valve.Value <= 0.01f,
+                $"{crew.Engineer.Status}, valve {valve.Value}, {crew.HistoryLine(0)}");
+            PlayerManager.TeleportPlayerToCar(lead);
+            yield return new WaitForSeconds(4);
+
+            why = crew.ReturnFromRescue();
+            if (why != null || joint.IsCoupled() || mate.IsCoupled() || joint.hoseAndCock.IsHoseConnected
+                || mate.hoseAndCock.IsHoseConnected || loco.trainset == lead.trainset)
+            {
+                Fail("rescue detach", why ?? "joint still connected");
+                yield break;
+            }
+            var order = crew.Engineer.Queue.Single();
+            for (var i = 0; i < 120 && crew.Rescuing; i++)
+                yield return new WaitForSeconds(1);
+            var distance = Vector3.Distance(home, Abs(loco));
+            Check("rescue return", !crew.Rescuing && order.Outcome == OrderOutcome.Done
+                && crew.Engineer.Mode == EngineerMode.Off && distance <= 3 && Mathf.Abs(loco.GetForwardSpeed()) < Engineer.StandingSpeed
+                && valve.Value >= 0.99f && PlayerManager.Car == lead && lead.brakeSystem.handbrakePosition >= 0.95f
+                && Vector3.Distance(start, Abs(lead)) <= 0.5f,
+                $"{distance:F1} m from home, valve {valve.Value}, {order.Outcome}, {crew.Engineer.Status}, {crew.HistoryLine(0)}");
+        }
+
         private static Vector3 Abs(TrainCar car) => car.transform.position - WorldMover.currentMove;
 
         // Use the same twenty stationary DE2s in every sample so only the crew count changes.
-        private static IEnumerator IdleCrews()
+        private static IEnumerator IdleCrews(bool benchmark = false)
         {
+            // Host counters include every session, including finished jobs from earlier parts.
+            foreach (var prior in Host.Sessions.ToArray())
+                if (prior.Loco != null && prior.Engineer.Mode != EngineerMode.Off)
+                    prior.Stop(secure: true);
             var world = Host.World;
             world.ScanCars();
             var level = LevelTracks(world).FirstOrDefault();
@@ -2643,6 +3104,14 @@ namespace AIEngineer.Diagnostics
             foreach (var loco in locos)
                 DV.Simulation.Controllers.StartupHelper.Startup(loco);
             yield return new WaitForSeconds(8);
+            if (benchmark)
+            {
+                yield return FleetBenchmark(crews);
+                foreach (var crew in crews)
+                    crew.Stop(secure: true);
+                yield return ClearSpawned(locos);
+                yield break;
+            }
             foreach (var count in new[] { 0, 1, 20 })
             {
                 foreach (var s in crews.Take(count))
@@ -2664,6 +3133,16 @@ namespace AIEngineer.Diagnostics
                     && scans == 0 && ticks >= 4 * count && ticks <= 7 * count,
                     $"{frames} frames, {ticks} idle ticks, {scans} scheduled scans, mean host update {ms * 1000 / frames:F2} us");
             }
+            foreach (var s in crews)
+            {
+                s.SetRoad(true, 0);
+                s.Pause();
+            }
+            yield return new WaitForSeconds(3);
+            var heldScans = Host.ScheduledScans;
+            yield return new WaitForSeconds(4);
+            Check("idle: held crews", crews.All(s => s.Paused && s.Idle) && Host.ScheduledScans == heldScans,
+                $"{crews.Count(s => s.Paused && s.Idle)} sleeping on hold, {Host.ScheduledScans - heldScans} scans");
             foreach (var s in crews)
                 s.Stop(secure: true);
             yield return ClearSpawned(locos);

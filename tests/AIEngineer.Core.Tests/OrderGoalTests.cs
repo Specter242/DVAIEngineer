@@ -21,6 +21,19 @@ public class OrderGoalTests
     }
 
     [Fact]
+    public void DeliveryChecksMarginsAndOnlyCountsLegalShoves()
+    {
+        var (world, _) = Wye();
+        var clear = Array.Empty<OccupiedSpan>();
+        Assert.True(OrderGoals.CanSetOut(world.Graph, 2, 550, clear, _ => false));
+        Assert.False(OrderGoals.CanSetOut(world.Graph, 2, 590, clear, _ => false));
+        var cars = new[] { new OccupiedSpan(70, 160, owner: 9) };
+        Assert.False(OrderGoals.CanSetOut(world.Graph, 2, 100, cars, _ => false));
+        Assert.True(OrderGoals.CanSetOut(world.Graph, 2, 100, cars, id => id == 9));
+        Assert.False(OrderGoals.CanSetOut(world.Graph, 2, 510, cars, _ => true));
+    }
+
+    [Fact]
     public void ATrackIsEnteredByEachEndWithTrackBeyondIt()
     {
         var (world, _) = Wye();
@@ -48,6 +61,82 @@ public class OrderGoalTests
         Assert.Equal(2, train.EndA.Track);
         Assert.Equal(2, train.EndB.Track);
         Assert.True(Math.Min(train.EndA.Offset, train.EndB.Offset) > 10, $"rear at {train.EndB}");
+    }
+
+    [Fact]
+    public void AThroughPlatformCentersTheTrainFromEitherDirection()
+    {
+        var graph = ThroughPlatform().Graph;
+        var order = OrderGoals.PlatformStop(graph, 1, 0, 600, 110, 80, "City");
+        Assert.Equal(WaypointAction.Stop, order.Action);
+        Assert.Equal("City", order.Label);
+        Assert.Equal(Arrival.Any, order.Arrival);
+        Assert.False(order.ArrivalRequired);
+        Assert.Equal(2, order.Goals.Count);
+        Assert.Equal(355, order.Goals.Single(g => g.Arrive == TrackDirection.Forward).Position.Offset);
+        Assert.Equal(245, order.Goals.Single(g => g.Arrive == TrackDirection.Backward).Position.Offset);
+    }
+
+    private static FakeWorld ThroughPlatform()
+    {
+        var b = new TrackGraphBuilder();
+        var west = b.AddTrack(400, new MapPoint(-400, 0), new MapPoint(0, 0));
+        var platform = b.AddTrack(600, new MapPoint(0, 0), new MapPoint(600, 0));
+        var east = b.AddTrack(400, new MapPoint(600, 0), new MapPoint(1000, 0));
+        b.Join(west, TrackEnd.End, platform, TrackEnd.Start);
+        b.Join(platform, TrackEnd.End, east, TrackEnd.Start);
+        return new FakeWorld(b.Build());
+    }
+
+    [Theory]
+    [InlineData(0, TrackDirection.Forward, ConsistEnd.A, 270)]
+    [InlineData(2, TrackDirection.Backward, ConsistEnd.A, 130)]
+    [InlineData(0, TrackDirection.Forward, ConsistEnd.B, 240)]
+    [InlineData(2, TrackDirection.Backward, ConsistEnd.B, 160)]
+    public void ShortRuralPlatformStopsTheCoachesWithinTheMarkedSegment(int start, TrackDirection direction, ConsistEnd loco, double goal)
+    {
+        var world = ThroughPlatform();
+        var train = new NetworkTrain(world, new TrackPosition(start, 200), direction, 110);
+        var engineer = new Engineer();
+        var order = OrderGoals.PlatformStop(world.Graph, 1, 150, 250, train.Length, 80, "Rural");
+        engineer.GoTo(order);
+        Drive.Run(engineer, train, world, until: () => engineer.Queue.Count == 0, state: s =>
+        {
+            s.LocoEnd = loco;
+            return s;
+        });
+        Assert.Equal(OrderOutcome.Done, order.Outcome);
+        Assert.Equal(new TrackPosition(1, goal), order.Position);
+        Assert.Equal(1, train.EndA.Track);
+        Assert.Equal(1, train.EndB.Track);
+        // Only the locomotive can extend past the platform.
+        Assert.InRange(train.EndA.Offset - (loco == ConsistEnd.A ? (int)direction * 30 : 0), 150, 250);
+        Assert.InRange(train.EndB.Offset + (loco == ConsistEnd.B ? (int)direction * 30 : 0), 150, 250);
+    }
+
+    [Fact]
+    public void AtTheBufferTheCoachesCanLeadButMustHaveRoomToStop()
+    {
+        var (world, _) = Wye();
+        var order = OrderGoals.PlatformStop(world.Graph, 2, 516, 600, 110, 80, "Terminus");
+        var goal = Assert.Single(order.Goals);
+        Assert.Equal(Arrival.CarsFirst, goal.RequiredArrival);
+        Assert.Equal(TrackDirection.Forward, goal.Arrive);
+        Assert.Equal(600 - OrderGoals.BufferMargin, goal.Position.Offset);
+        Assert.Null(OrderGoals.PlatformStop(world.Graph, 2, 517, 600, 110, 80, "Terminus"));
+    }
+
+    [Theory]
+    [InlineData(-1, 0, 100, 110, 80)]
+    [InlineData(1, -1, 100, 110, 80)]
+    [InlineData(1, 300, 200, 110, 80)]
+    [InlineData(1, 0, 601, 110, 80)]
+    [InlineData(1, 0, 100, 80, 90)]
+    [InlineData(1, 0, 100, 80, 0)]
+    [InlineData(1, 0, double.NaN, 80, 60)]
+    public void InvalidPlatformDataGivesNoOrder(int track, double lower, double upper, double train, double coaches)
+    {
+        Assert.Null(OrderGoals.PlatformStop(ThroughPlatform().Graph, track, lower, upper, train, coaches, "Platform"));
     }
 
     [Fact]

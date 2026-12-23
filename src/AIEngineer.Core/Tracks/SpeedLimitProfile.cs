@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
 
+#if COMMS_TABLET
+namespace CommsTablet.Core.Tracks
+#else
 namespace AIEngineer.Core.Tracks
+#endif
 {
     /// <summary>
     /// A track's speed limits, piecewise constant: limit i holds from

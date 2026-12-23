@@ -30,7 +30,7 @@ namespace AIEngineer.Game
     /// from a frozen copy of the world while the train stands, and its
     /// orders queued on a later tick (<see cref="PlanStep"/>).
     /// </summary>
-    internal sealed class JobRun
+    internal sealed partial class JobRun : IAssignment
     {
         private enum Phase
         {
@@ -45,6 +45,9 @@ namespace AIEngineer.Game
 
             /// <summary>Between steps: for the warehouse machine, or the game to count a step done.</summary>
             Waiting,
+
+            /// <summary>Finished this run, waiting for fresh car positions to hand over its queue.</summary>
+            NextRun,
         }
 
         /// <summary>How many moves a run makes at most before it gives up.</summary>
@@ -113,23 +116,25 @@ namespace AIEngineer.Game
             }
         }
 
-        internal static IEnumerable<Car> UnfinishedCars(List<Task> tasks)
+        internal static IEnumerable<Car> UnfinishedCars(List<Task> tasks) => CarsOf(tasks, false);
+
+        internal static IEnumerable<Car> CarsOf(List<Task> tasks, bool done)
         {
             foreach (var task in tasks)
             {
-                if (task == null || task.state == TaskState.Done)
+                if (task == null || !done && task.state == TaskState.Done)
                     continue;
                 var data = task.GetTaskData();
                 if (data.cars != null)
                     foreach (var car in data.cars)
                         yield return car;
                 if (data.nestedTasks != null)
-                    foreach (var car in UnfinishedCars(data.nestedTasks))
+                    foreach (var car in CarsOf(data.nestedTasks, done))
                         yield return car;
             }
         }
 
-        internal void ReleaseCars()
+        public void ReleaseCars()
         {
             foreach (var car in keptCars)
                 Session.CarProtection.Release(car);
@@ -137,17 +142,39 @@ namespace AIEngineer.Game
         }
 
         private readonly Arrival facing;
+        private readonly PassengerService passenger;
+        internal bool FinishedAll { get; private set; }
         private List<JobView> jobs = new List<JobView>();
         private readonly Dictionary<TrainCar, int> destination = new Dictionary<TrainCar, int>();
         private readonly Dictionary<TrainCar, string> jobOf = new Dictionary<TrainCar, string>();
         private readonly Dictionary<int, string> trackNames = new Dictionary<int, string>();
-        private readonly HashSet<Waypoint> mine = new HashSet<Waypoint>();
-        // Orders already queued when the run was added behind them: it waits its turn.
-        private readonly HashSet<Waypoint> before = new HashSet<Waypoint>();
+        public AssignmentOrders Orders { get; } = new AssignmentOrders();
         private readonly List<OccupiedSpan> standing = new List<OccupiedSpan>();
         // Riders: cars that came along only because they stood in the way, by the network
         // track they're to be put back on.
         private readonly Dictionary<TrainCar, int> home = new Dictionary<TrainCar, int>();
+        // A planned pickup may list riders that have not joined yet, and a
+        // queued set-out removes them from home before the physical cut.
+        // A draft can only replan from scratch once no such cars are aboard.
+        private List<TrainCar> returningRiders;
+        private int returningTrack;
+
+        internal string RiderSaveProblem(IEnumerable<TrainCar> cars)
+        {
+            foreach (var car in cars)
+            {
+                if (!home.TryGetValue(car, out var track))
+                {
+                    if (returningRiders == null || !returningRiders.Contains(car))
+                        continue;
+                    track = returningTrack;
+                }
+                var where = track >= 0 ? Name(track) : "its original track";
+                return $"Return extra car {car.ID} to {where}, then reassign jobs.";
+            }
+            return null;
+        }
+
         private readonly HashSet<string> told = new HashSet<string>();
         // Cars whose move is their job's last: set out joined to the job's cars already there.
         private readonly HashSet<TrainCar> lastMove = new HashSet<TrainCar>();
@@ -158,20 +185,14 @@ namespace AIEngineer.Game
         private readonly Dictionary<Waypoint, (int Set, int End)> pullStarts = new Dictionary<Waypoint, (int Set, int End)>();
         private readonly HashSet<Waypoint> pullOrders = new HashSet<Waypoint>();
         private readonly Dictionary<(int Set, int End), double> unreachable = new Dictionary<(int Set, int End), double>();
-        private Waypoint stuckOn;
-        private float stuckSince;
+        private readonly OrderStall noRoute = new OrderStall(NoRouteSeconds);
         // A pull held by cars ahead that aren't its target, since when; and the pulls' targets
         // already planned again once for that (a second time, the end is barred).
-        private Waypoint heldOn;
-        private float heldSince;
+        private readonly OrderStall heldByCars = new OrderStall(HeldSeconds);
         private readonly HashSet<(int Set, int End)> heldBefore = new HashSet<(int Set, int End)>();
         // Orders a move clear of the switches was tried for, and those moves themselves.
         private readonly HashSet<Waypoint> clearTried = new HashSet<Waypoint>();
         private readonly HashSet<Waypoint> clearMoves = new HashSet<Waypoint>();
-        // The run's orders whose ending it hasn't looked at yet, in the order given.
-        private readonly List<Waypoint> issued = new List<Waypoint>();
-        // Orders the player queued behind the run's own while it worked: they wait for it.
-        public DeferredOrders Later { get; } = new DeferredOrders();
         private readonly Dictionary<string, int> couplingsFailed = new Dictionary<string, int>();
         // Jobs added to the queue while this run worked: the next run, begun when this one ends.
         private readonly List<Job> then = new List<Job>();
@@ -183,13 +204,20 @@ namespace AIEngineer.Game
         private int plans;
         private float waitingSince;
         private float nextLook;
+        public bool RequiresOperator { get; private set; }
 
-        private JobRun(World world, List<Job> handed, Arrival facing)
+        private JobRun(World world, List<Job> handed, Arrival facing, bool passengers)
         {
             this.world = world;
             this.handed = handed;
             this.facing = facing;
+            if (passengers)
+                passenger = new PassengerService();
         }
+
+        internal IEnumerable<Job> CurrentJobs => phase == Phase.NextRun ? Enumerable.Empty<Job>() : handed;
+        internal IEnumerable<Job> FollowingJobs => then;
+        internal Arrival Facing => facing;
 
         /// <summary>The jobs' IDs, for the window.</summary>
         public string Ids => string.Join(", ", handed.Select(j => j.ID));
@@ -203,11 +231,16 @@ namespace AIEngineer.Game
         /// up this one's). Returns how many were added; jobs already in hand
         /// or queued are left out.
         /// </summary>
-        public int Then(List<JobView> views)
+        private int Then(List<JobView> views, List<string> problems)
         {
             var n = 0;
             foreach (var v in views)
             {
+                if (!Active(v))
+                {
+                    problems.Add($"{v.Id}: no longer active");
+                    continue;
+                }
                 if (handed.Contains(v.Job) || then.Contains(v.Job))
                     continue;
                 then.Add(v.Job);
@@ -215,21 +248,39 @@ namespace AIEngineer.Game
                 n++;
             }
             if (n > 0)
-                Main.Log($"jobs: queued {string.Join(", ", views.Select(v => v.Id))} after {Ids}");
+                Main.Log($"jobs: queued {string.Join(", ", then.Skip(then.Count - n).Select(j => j.ID))} after {Ids}");
             return n;
         }
 
         /// <summary>Whether the run stands waiting for the player to work a warehouse machine: nothing for it to do meanwhile.</summary>
         public bool WaitingOnPlayer => phase == Phase.Waiting && pending == null;
 
+        // A player hold must not count toward the live no-route timeout.
+        public void ResetRouteWait()
+        {
+            noRoute.Reset();
+            heldByCars.Reset();
+        }
+
         /// <summary>Whether its next moves are being planned on another thread: the train stands until they are queued.</summary>
         public bool Planning => pending != null;
 
-        /// <summary>Whether the run put this order in the queue.</summary>
-        public bool Owns(Waypoint order) => mine.Contains(order);
 
         /// <summary>Whether the run is working this job.</summary>
         public bool Has(string jobId) => handed.Exists(j => j.ID == jobId);
+
+        internal bool Queued(string jobId) => then.Exists(j => j.ID == jobId);
+
+        internal static bool ReservedElsewhere(Session requester, string id)
+        {
+            foreach (var session in Host.Sessions)
+            {
+                var run = session.Jobs;
+                if (session != requester && run != null && (run.Has(id) || run.Queued(id)))
+                    return true;
+            }
+            return false;
+        }
 
         /// <summary>What the run is doing, for the window.</summary>
         public string Status { get; private set; } = "";
@@ -246,59 +297,68 @@ namespace AIEngineer.Game
         /// </summary>
         public static JobRun Start(Session session, World world, List<JobView> views, bool queue, Arrival facing, out List<string> problems)
         {
-            problems = new List<string>();
+            foreach (var view in views)
+            {
+                if (!ReservedElsewhere(session, view.Id))
+                    continue;
+                problems = new List<string> { $"{view.Id} already belongs to another crew." };
+                return null;
+            }
             world.ScanCars();
+            var admission = session.Admission(AssignmentKind.Jobs, queue);
+            if (admission == AssignmentAdmission.PositionsUnknown)
+            {
+                problems = new List<string> { "car positions are unavailable; try again when the scan recovers" };
+                return null;
+            }
+            if (admission == AssignmentAdmission.AppendJobs)
+            {
+                // Validate the cars when the current run ends. They may still be in transit now.
+                problems = new List<string>();
+                if (session.Jobs.Then(views, problems) > 0)
+                    return session.Jobs;
+                if (problems.Count == 0)
+                    problems.Add($"{session.Name} already has {string.Join(", ", views.Select(v => v.Id))}.");
+                return null;
+            }
+            if (admission == AssignmentAdmission.Conflict)
+            {
+                problems = new List<string> { $"can't queue jobs behind sorting {session.Sort.YardName}; use Do it now to stop sorting and work these jobs" };
+                return null;
+            }
+            return StartAfterScan(session, world, views, queue, facing, out problems);
+        }
+
+        private static JobRun StartAfterScan(Session session, World world, List<JobView> views, bool queue, Arrival facing, out List<string> problems)
+        {
+            problems = new List<string>();
             var usable = new List<Job>();
+            var passenger = false;
             foreach (var job in views)
             {
                 // A job whose cars stand at the warehouse machine is taken on: the run waits
                 // there for the player to work it, and carries the cars on after.
-                if (!job.CanAssign)
-                {
-                    problems.Add($"{job.Id}: {job.Blocked}");
-                    continue;
-                }
-                var why = Unworkable(session, job);
+                var why = Unworkable(session.Loco, job, usable.Count != 0, passenger);
                 if (why != null)
                 {
                     problems.Add($"{job.Id}: {why}");
                     continue;
                 }
+                passenger = job.Platform != null;
                 usable.Add(job.Job);
             }
             if (usable.Count == 0)
                 return null;
-            if (queue && session.Sort != null)
-            {
-                problems.Add($"can't queue jobs behind sorting {session.Sort.YardName}; use Do it now to stop sorting and work these jobs");
-                return null;
-            }
-            if (session.Sort != null)
-            {
-                session.Sort.Cancel(session, "it was handed jobs");
-                session.Sort = null;
-            }
-            session.LeaveHelper();
-            var run = new JobRun(world, usable, facing);
-            if (queue)
-            {
-                foreach (var w in session.Engineer.Queue)
-                    run.before.Add(w);
-            }
-            else
-            {
-                session.Engineer.ClearQueue();
-            }
-            session.Engineer.SetWaypoints();
-            session.Jobs = run;
+            var run = new JobRun(world, usable, facing, passenger);
+            var waiting = session.Assign(run, queue);
+            session.RecordEvent($"Accepted jobs {run.Ids}");
             foreach (var job in usable)
                 run.KeepJobCars(job);
-            Host.Wake(session);
             Main.Log($"jobs: {session.Name}: handed {run.Ids}" + (problems.Count > 0 ? "; left out: " + string.Join("; ", problems) : ""));
-            if (run.before.Count > 0)
+            if (waiting != null)
             {
                 run.phase = Phase.Starting;
-                run.Status = "Waiting its turn behind the orders queued";
+                run.Status = waiting;
             }
             else
             {
@@ -307,14 +367,31 @@ namespace AIEngineer.Game
             return run;
         }
 
-        /// <summary>Why a job's cars can't be worked: in a train with another loco, or derailed; null if they can.</summary>
-        private static string Unworkable(Session session, JobView job)
+        internal static bool Active(JobView view) => view.Job != null && view.Job.State == JobState.InProgress;
+
+        /// <summary>Why a selected job cannot be handed over, or null if it can.</summary>
+        internal static string Unworkable(TrainCar loco, JobView job, bool hasJobs = false, bool hasPassenger = false)
         {
-            var own = session.Loco.trainset;
+            if (!Active(job))
+                return "no longer active";
+            if (!job.CanAssign)
+                return job.Blocked;
+            if (hasJobs && (hasPassenger || job.Platform != null))
+                return "assign passenger trains separately";
+            return loco == null ? "select a locomotive" : CarProblem(loco, job);
+        }
+
+        // Already-delivered cars still identify a cut in a live assignment, even
+        // if the job no longer accepts a new handoff.
+        private static string CarProblem(TrainCar loco, JobView job)
+        {
+            var own = loco.trainset;
             foreach (var leg in job.Legs)
             {
                 foreach (var car in leg.Cars)
                 {
+                    if (car == null)
+                        return "a car of it isn't on the map";
                     if (car.trainset != own && car.trainset != null && car.trainset.locoIndices.Count > 0)
                         return $"its cars are in a train with a loco ({car.trainset.cars[car.trainset.locoIndices[0]].ID})";
                     if (car.derailed)
@@ -331,6 +408,11 @@ namespace AIEngineer.Game
         /// </summary>
         private void Begin(Session session)
         {
+            if (passenger != null)
+            {
+                PassengerStep(session);
+                return;
+            }
             ReadTargets(session);
             if (destination.Count == 0)
             {
@@ -359,6 +441,11 @@ namespace AIEngineer.Game
                     Main.Log($"jobs: {session.Name}: uncoupled the {n} car{(n == 1 ? "" : "s")} on the loco's other side first, where they stand");
                     session.Engineer.Note = $"uncoupled the {n} car{(n == 1 ? "" : "s")} on its other side first";
                     world.ScanCars();
+                    if (world.Occupancy.ScanIncomplete)
+                    {
+                        phase = Phase.Starting;
+                        return;
+                    }
                 }
                 else
                 {
@@ -396,53 +483,54 @@ namespace AIEngineer.Game
         public void Tick(Session session)
         {
             var engineer = session.Engineer;
-            if (engineer.Mode != EngineerMode.Waypoints)
+            if (!session.CanTick(this))
+                return;
+            if (phase == Phase.NextRun)
             {
-                Cancel(session, "the engineer was given another mode");
-                session.Jobs = null;
+                StartNext(session);
                 return;
             }
-            if (session.Jobs != this)
-                return;
             // A suspension sweep that selected a cut before handover can still
             // remove it. A restored cut has a different trainset ID, so never
             // keep driving a pickup against the old plan without telling the player.
             if (Time.unscaledTime >= nextCarCheck)
             {
                 nextCarCheck = Time.unscaledTime + 1f;
+                if (passenger != null && handed[0].State != JobState.InProgress)
+                {
+                    Orders.RemoveMine(engineer);
+                    End(session, null);
+                    return;
+                }
                 foreach (var car in destination.Keys)
                 {
                     if (car != null)
-                        continue;
-                    Cancel(session, "a job car disappeared from the map. Once the cars are back, assign the jobs again");
-                    session.Jobs = null;
+                    {
+                        if (passenger == null || !passenger.Attached || car.trainset == session.Loco.trainset)
+                            continue;
+                        session.CancelAssignment("a passenger coach came uncoupled");
+                        return;
+                    }
+                    session.CancelAssignment("a job car disappeared from the map. Once the cars are back, assign the jobs again");
                     return;
                 }
             }
             if (!ReadOutcomes(session))
                 return;
-            if (engineer.Queue.Count > 0)
+            switch (Orders.Turn(engineer))
             {
-                var head = engineer.Queue[0];
-                if (before.Contains(head))
+                case AssignmentTurn.Wait:
                     return;
-                if (mine.Contains(head))
-                {
+                case AssignmentTurn.Monitor:
+                    var head = engineer.Queue[0];
                     WatchForNoRoute(session, head);
                     return;
-                }
-                if (!Later.AtHead(engineer))
-                {
-                    // Put ahead of the run, or in place of its orders: the player wants this first.
-                    Cancel(session, "other orders came first");
-                    session.Jobs = null;
+                case AssignmentTurn.Interrupted:
+                    session.CancelAssignment("other orders came first");
                     return;
-                }
-                // An order that was queued behind the run has come to the head only because the
-                // run is between moves: its next goes in ahead of it (Queue).
             }
-            stuckOn = null;
-            heldOn = null;
+            noRoute.Reset();
+            heldByCars.Reset();
             if (pending != null)
             {
                 // Asked for on an earlier tick: its orders are queued once it is worked out.
@@ -459,22 +547,120 @@ namespace AIEngineer.Game
                     PlanStep(session);
                     return;
                 case Phase.Waiting:
-                    Wait(session);
+                    if (passenger != null)
+                        PassengerStep(session);
+                    else
+                        Wait(session);
                     return;
             }
-            if (++steps > MoveLimit)
+            NextSetOut(session);
+        }
+
+        // A passenger service owns its train for the entire sequence. In particular,
+        // never send a stop through the freight planner, which would cut the coaches
+        // off and might shove other cars out of the way to make room.
+        private void PassengerStep(Session session)
+        {
+            var now = Time.unscaledTime;
+            if (now < nextLook)
+                return;
+            var job = handed[0];
+            if (job.State != JobState.InProgress || job.tasks.TrueForAll(t => t.state == TaskState.Done))
             {
-                End(session, $"it gave up after {MoveLimit} moves");
+                End(session, null);
                 return;
             }
-            NextSetOut(session);
+            var view = ReadJobs().FirstOrDefault();
+            var stop = view?.Platform;
+            var problem = view?.Blocked ?? (stop == null ? "can't read the next passenger stop" : CarProblem(session.Loco, view));
+            if (problem != null)
+            {
+                End(session, problem);
+                return;
+            }
+            phase = Phase.Waiting;
+            var leg = stop.Leg;
+            var coaches = leg.Cars;
+            var set = coaches[0].trainset;
+            var own = session.Loco.trainset;
+            if (own == null || own.cars.Exists(c => !Session.IsPower(c) && !coaches.Contains(c)))
+            {
+                End(session, "use a light engine or one already coupled to just these coaches");
+                return;
+            }
+            destination.Clear();
+            foreach (var car in coaches)
+                destination.Add(car, leg.ToTrack);
+
+            var action = passenger.Next(stop.Task, set == own, leg.There, now);
+            if (action == PassengerService.Action.LostCoaches)
+            {
+                End(session, "couldn't keep the passenger coaches coupled");
+                return;
+            }
+            if (action == PassengerService.Action.PickUp)
+            {
+                if (set.cars.Count != coaches.Count
+                    || !world.TryPlace(set.GetEndmost(true), out var a, out var outA)
+                    || !world.TryPlace(set.GetEndmost(false), out var b, out var outB))
+                {
+                    End(session, "couldn't pick up the passenger coaches as one cut");
+                    return;
+                }
+                var ends = new[] { new CutEnd(a, outA), new CutEnd(b, outB) };
+                var pickup = OrderGoals.PickUp(world.Graph, ends, set.id, null, null, world.SelectedBranchFunc,
+                    facing, $"{job.ID} coaches");
+                Queue(session.Engineer, pickup);
+                Status = $"Fetching coaches for {job.ID}";
+                return;
+            }
+
+            if (action == PassengerService.Action.Wait)
+            {
+                Status = $"{stop.Activity} at {leg.ToName} for {job.ID}";
+                nextLook = now + 2;
+                return;
+            }
+            if (action == PassengerService.Action.Stalled || action == PassengerService.Action.Missed)
+            {
+                End(session, action == PassengerService.Action.Stalled
+                    ? $"passenger transfer stalled at {leg.ToName}"
+                    : $"the coaches didn't stop within the platform at {leg.ToName}");
+                return;
+            }
+
+            // The short-platform goals depend on the coaches forming one block
+            // at the opposite end from the engine, as Session.Read reckons it.
+            var far = FarToNear(session);
+            if (far.Count != coaches.Count || !far.TrueForAll(coaches.Contains))
+            {
+                End(session, "the coaches must be together at one end of the train");
+                return;
+            }
+            var order = OrderGoals.PlatformStop(world.Graph, leg.ToTrack, stop.Lower, stop.Upper,
+                Length(own.cars), Length(coaches), leg.ToName);
+            if (order == null)
+            {
+                End(session, $"no room for the coaches at {leg.ToName}");
+                return;
+            }
+            Queue(session.Engineer, order);
+            Status = $"Taking {job.ID} to {leg.ToName}";
         }
 
         /// <summary>The next set-out from the far end of the train; or, with none left, on to the next step.</summary>
         private void NextSetOut(Session session)
         {
-            var far = FarToNear(session);
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return;
+            if (++steps > MoveLimit)
+            {
+                End(session, $"it gave up after {MoveLimit} moves");
+                return;
+            }
+            returningRiders = null;
+            var far = FarToNear(session);
             if (far.Count == 0)
             {
                 StepDone(session);
@@ -505,6 +691,8 @@ namespace AIEngineer.Game
             var cars = $"{strangers.Count} car{(strangers.Count == 1 ? "" : "s")}";
             if (homeTrack >= 0)
             {
+                returningRiders = strangers;
+                returningTrack = homeTrack;
                 var name = Name(homeTrack);
                 var nearer = NearerThanHome(session, homeTrack, strangers, out var homeCost, out var asideCost);
                 if (nearer >= 0)
@@ -554,20 +742,8 @@ namespace AIEngineer.Game
         {
             var status = session.Engineer.Status ?? "";
             WatchHeld(session, head, status);
-            if (!status.StartsWith("No route", StringComparison.Ordinal) && !status.StartsWith("The waypoint is under", StringComparison.Ordinal))
-            {
-                stuckOn = null;
+            if (!noRoute.Expired(head, session.Engineer.RouteUnavailable, Time.unscaledTime))
                 return;
-            }
-            if (!ReferenceEquals(stuckOn, head))
-            {
-                stuckOn = head;
-                stuckSince = Time.unscaledTime;
-                return;
-            }
-            if (Time.unscaledTime - stuckSince < NoRouteSeconds)
-                return;
-            stuckOn = null;
             var engineer = session.Engineer;
             var why = WhyNoRoute(session, head);
             Main.Log($"jobs: {session.Name}: no route to {head.Label}: {why}");
@@ -591,12 +767,13 @@ namespace AIEngineer.Game
                 engineer.Note = $"no route to {head.Label}; setting out what it has, then planning again";
                 return;
             }
-            End(session, status.EndsWith("cars first", StringComparison.Ordinal)
+            End(session, engineer.Reason == EngineerReason.WrongArrival
+                && (head.Arrival == Arrival.CarsFirst || head.Arrival == Arrival.CarsFirstIntoDeadEnd)
                 ? $"no way brings its cars onto {head.Label} cars first, and loco first they would shut it in; it keeps them"
-                : status.Contains("foul")
+                : engineer.Reason == EngineerReason.RouteFouled
                     ? $"no route to {head.Label}: cars standing too near a switch foul the way (move them clear, about 35 m from the points)"
                     : $"no route to {head.Label}");
-            RemoveMine(engineer);
+            Orders.RemoveMine(engineer);
         }
 
         /// <summary>
@@ -612,28 +789,12 @@ namespace AIEngineer.Game
         {
             if (!pullOrders.Contains(head))
             {
-                heldOn = null;
+                heldByCars.Reset();
                 return;
             }
             // Between its tries the engineer replans, and says nothing for a moment: still held.
-            var held = status.StartsWith("Waiting: cars ahead", StringComparison.Ordinal);
-            if (!held && status.Length > 0)
-            {
-                heldOn = null;
+            if (!heldByCars.Expired(head, session.Engineer.Reason == EngineerReason.CarsAhead, Time.unscaledTime, unsure: status.Length == 0))
                 return;
-            }
-            if (!ReferenceEquals(heldOn, head))
-            {
-                if (held)
-                {
-                    heldOn = head;
-                    heldSince = Time.unscaledTime;
-                }
-                return;
-            }
-            if (Time.unscaledTime - heldSince < HeldSeconds)
-                return;
-            heldOn = null;
             var engineer = session.Engineer;
             var again = false;
             if (pullStarts.TryGetValue(head, out var target) && !heldBefore.Add(target))
@@ -679,9 +840,8 @@ namespace AIEngineer.Game
                 goals.Add(new WaypointGoal(goal, dir));
             }
             var step = new Waypoint(goals) { Label = "clear of the switches", Arrival = Arrival.Any };
-            mine.Add(step);
             clearMoves.Add(step);
-            session.Engineer.PutFirst(step);
+            Orders.PutFirst(session.Engineer, step);
             Main.Log($"jobs: {session.Name}: running clear of the switches first, then planning again");
             return true;
         }
@@ -692,12 +852,17 @@ namespace AIEngineer.Game
         private void ReadTargets(Session session)
         {
             jobs = ReadJobs();
+            CollectTargets(session.Loco);
+        }
+
+        private void CollectTargets(TrainCar loco)
+        {
             destination.Clear();
             jobOf.Clear();
             lastMove.Clear();
             foreach (var job in jobs)
             {
-                if (job.Job.State != DV.ThingTypes.JobState.InProgress || Unworkable(session, job) != null)
+                if (job.Platform != null || job.Job.State != DV.ThingTypes.JobState.InProgress || CarProblem(loco, job) != null)
                     continue;
                 foreach (var leg in job.Legs)
                 {
@@ -720,6 +885,23 @@ namespace AIEngineer.Game
                     }
                 }
             }
+        }
+
+        // A pickup can vacate another delivery track in this same step. Do not
+        // count those cuts twice. SetOut checks the actual positions again.
+        private string DeliveryProblem(int owner, int track, double length)
+        {
+            world.Occupancy.Standing(track, owner, standing);
+            if (standing.Count != 0)
+            {
+                var pickups = new HashSet<int>();
+                foreach (var car in destination.Keys)
+                    if (car.trainset != null)
+                        pickups.Add(car.trainset.id);
+                standing.RemoveAll(span => pickups.Contains(span.Owner));
+            }
+            return OrderGoals.CanSetOut(world.Graph, track, length, standing, Movable)
+                ? null : $"{Name(track)} has no room for {length:F0} m of cars. Make room before pickup.";
         }
 
         private List<JobView> ReadJobs()
@@ -764,13 +946,18 @@ namespace AIEngineer.Game
         /// </summary>
         private void PlanStep(Session session)
         {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+            {
+                phase = Phase.Clearing;
+                return;
+            }
             if (++plans > PlanLimit)
             {
                 End(session, $"it planned {PlanLimit} steps and still had work");
                 return;
             }
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            world.ScanCars();
             ReadTargets(session);
             var far = FarToNear(session);
             if (destination.Count == 0)
@@ -778,8 +965,18 @@ namespace AIEngineer.Game
                 StepDone(session);
                 return;
             }
+            foreach (var group in destination.GroupBy(pair => pair.Value))
+            {
+                var problem = DeliveryProblem(session.Loco.trainset.id, group.Key,
+                    group.Sum(pair => (double)pair.Key.InterCouplerDistance));
+                if (problem != null)
+                {
+                    End(session, problem);
+                    return;
+                }
+            }
             var problems = new List<string>();
-            var book = new CutBook(this, session);
+            var book = new CutBook(this, session.Loco);
             foreach (var car in destination.Keys.ToList())
             {
                 var set = car.trainset;
@@ -954,9 +1151,10 @@ namespace AIEngineer.Game
             if (Time.unscaledTime < nextLook)
                 return;
             nextLook = Time.unscaledTime + 2;
+            RequiresOperator = false;
             jobs = ReadJobs();
             var live = jobs.Where(j => j.Job.State == DV.ThingTypes.JobState.InProgress).ToList();
-            if (live.Exists(j => j.Blocked == null && j.Legs.Exists(l => !l.There) && Unworkable(session, j) == null))
+            if (live.Exists(j => j.Blocked == null && j.Legs.Exists(l => !l.There) && CarProblem(session.Loco, j) == null))
             {
                 PlanStep(session);
                 return;
@@ -993,6 +1191,7 @@ namespace AIEngineer.Game
                     Status = progress;
                     return;
                 }
+                RequiresOperator = true;
                 Status = "Waiting for the warehouse machine: " + string.Join("; ", machine.Select(j => $"{j.Id} on {j.Warehouse}"));
                 foreach (var j in machine)
                 {
@@ -1347,9 +1546,7 @@ namespace AIEngineer.Game
         /// <summary>Queues an order of the run: after its others, ahead of any the player queued behind the run.</summary>
         private void Queue(Engineer engineer, Waypoint waypoint)
         {
-            mine.Add(waypoint);
-            issued.Add(waypoint);
-            Later.InsertBefore(engineer, waypoint);
+            Orders.Queue(engineer, waypoint);
         }
 
         /// <summary>
@@ -1362,15 +1559,8 @@ namespace AIEngineer.Game
         private bool ReadOutcomes(Session session)
         {
             var engineer = session.Engineer;
-            while (issued.Count > 0)
+            while (Orders.TakeOutcome(engineer, out var order))
             {
-                var order = issued[0];
-                var queued = false;
-                for (var i = 0; i < engineer.Queue.Count && !queued; i++)
-                    queued = ReferenceEquals(engineer.Queue[i], order);
-                if (queued)
-                    return true;
-                issued.RemoveAt(0);
                 if (order.Outcome == OrderOutcome.NoCars || order.Outcome == OrderOutcome.NotCoupled)
                 {
                     var label = order.Label ?? "a cut";
@@ -1380,7 +1570,7 @@ namespace AIEngineer.Game
                     {
                         if (pullOrders.Contains(engineer.Queue[i]))
                         {
-                            issued.Remove(engineer.Queue[i]);
+                            Orders.ForgetOutcome(engineer.Queue[i]);
                             engineer.RemoveAt(i);
                         }
                     }
@@ -1389,27 +1579,18 @@ namespace AIEngineer.Game
                     if (times >= 2)
                     {
                         End(session, $"it {what} {label}, twice");
-                        RemoveMine(engineer);
+                        Orders.RemoveMine(engineer);
                         return false;
                     }
                 }
                 else if (order.Outcome == OrderOutcome.NothingCut)
                 {
                     End(session, $"none of the cars for {order.Label ?? "a set-out"} were at the train's far end to cut off");
-                    RemoveMine(engineer);
+                    Orders.RemoveMine(engineer);
                     return false;
                 }
             }
             return true;
-        }
-
-        private void RemoveMine(Engineer engineer)
-        {
-            for (var i = engineer.Queue.Count - 1; i >= 0; i--)
-            {
-                if (mine.Contains(engineer.Queue[i]))
-                    engineer.RemoveAt(i);
-            }
         }
 
         /// <summary>Whether a track ends in a buffer stop at one end.</summary>
@@ -1418,18 +1599,23 @@ namespace AIEngineer.Game
 
         private static double Length(List<TrainCar> cars) => cars.Sum(c => (double)c.InterCouplerDistance);
 
+        // A different idle crew must not undo a cancellation or pick up a failed
+        // run's remaining work. Explicit handoffs bypass the depot claim list.
+        private void KeepManual() =>
+            world.DepotClaims.KeepManual(handed.Select(j => j.ID), then.Select(j => j.ID));
+
         public void Cancel(Session session, string why)
         {
+            KeepManual();
+            if (session.Depot != null)
+            {
+                session.EndDepot();
+                why += ". Depot duty ended with the interrupted run";
+            }
             // A plan still being worked out is dropped: its thread finishes and nothing reads it.
             pending = null;
-            // Its orders still queued go too: left there, a pickup would go on without the run.
-            var queue = session.Engineer.Queue;
-            for (var i = queue.Count - 1; i >= 0; i--)
-            {
-                if (mine.Contains(queue[i]))
-                    session.Engineer.RemoveAt(i);
-            }
             var dropped = ThenIds;
+            session.RecordEvent($"Stopped jobs {Ids}: {why}");
             then.Clear();
             Main.Notify($"AI engineer: {session.Name} stopped working {Ids}{(dropped != null ? $" (and {dropped} after them)" : "")}: {why}.");
             Main.Log($"jobs: {session.Name}: stopped working {Ids}{(dropped != null ? $", {dropped} queued after" : "")}: {why}");
@@ -1438,7 +1624,6 @@ namespace AIEngineer.Game
         private void End(Session session, string why)
         {
             Finish(session, why);
-            session.Jobs = null;
             StartNext(session);
         }
 
@@ -1446,7 +1631,19 @@ namespace AIEngineer.Game
         private void StartNext(Session session)
         {
             if (then.Count == 0 || session.Engineer.Mode != EngineerMode.Waypoints)
+            {
+                session.CompleteAssignment(this);
                 return;
+            }
+            world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+            {
+                // Finish has already reported the old run. Retry just the handoff.
+                phase = Phase.NextRun;
+                Status = "Waiting for car positions to start the queued jobs";
+                return;
+            }
+            session.CompleteAssignment(this);
             var views = new List<JobView>();
             foreach (var job in then)
             {
@@ -1461,11 +1658,11 @@ namespace AIEngineer.Game
                     Main.Warn($"jobs: couldn't read queued job {job.ID}: {e.GetType().Name}: {e.Message}");
                 }
             }
-            then.Clear();
             if (views.Count == 0)
                 return;
             var ids = string.Join(", ", views.Select(v => v.Id));
-            var next = Start(session, world, views, true, facing, out var problems);
+            var next = StartAfterScan(session, world, views, true, facing, out var problems);
+            then.Clear();
             if (problems.Count > 0)
                 Main.Notify($"AI engineer: {session.Name}: left out: {string.Join("; ", problems)}.");
             if (next == null)
@@ -1475,7 +1672,9 @@ namespace AIEngineer.Game
         /// <summary>Says how each job stands at the end: ready to turn in, or what is left, and why it stopped if it had to.</summary>
         private void Finish(Session session, string why)
         {
+            KeepManual();
             pending = null;
+            var finished = why == null;
             var parts = new List<string>();
             foreach (var job in handed)
             {
@@ -1486,22 +1685,34 @@ namespace AIEngineer.Game
                 }
                 catch (Exception)
                 {
+                    finished = false;
                     parts.Add($"{job.ID} unreadable");
                     continue;
                 }
+                var done = job.tasks != null && job.tasks.Count > 0 && job.tasks.TrueForAll(t => t.state == TaskState.Done);
+                finished &= job.State == JobState.Completed || (job.State == JobState.InProgress && done);
                 if (job.State != DV.ThingTypes.JobState.InProgress)
                     parts.Add($"{job.ID} {job.State.ToString().ToLowerInvariant()}");
-                else if (job.tasks.TrueForAll(t => t.state == TaskState.Done))
+                else if (done)
                     parts.Add($"{job.ID} done: turn in its booklet");
                 else if (now.Warehouse != null)
                     parts.Add($"{job.ID} waiting for the warehouse machine on {now.Warehouse}");
-                else if (now.Legs.Count == 0 || now.Legs.TrueForAll(l => l.There))
+                else if (now.Platform != null || now.Legs.Count == 0)
+                    parts.Add($"{job.ID} not done ({now.Blocked ?? now.Summary})");
+                else if (now.Legs.TrueForAll(l => l.There))
                     parts.Add($"{job.ID} delivered, but not counted done ({now.Blocked})");
                 else
                     parts.Add($"{job.ID} not done ({now.Summary})");
             }
+            FinishedAll = finished && then.Count == 0;
             var text = $"{session.Name} has worked {Ids}: {string.Join("; ", parts)}" + (why != null ? $"; it stopped: {why}" : "");
+            if (!finished && session.Depot != null)
+            {
+                session.EndDepot();
+                text += ". Depot duty ended because the run did not finish. Check the booklets before restarting duty";
+            }
             Main.Notify($"AI engineer: {text}.");
+            session.RecordEvent(text);
             Main.Log($"jobs: {text} ({setOuts} set-outs, {plans} steps planned)");
             Status = "Done";
         }
@@ -1528,10 +1739,10 @@ namespace AIEngineer.Game
             public readonly List<JobCut> Cuts = new List<JobCut>();
             public readonly List<Trainset> Sets = new List<Trainset>();
 
-            public CutBook(JobRun run, Session session)
+            public CutBook(JobRun run, TrainCar loco)
             {
                 this.run = run;
-                own = session.Loco.trainset != null ? session.Loco.trainset.id : int.MinValue;
+                own = loco.trainset != null ? loco.trainset.id : int.MinValue;
             }
 
             /// <summary>The cut's index, added if new; -1 when it isn't on the network.</summary>
@@ -1658,14 +1869,16 @@ namespace AIEngineer.Game
         }
 
         /// <summary>The train's cars from its far end in to the loco (the far end as Session.Cut reckons it).</summary>
-        private static List<TrainCar> FarToNear(Session session)
+        private static List<TrainCar> FarToNear(Session session) => FarToNear(session.Loco);
+
+        private static List<TrainCar> FarToNear(TrainCar loco)
         {
-            var set = session.Loco.trainset;
+            var set = loco.trainset;
             var list = new List<TrainCar>();
             if (set == null)
                 return list;
             var cars = set.cars;
-            var locoIndex = cars.IndexOf(session.Loco);
+            var locoIndex = cars.IndexOf(loco);
             var fromA = locoIndex >= cars.Count - 1 - locoIndex;
             if (fromA)
             {

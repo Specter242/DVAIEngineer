@@ -188,7 +188,7 @@ namespace AIEngineer.UI.Tablet
         public static void Picture(Rect r, Texture texture) => TabletSurface.Current?.Picture(r, texture);
 
         /// <summary>A plate: true when it was pressed. A disabled plate is drawn faint and takes no press.</summary>
-        public static bool Button(Rect r, string text, Look look, bool enabled = true) => TabletSurface.Current != null && TabletSurface.Current.Button(r, text, look, enabled);
+        public static bool Button(Rect r, string text, Look look, bool enabled = true) => TabletSurface.Current != null && TabletSurface.Current.Button(r, TabletLanguage.Text(text), look, enabled);
 
         /// <summary>After a press that changes what the page shows: the pass starts again on what it is now.</summary>
         public static void Changed() => throw new TabletSurface.Redraw();

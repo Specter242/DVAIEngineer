@@ -190,7 +190,7 @@ namespace AIEngineer.Game
         /// The yard a track is listed under: its station's, or for Interchange Yards
         /// tracks (type X at WI / NEI), its interchange code.
         /// </summary>
-        private static string YardKey(TrackID id, out bool added)
+        internal static string YardKey(TrackID id, out bool added)
         {
             added = false;
             // FullID is yard-subyard-number-type.
@@ -479,12 +479,15 @@ namespace AIEngineer.Game
         /// asks (by default back first: the loco then faces away from the cars, to pull them forward).
         /// </summary>
         public static Waypoint PickUp(Session session, World world, Cut cut, bool queue,
-            CutSide side = CutSide.Auto, Arrival facing = Arrival.BackFirst)
+            CutSide side = CutSide.Auto, Arrival facing = Arrival.BackFirst, int? keepCars = null)
         {
             var end = EndOf(world, cut, side, TrainLength(session), out var why);
             // The end asked for, or the other when it can't be reached (said so); else whichever is reached first.
             var waypoint = OrderGoals.PickUp(world.Graph, cut.Ends, cut.Set.id, end, cut.EndNames, world.SelectedBranchFunc,
                 facing, end.HasValue ? $"{cut.Short}, {cut.EndNames[end.Value]} end" : cut.Short);
+            waypoint.KeepCars = keepCars;
+            if (keepCars.HasValue)
+                waypoint.Label += $", keep {keepCars.Value}";
             if (why != null)
                 Main.Log($"dispatch: {session.Name}: {why}");
             Give(session, waypoint, queue);

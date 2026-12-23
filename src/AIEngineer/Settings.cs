@@ -35,9 +35,17 @@ namespace AIEngineer
             Tooltip = "How far short of standing cars the engineer stops when it isn't coupling to\nthem. An engineer put on after a change takes it.")]
         public float CarGap = 8;
 
+        [Draw("Conductor re-lines changed switches",
+            Tooltip = "Keep the planned route when traffic changes a switch. This also overrides your\nmanual throws once nearby traffic clears. Applies to new crews.")]
+        public bool RelineConductorSwitches;
+
         [Draw("Start a shut-down loco when given orders",
             Tooltip = "Off: the engineer waits for you to start the loco yourself.")]
         public bool AutoStart = true;
+
+        [Draw("Shut down a light engine after its last order",
+            Tooltip = "After the last order succeeds, set the hand brake and shut down the engine.\nSteam, coupled engines and engines under player control stay running.")]
+        public bool AutoShutdown;
 
         [Draw("Work warehouse machines for assigned jobs",
             Tooltip = "Load or unload stopped cars one at a time for jobs you handed to an engineer.\nOff leaves the machine to you.")]

@@ -90,13 +90,19 @@ namespace AIEngineer
         }
 
         /// <summary>The region and all under it are destroyed by the Comms Tablet right after.</summary>
-        public static void Close(int view) => views.Remove(view);
+        public static void Close(int view)
+        {
+            TabletService.Close();
+            views.Remove(view);
+        }
 
         public static void Shown(int view, bool shown)
         {
             if (!views.TryGetValue(view, out var v))
                 return;
             v.Shown = shown;
+            if (!shown)
+                TabletService.Close();
             // Shown, it is drawn at once; the next refresh after that.
             v.RefreshAt = Time.unscaledTime + RefreshSeconds;
         }

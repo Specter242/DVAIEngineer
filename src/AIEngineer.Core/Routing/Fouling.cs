@@ -25,28 +25,39 @@ namespace AIEngineer.Core.Routing
         /// move is waited for).
         /// </summary>
         public static bool OtherBranchesFouled(TrackGraph graph, OccupancyIndex occupancy, int junction, int branch, int ignoreOwner,
-            double reach = Reach, bool standingOnly = false)
+            double reach = Reach, bool standingOnly = false) =>
+            OtherBranchesFouled(graph, occupancy, junction, branch, ignoreOwner, out _, reach, standingOnly);
+
+        internal static bool OtherBranchesFouled(TrackGraph graph, OccupancyIndex occupancy, int junction, int branch,
+            int ignoreOwner, out int blocker, double reach = Reach, bool standingOnly = false)
         {
+            blocker = -1;
             var info = graph.Junction(junction);
             for (var b = 0; b < info.Branches.Length; b++)
             {
                 if (b == branch)
                     continue;
                 var (track, end) = info.Branches[b];
-                if (Occupied(graph, occupancy, track, end, reach, ignoreOwner, standingOnly))
+                if (Occupied(graph, occupancy, track, end, reach, ignoreOwner, standingOnly, out blocker))
                     return true;
             }
             return false;
         }
 
-        private static bool OccupiedOnEnd(TrackGraph graph, OccupancyIndex occupancy, int track, TrackEnd from, double reach, int ignoreOwner, bool standingOnly)
+        internal static bool TrafficNear(TrackGraph graph, OccupancyIndex occupancy, int junction, int owner)
         {
+            var info = graph.Junction(junction);
+            return Occupied(graph, occupancy, info.StemTrack, info.StemEnd, Interlocking.ApproachDistance, owner, false, out _)
+                || OtherBranchesFouled(graph, occupancy, junction, -1, owner, Interlocking.ApproachDistance);
+        }
+
+        private static bool OccupiedOnEnd(TrackGraph graph, OccupancyIndex occupancy, int track, TrackEnd from, double reach, int ignoreOwner, bool standingOnly, out int blocker)
+        {
+            blocker = -1;
             var length = graph.Length(track);
             var span = Math.Min(length, reach);
             var lo = from == TrackEnd.Start ? 0 : length - span;
-            return standingOnly
-                ? occupancy.IsStanding(track, lo, lo + span, ignoreOwner)
-                : occupancy.IsOccupied(track, lo, lo + span, ignoreOwner);
+            return occupancy.TryOccupant(track, lo, lo + span, ignoreOwner, standingOnly, out blocker);
         }
 
         [ThreadStatic]
@@ -55,11 +66,12 @@ namespace AIEngineer.Core.Routing
         [ThreadStatic]
         private static Queue<(int Track, TrackEnd End, double Remaining)> frontier;
 
-        private static bool Occupied(TrackGraph graph, OccupancyIndex occupancy, int startTrack, TrackEnd startEnd, double reach, int ignoreOwner, bool standingOnly)
+        private static bool Occupied(TrackGraph graph, OccupancyIndex occupancy, int startTrack, TrackEnd startEnd, double reach, int ignoreOwner, bool standingOnly, out int blocker)
         {
+            blocker = -1;
             if (reach <= 0)
                 return false;
-            if (OccupiedOnEnd(graph, occupancy, startTrack, startEnd, reach, ignoreOwner, standingOnly))
+            if (OccupiedOnEnd(graph, occupancy, startTrack, startEnd, reach, ignoreOwner, standingOnly, out blocker))
                 return true;
             var firstRemaining = reach - graph.Length(startTrack);
             if (firstRemaining <= 0)
@@ -83,7 +95,7 @@ namespace AIEngineer.Core.Routing
                 var (track, entered, remaining) = queue.Dequeue();
                 if (best[track * 2 + (int)entered] > remaining)
                     continue;
-                if (OccupiedOnEnd(graph, occupancy, track, entered, remaining, ignoreOwner, standingOnly))
+                if (OccupiedOnEnd(graph, occupancy, track, entered, remaining, ignoreOwner, standingOnly, out blocker))
                 {
                     best.Clear();
                     queue.Clear();

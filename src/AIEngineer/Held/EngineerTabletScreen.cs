@@ -82,6 +82,7 @@ namespace AIEngineer.Held
 
         private void OnDisable()
         {
+            TabletService.Close();
             ReleaseTexture();
             ReleaseCanvas();
         }
@@ -388,6 +389,10 @@ namespace AIEngineer.Held
             DrawPass();
         }
 
+#if !PUBLIC_RELEASE
+        internal int DrawErrorsForTest { get; private set; }
+#endif
+
         private void DrawPass()
         {
             try
@@ -398,6 +403,9 @@ namespace AIEngineer.Held
             }
             catch (Exception e)
             {
+#if !PUBLIC_RELEASE
+                DrawErrorsForTest++;
+#endif
                 Complain("drawing its screen", e);
             }
         }
@@ -538,6 +546,14 @@ namespace AIEngineer.Held
             control = GetComponent<ControlImplBase>();
             if (control != null)
                 control.ValueChanged += Changed;
+        }
+
+        // Stock momentary buttons release on the next frame. Hiding a slot
+        // cancels that coroutine. Reset it before another plate reuses it.
+        private void OnDisable()
+        {
+            if (control != null && control.Value != 0)
+                control.SetValue(0);
         }
 
         private void Changed(ValueChangedEventArgs change)

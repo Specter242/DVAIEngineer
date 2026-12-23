@@ -20,7 +20,7 @@ namespace AIEngineer.Game
     /// decides, and carries out couplings and cuts. End A is the trainset's
     /// first car's outer coupler, end B its last car's.
     /// </summary>
-    internal sealed class Session
+    internal sealed partial class Session
     {
         private const float StartRetrySeconds = 22f;
         private const float ColdStartCrankSeconds = 18f;
@@ -37,9 +37,17 @@ namespace AIEngineer.Game
         private float crankingUntil = float.NegativeInfinity;
         private int startAttempts;
         private bool standing;
+        internal readonly FleetWatch Fleet = new FleetWatch();
         private bool fuseTold;
         private bool easedNoted;
         private bool prepared;
+
+        // Left standing on hold without its engine or air: on its hand brake until it can set off with air to stop by.
+        private bool parkedCold;
+
+        // 5 bar as the gauge reads it; the game counts from vacuum.
+        private bool LowOnAir => Loco.brakeSystem != null && Loco.brakeSystem.hasCompressor
+            && Loco.brakeSystem.mainReservoirPressure < 6f;
         private bool keeping;
         private readonly WhistleDirector whistleDirector = new WhistleDirector();
         private readonly WhistlePlayer whistlePlayer = new WhistlePlayer();
@@ -51,6 +59,10 @@ namespace AIEngineer.Game
 
         /// <summary>Total seconds the AI engineer commanded sand on across all sessions (for the self-test).</summary>
         internal static double SandSecondsForTest;
+
+        // Sample the commands on driving ticks. A brief take-up can fall
+        // entirely between the grade test's half-second physics samples.
+        internal bool TookUpPowerForTest;
 #endif
 
         public Session(TrainCar loco, World world, EngineerSettings settings)
@@ -195,6 +207,8 @@ namespace AIEngineer.Game
                 helperMuGroup[i]?.SimController?.controlsOverrider?.Handbrake?.Set(0f);
             Helper = helper;
             Engineer.SetHelper(helper.Status);
+            AssignmentSaves.Accepted(this);
+            RecordEvent($"Helping {lead.ID}");
             Host.Wake(this);
             Main.Notify($"AI engineer: {Name} is your helper on {lead.ID}'s train: two long to go, one short to stop, three short (standing) to back up; it answers two short.");
             Main.Log($"{Name}: helper to {lead.ID}, {(Vector3.Dot(Loco.transform.forward, lead.transform.forward) > 0 ? "facing the same way" : "facing the other way")}; {(helperMuGroup.Count > 1 ? $"MU group of {helperMuGroup.Count}; " : "")}whistle/horn heard from {helper.HeardFrom}");
@@ -246,12 +260,60 @@ namespace AIEngineer.Game
 
         /// <summary>
         /// Whether the engineer has nothing to do but hold the train:
-        /// standing with no orders, or waiting on the player at a warehouse
+        /// standing on hold, with no orders, waiting for release, or at a warehouse
         /// machine. It is then looked in on once a second, and the cars
         /// aren't scanned on its account.
         /// </summary>
-        public bool Idle => standing && Engineer.Mode == EngineerMode.Waypoints && (Engineer.Queue.Count == 0 || DeferredHead)
-            && (Jobs == null || Jobs.WaitingOnPlayer) && Sort == null;
+        public bool Idle => standing && (Paused || Engineer.Mode == EngineerMode.Waypoints && (WaitingForRelease
+            || (Engineer.Queue.Count == 0 || DeferredHead) && (Jobs == null || Jobs.WaitingOnPlayer) && Sort == null));
+
+        // These waits observe only an explicit release or another order's outcome.
+        // The head is removed on its own tick, before any following move can start; a job or
+        // yard run queued behind the wait has nothing to do until then either.
+        private bool WaitingForRelease => !DeferredHead
+            && (Engineer.Reason == EngineerReason.ScheduledWait || Engineer.Reason == EngineerReason.WaitImpossible)
+            && Engineer.Queue.Count != 0 && Engineer.Queue[0].WaitCondition?.CanSleep == true;
+
+        private TrainCar[] pausedCars;
+        public bool Paused => Engineer.Paused;
+        public bool CanPause => !Paused && Host.OwnsRoute(Engineer.Mode) && Loco != null && Loco.trainset != null
+            && (Engineer.Mode != EngineerMode.Waypoints || Engineer.Queue.Count > 0 || Jobs != null || Sort != null);
+
+        public string Pause()
+        {
+            if (!MultiplayerGate.MayDrive || !CanPause || !Engineer.Pause())
+                return "No active engineer to hold";
+            pausedCars = Loco.trainset.cars.ToArray();
+            RecordEvent("Hold requested");
+            Fleet.Observe(Time.time, Engineer.Reason, Engineer.Status, true, false, standing, false);
+            assignment?.ResetRouteWait();
+            Host.Wake(this);
+            return null;
+        }
+
+        public string Resume()
+        {
+            if (!MultiplayerGate.MayDrive || !Paused || Loco == null || Loco.trainset == null)
+                return "No held engineer to resume";
+            var cars = Loco.trainset.cars;
+            if (pausedCars == null || cars.Count != pausedCars.Length)
+                return "Train changed during the hold. Cancel orders and assign again";
+            for (var i = 0; i < cars.Count; i++)
+                if (cars[i] == null || cars[i] != pausedCars[i] || cars[i].derailed)
+                    return "Train changed during the hold. Cancel orders and assign again";
+            world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return "Car positions unavailable. Try again shortly";
+            var state = Read();
+            if (!state.OnTrack)
+                return "The train must be on the rails before resuming";
+            if (!Engineer.TryResume(state, world))
+                return "Wait for the train to stop before resuming";
+            RecordEvent("Resumed");
+            pausedCars = null;
+            Host.Wake(this);
+            return null;
+        }
 
         /// <summary>The player at this loco's controls: aboard its train (or in the helper's own cab while helping), or holding a remote paired to it.</summary>
         private bool PlayerAtControls()
@@ -273,31 +335,42 @@ namespace AIEngineer.Game
             return remote != null && remote.IsPaired;
         }
 
+        /// <summary>Whether the player is where a throttle of this train is: aboard a loco of it, or holding a remote paired to it.</summary>
+        private bool PlayerByLevers()
+        {
+            var car = PlayerManager.Car;
+            return (car != null && car.IsLoco && car.trainset != null && car.trainset == Loco.trainset)
+                || Loco.SimController?.remoteController?.IsPaired == true;
+        }
+
         /// <summary>
         /// Ends whatever the engineer is doing and holds the train where it
         /// is, the engineer still on it: its orders gone, and any jobs it
         /// was working handed back. (Emptying the queue alone reads to a job
         /// run as its last order done, and it sets off on the next.)
         /// </summary>
-        public void StopHere()
+        public void StopHere() => CancelWork(false);
+
+        private void CancelWork(bool keepHold)
         {
+            CancelRescue();
+            EndDepot();
             if (Helper != null)
             {
                 // The player still owns the lead's automatic brake.
                 LeaveHelper();
                 return;
             }
-            if (Jobs != null)
+            CancelAssignment("you stopped it");
+            if (keepHold)
+                Engineer.ClearQueue();
+            else
             {
-                Jobs.Cancel(this, "you stopped it");
-                Jobs = null;
+                Engineer.CancelOrders();
+                RecordEvent("Orders canceled");
+                pausedCars = null;
+                Host.Wake(this);
             }
-            if (Sort != null)
-            {
-                Sort.Cancel(this, "you stopped it");
-                Sort = null;
-            }
-            Engineer.ClearQueue();
             if (Engineer.Mode != EngineerMode.Off)
                 Engineer.SetWaypoints();
         }
@@ -305,6 +378,7 @@ namespace AIEngineer.Game
         /// <summary>Release the helper and its MU cutouts before any independent driving mode.</summary>
         public void LeaveHelper()
         {
+            CancelRescue();
             if (Helper != null)
                 Stop(secure: true);
         }
@@ -312,31 +386,35 @@ namespace AIEngineer.Game
         /// <summary>All player waypoint commands, including radio and service orders.</summary>
         public void GiveOrder(Waypoint order, bool after)
         {
+            EndDepot();
+            RecordEvent($"{(after ? "Queued" : "Ordered")} {order.Label ?? order.Action.ToString()}");
             Host.Wake(this);
             nextKeepPickups = 0;
             LeaveHelper();
             if (!after)
             {
                 if (Jobs != null || Sort != null)
-                    StopHere();
+                    CancelWork(true);
                 Engineer.GoTo(order);
+                AssignmentSaves.Accepted(this);
                 return;
             }
-            var deferred = Jobs?.Later ?? Sort?.Later;
+            var deferred = assignment?.Orders.Later;
             if (deferred != null)
                 deferred.Append(Engineer, order);
             else
                 Engineer.Enqueue(order);
+            AssignmentSaves.Accepted(this);
         }
 
-        private bool DeferredHead => (Jobs?.Later ?? Sort?.Later)?.AtHead(Engineer) == true;
+        private bool DeferredHead => assignment?.Orders.Later.AtHead(Engineer) == true;
 
         /// <summary>Removes one order; if a job or sort run put it there, the run ends with it (it can't carry on round a hole in its plan).</summary>
         public void RemoveOrder(int index)
         {
             if (index < 0 || index >= Engineer.Queue.Count)
                 return;
-            if ((Jobs != null && Jobs.Owns(Engineer.Queue[index])) || (Sort != null && Sort.Owns(Engineer.Queue[index])))
+            if (Rescuing || assignment?.Orders.Owns(Engineer.Queue[index]) == true)
             {
                 StopHere();
                 return;
@@ -423,9 +501,13 @@ namespace AIEngineer.Game
         /// <summary>Runs at a set speed toward the loco's front, or its back.</summary>
         public void SetRoad(bool forward, double speed)
         {
+            EndDepot();
             LeaveHelper();
+            if (assignment != null)
+                CancelWork(true);
             MoveForward = forward;
             Engineer.SetRoad(forward ? FrontEnd : FrontEnd.Other(), speed);
+            AssignmentSaves.Accepted(this);
             Host.Wake(this);
         }
 
@@ -435,9 +517,14 @@ namespace AIEngineer.Game
         /// <summary>Moves a distance toward the loco's front, or its back.</summary>
         public void SetYard(bool forward, double distance)
         {
+            EndDepot();
             LeaveHelper();
+            if (assignment != null)
+                CancelWork(true);
             MoveForward = forward;
             Engineer.SetYard(forward ? FrontEnd : FrontEnd.Other(), distance);
+            AssignmentSaves.Accepted(this);
+            RecordEvent($"{(forward ? "Ahead" : "Back")} {distance:F0} m");
             Host.Wake(this);
         }
 
@@ -448,8 +535,17 @@ namespace AIEngineer.Game
         /// </summary>
         public void Stop(bool secure)
         {
+            CancelRescue();
+            EndDepot();
+            Fleet.Reset();
             var wasOn = Engineer.Mode != EngineerMode.Off;
+            if (wasOn)
+            {
+                RecordEvent(secure ? "Engineer stood down" : "Engineer released the controls");
+                history.ResetReason();
+            }
             var helping = Helper != null;
+            pausedCars = null;
             Engineer.SetOff();
             Helper?.Release();
             Helper = null;
@@ -483,14 +579,14 @@ namespace AIEngineer.Game
                 Keep(false);
                 pickupAir = null;
                 prepared = false;
+                parkedCold = false;
+                airStuck = false;
+                airRoseAt = float.NaN;
                 standing = false;
                 startAttempts = 0;
-                var jobs = Jobs;
-                Jobs = null;
-                jobs?.Cancel(this, "the engineer was stopped");
-                var sort = Sort;
-                Sort = null;
-                sort?.Cancel(this, "the engineer was stopped");
+                CancelAssignment("the engineer was stopped");
+                if (helping && !joiningRescue && Controls.RescueValveIsolated)
+                    Main.Notify($"AI engineer: {Name} is still coupled with its brake valve cut out. It is cut in again when you uncouple it.");
             }
         }
 
@@ -845,7 +941,8 @@ namespace AIEngineer.Game
             var moved = Controls.MovedByAnother(now);
             if (moved != null)
             {
-                if (PlayerAtControls())
+                // Riding back in the train, the player didn't ease the throttle: that is protection gear.
+                if (PlayerAtControls() && (PlayerByLevers() || !Controls.OnlyThrottleEased(now)))
                 {
                     Main.Log($"{Name}: handed back: the {moved} moved, {Controls.Movement(moved)}");
                     Stop(secure: false);
@@ -869,6 +966,8 @@ namespace AIEngineer.Game
                     return;
                 }
             }
+            if (Rescuing && !CheckRescue())
+                return;
             Keep(true);
             KeepQueuedPickups(now);
             // Road and Yard moves keep their way relative to the loco, whichever end is A.
@@ -891,7 +990,11 @@ namespace AIEngineer.Game
                     ConnectPickupAir(pickup.Joint, pickup.Count);
                 }
             }
-            if (state.CanMove)
+            // On hold, or parked until the player releases it, a loco needs no engine: a dead one
+            // isn't started, and one that won't start doesn't lose its orders for it.
+            var parked = standing && Engineer.AwaitsRelease;
+            var resting = Paused || parked;
+            if (state.CanMove || resting || state.Supply != LinePower.Unknown)
             {
                 if (!float.IsNegativeInfinity(crankingUntil))
                     ReleaseStarter();
@@ -931,16 +1034,23 @@ namespace AIEngineer.Game
                 return;
             }
 
+            if (Depot != null)
+                ReviewDepot(now);
+
             // While a job run's next moves are planned on another thread the train stands: an
             // order waiting behind the run mustn't set off in between. Read afresh each tick, so
             // a run that ends or is canceled can't leave the engineer held.
-            Engineer.Holding = WatchTheFuse(state)
+            string missingCars = null;
+            // Parked until the player releases it, it needs no power: its wait is what shows, with its Release.
+            Engineer.Holding = WatchTheFuse(state) && !parked
                 ? TractionMotors.FuseStatus
-                : Gearbox != null && Gearbox.Faulted ? "Gearbox shift didn't confirm: holding power off"
+                : !parked && Gearbox != null && Gearbox.Faulted ? "Gearbox shift didn't confirm: holding power off"
                 : Jobs != null && Jobs.Planning ? "Planning the jobs' next moves"
                 : Sort != null && Sort.HoldingReason != null ? Sort.HoldingReason
+                : parkedCold && !resting && state.CanMove && LowOnAir ? Steam?.Waiting(standing) ?? (airStuck ? NoAirStatus : "Building air before letting the hand brake off")
                 : DeferredHead ? "Waiting for the current run to finish"
-                : KeepTheOrdersCars(now) ?? Steam?.Waiting(standing);
+                : (missingCars = KeepTheOrdersCars(now)) ?? (parked ? null : Steam?.Waiting(standing));
+            Engineer.HoldReason = missingCars != null ? EngineerReason.MissingCars : EngineerReason.ExternalHold;
             if (Steam != null && !steamNoted)
             {
                 steamNoted = true;
@@ -950,10 +1060,18 @@ namespace AIEngineer.Game
                 Main.Log($"{Name}: steam, {(Steam.PlayerFires ? "fired by the player" : Steam.Realistic ? "fired by Realistic Firing's fireman" : "fired by the engineer")}, {Steam.Pressure:F1} bar");
             }
             var before = Engineer.Route;
+            var previousHead = Engineer.Queue.Count > 0 ? Engineer.Queue[0] : null;
+            var previousAssignment = assignment;
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             var output = Engineer.Tick(dt, state, world);
             var ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             SlowestTickMs = Math.Max(SlowestTickMs, ms);
+            ObserveHistory(now, previousHead);
+            if (previousHead != null && (previousHead.Outcome == OrderOutcome.NoCars || previousHead.Outcome == OrderOutcome.NotCoupled)
+                && (Engineer.Queue.Count == 0 || Engineer.Queue[0] != previousHead))
+                Fleet.ReportIncident(now, $"Coupling missed at {previousHead.Label ?? "waypoint"}");
+            Fleet.Observe(now, Engineer.Reason, Engineer.Status, Paused, Jobs?.RequiresOperator == true,
+                standing, Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count == 0 && Jobs == null && Sort == null);
             if (ms > SlowTickMs)
                 Main.Warn($"{Name}: engineer tick took {ms:F1} ms ({(Engineer.Route != before ? "planned a route" : Engineer.Status)})");
 #if !PUBLIC_RELEASE
@@ -977,7 +1095,16 @@ namespace AIEngineer.Game
             }
             LogWaits(state);
             if (Engineer.TakeGiveUp(out var cause, out var grade, out var underWay))
+            {
+#if !PUBLIC_RELEASE
+                // Record the decision tick. Periodic grade samples can miss
+                // a grip spike or rollback between notches.
+                var pullKn = state.GripForce * Math.Max(state.GripShare, state.UnsandedGripShare) / 1000;
+                var holdKn = state.TrainMass * 9.81 * (Math.Max(0, grade) + Engineer.Tuning.StartRolling) / 1000;
+                Main.Log($"{Name} gave up ({cause}) at {state.SpeedTowardA:F3} m/s toward A, grade {grade:P2}, hand brakes {state.HandbrakesOn}, pull {pullKn:F1} kN, need {holdKn:F1} kN, unsanded limit {state.GripForce / 1000:F1} kN, grip {state.GripShare:P1}, slip {state.Slipping}, current {state.MotorAmpsShare:P1}, sand {Controls.Sanding}");
+#endif
                 CantMoveIt(cause, grade, underWay);
+            }
             if (Engineer.Note != null)
             {
                 Tell(Engineer.Note);
@@ -991,14 +1118,35 @@ namespace AIEngineer.Game
             }
             WatchForTrouble(state, now);
             WatchForStanding(now);
+            if (Rescuing && !CheckRescueMove())
+                return;
             if (!output.Active)
             {
                 CancelWhistle();
                 whistleDirector.Reset();
                 return;
             }
-            if (!prepared)
+            if (standing && (state.Supply.Interrupted() || (resting && (!Controls.EngineRunning || LowOnAir))))
             {
+                // No engine (or, on steam, no fire), so no compressor: what air it has may be little, or leak away while it waits.
+                // The train brake still has to work the cars behind it.
+                if (!parkedCold)
+                    Controls.CutIn();
+                Controls.ApplyHandbrake();
+                parkedCold = true;
+                prepared = false;
+                airRoseAt = float.NaN;
+            }
+            else if (parkedCold && !resting && state.CanMove && LowOnAir)
+            {
+                if (Steam != null)
+                    Controls.StartAirPump();
+                WatchAirRise(now);
+            }
+            else if (!prepared && !(parkedCold && (resting || !state.CanMove || LowOnAir)))
+            {
+                parkedCold = false;
+                airStuck = false;
                 // Once as it takes over: cut in the brake valve, take off the loco's hand brake.
                 Controls.Prepare();
                 if (Gearbox != null)
@@ -1012,6 +1160,8 @@ namespace AIEngineer.Game
             if (output.Controls.FinishGradeStop && state.OnTrack && !state.WheelSliding)
                 FinishGradeStop(output.Controls, dt);
 #if !PUBLIC_RELEASE
+            if (output.Controls.Throttle > 0 && output.Controls.LocoBrake >= 1 && !state.PowerCut)
+                TookUpPowerForTest = true;
             if (output.Controls.Sand && dt > 0f)
                 SandSecondsForTest += dt;
 #endif
@@ -1023,6 +1173,10 @@ namespace AIEngineer.Game
                 TickSteam(now, (float)output.Controls.Throttle, state.SpeedTowardA, stopAhead, road);
             }
 
+            // Retain the current assignment while the engineer brakes. No new
+            // job or sort step may be planned from stale car positions.
+            if (Paused || world.Occupancy.ScanIncomplete)
+                return;
             if (output.SetHandbrakes > 0)
                 SetHandbrakes(output.SetHandbrakes);
             if (output.ReleaseHandbrakes)
@@ -1056,6 +1210,53 @@ namespace AIEngineer.Game
                 if (ms > SlowTickMs)
                     Main.Warn($"{Name}: sorting yard took {ms:F1} ms this tick ({Sort?.Status})");
             }
+            if (Main.Settings.AutoShutdown && assignment == null && Engineer.Queue.Count == 0 &&
+                (previousAssignment == null ? previousHead?.Outcome == OrderOutcome.Done :
+                    previousAssignment is JobRun completed && completed.FinishedAll))
+                ParkAfterWork();
+        }
+
+        private void ParkAfterWork()
+        {
+            // Leave the compressor running on a consist. A solo engine must
+            // be secured independently of air before the shutdown pulse.
+            if (Engineer.Mode != EngineerMode.Waypoints || Steam != null || Rescuing || Depot != null ||
+                Loco.trainset?.cars.Count != 1 || PlayerByLevers() || !IndependentLocomotive() ||
+                !standing || Math.Abs(Loco.GetForwardSpeed()) > 0.05f || !Controls.EngineRunning)
+                return;
+            var brakes = Loco.brakeSystem;
+            var off = Loco.SimController?.controlsOverrider?.PowerOff;
+            if (brakes == null || !brakes.hasHandbrake || off == null)
+                return;
+            Controls.ApplyHandbrake();
+            if (!(brakes.handbrakePosition >= 0.95f))
+                return;
+            Stop(secure: true);
+            off.Set(1f);
+            RecordEvent("Parked on hand brake and requested engine shutdown");
+        }
+
+        private const string NoAirStatus = "No air building: check the compressor. Parked on its hand brake";
+        private const float AirRiseSeconds = 60f;
+        private float airRoseAt = float.NaN;
+        private float airBest;
+        private bool airStuck;
+
+        /// <summary>Told once if the main reservoir stops filling: a damaged compressor, say. It stays parked.</summary>
+        private void WatchAirRise(float now)
+        {
+            var air = Loco.brakeSystem.mainReservoirPressure;
+            if (float.IsNaN(airRoseAt) || air > airBest + 0.1f)
+            {
+                airBest = air;
+                airRoseAt = now;
+                airStuck = false;
+            }
+            else if (!airStuck && now - airRoseAt > AirRiseSeconds)
+            {
+                airStuck = true;
+                Tell("the main reservoir isn't filling, so I'm staying on the hand brake. Check the compressor, or haul the loco to a service track");
+            }
         }
 
         /// <summary>
@@ -1068,9 +1269,12 @@ namespace AIEngineer.Game
         {
             if (Loco == null)
                 return;
+            // A helper's brake valve stays out: the pipe is the lead's to work. How it stood is noted before the start moves it.
+            if (Helper != null)
+                Controls.CutOutForHelping();
             if (CarTypes.IsSteamLocomotive(Loco.carLivery))
             {
-                StartupHelper.Startup(Loco);
+                StockStart();
                 return;
             }
             var sim = Loco.SimController;
@@ -1078,11 +1282,14 @@ namespace AIEngineer.Game
             var ov = sim?.controlsOverrider;
             if (sim == null || flow == null || ov == null)
             {
-                StartupHelper.Startup(Loco);
+                StockStart();
                 return;
             }
-            ov.BrakeCutout?.Set(1f);
-            ov.Handbrake?.Set(0f);
+            if (Helper == null)
+                ov.BrakeCutout?.Set(1f);
+            // Parked cold, it keeps its hand brake until it runs and has air.
+            if (!parkedCold)
+                ov.Handbrake?.Set(0f);
             ov.IndependentBrake?.Set(1f);
             if (Loco.brakeSystem != null && Loco.brakeSystem.hasCompressor)
                 Loco.brakeSystem.SetMainReservoirPressure(9f);
@@ -1093,6 +1300,16 @@ namespace AIEngineer.Game
                 ov.Starter.Set(1f);
                 crankingUntil = now + ColdStartCrankSeconds;
             }
+        }
+
+        // The game's own start takes the hand brake off and cuts the brake valve in, whoever's they are.
+        private void StockStart()
+        {
+            StartupHelper.Startup(Loco);
+            if (Helper != null)
+                Controls.CutOutForHelping();
+            if (parkedCold)
+                Controls.ApplyHandbrake();
         }
 
         private void ReleaseStarter()
@@ -1109,23 +1326,6 @@ namespace AIEngineer.Game
 
         /// <summary>The slowest tick of a job or sort run since the game started, ms.</summary>
         public static double SlowestJobsTickMs { get; private set; }
-
-        /// <summary>The jobs this loco was handed, while it works them; null otherwise.</summary>
-        public JobRun Jobs
-        {
-            get => jobs;
-            set
-            {
-                if (ReferenceEquals(jobs, value))
-                    return;
-                jobs?.ReleaseCars();
-                jobs = value;
-            }
-        }
-        private JobRun jobs;
-
-        /// <summary>The yard this loco is sorting, while it sorts it; null otherwise.</summary>
-        public SortRun Sort { get; set; }
 
         private string lastStatus;
         private float waitingSince;
@@ -1306,9 +1506,11 @@ namespace AIEngineer.Game
                     if (partner == null || partner == Loco)
                         continue;
                     var reader = partner.SimController?.controlsOverrider?.EngineOnReader;
-                    if (reader != null && !reader.IsOn)
+                    if (reader != null && !reader.IsOn && LinePowerReader.Read(partner) == LinePower.Unknown)
                     {
+                        Controls.CutOutForHelping(partner);
                         StartupHelper.Startup(partner);
+                        Controls.CutOutForHelping(partner);
                         startedAny = true;
                     }
                 }
@@ -1406,7 +1608,7 @@ namespace AIEngineer.Game
 
             var telemetry = new HelperTelemetry
             {
-                EngineRunning = state.CanMove,
+                EngineRunning = state.CanMove && !state.Supply.Interrupted(),
                 FuseOff = fuseOff,
                 GearboxFaulted = Gearbox != null && Gearbox.Faulted,
                 PowerCut = state.PowerCut,
@@ -1449,16 +1651,7 @@ namespace AIEngineer.Game
         /// </summary>
         private void CantMoveIt(CantMove cause, double grade, bool underWay)
         {
-            if (Jobs != null)
-            {
-                Jobs.Cancel(this, "it couldn't move the train");
-                Jobs = null;
-            }
-            if (Sort != null)
-            {
-                Sort.Cancel(this, "it couldn't move the train");
-                Sort = null;
-            }
+            CancelAssignment("it couldn't move the train");
             var tonnes = 0f;
             var set = Loco.trainset;
             if (set != null)
@@ -1466,6 +1659,11 @@ namespace AIEngineer.Game
                     if (car != null && car.massController != null)
                         tonnes += car.massController.TotalMass / 1000f;
             var on = grade >= 0.003 ? $"a {grade * 100:F1} % grade" : "the level";
+            if (cause == CantMove.InsufficientBrakes)
+            {
+                Tell($"full service cannot hold {tonnes:F0} t on {on} once moving. Keeping the hand brakes set. Reduce the load or add braking power before trying again");
+                return;
+            }
             if (cause == CantMove.HoldCharge)
             {
                 Tell($"can't hold {tonnes:F0} t on {on} while its reservoirs charge (crept {Engineer.Settings.MaxAirWaitCreep:F0} m with every hand brake set). It's holding the train on its brakes; give it another order to try again, perhaps with fewer cars");
@@ -1487,6 +1685,7 @@ namespace AIEngineer.Game
         private void Tell(string note)
         {
             LastNote = note;
+            RecordEvent(note);
             Main.Notify($"AI engineer: {Name}: {note}.");
             Main.Log($"{Name}: {note}");
         }
@@ -1541,6 +1740,9 @@ namespace AIEngineer.Game
         private Waypoint stoodOn;
         private float stoodSince;
         private bool stoodTold;
+        private Waypoint impossibleTold;
+        private float noTractionSince = float.NaN;
+        private Waypoint powerWarning;
 
         /// <summary>
         /// Tells the player, once an order, when the train has stood five
@@ -1552,8 +1754,35 @@ namespace AIEngineer.Game
         {
             var head = Engineer.Mode == EngineerMode.Waypoints && Engineer.Queue.Count > 0 ? Engineer.Queue[0] : null;
             var status = Engineer.Status ?? "";
+            // No voltage reader is guaranteed on custom electrics. Report what
+            // the controls and motion show without diagnosing a missing wire.
+            var trying = !Paused && standing && head != null && !DeferredHead &&
+                head.WaitCondition == null && !Engineer.AwaitsRelease && Steam == null;
+            var noPower = trying && Engineer.Reason == EngineerReason.NoPower;
+            var electric = noPower && State.Supply != LinePower.Unknown;
+            var off = noPower && !Main.Settings.AutoStart;
+            if (!trying || head != stoodOn || Controls.Throttle < 0.1f || Engineer.TargetSpeed <= 0 ||
+                State.Slipping || State.GripShare > 0.01 || State.MotorAmpsShare > 0.01)
+                noTractionSince = float.NaN;
+            else if (float.IsNaN(noTractionSince))
+                noTractionSince = now;
+            if (head != null && powerWarning != head && (electric || off || now - noTractionSince >= 25f))
+            {
+                powerWarning = head;
+                Tell(electric ? State.Supply.Notice()
+                    : off ? "the engine is off and automatic starting is disabled. Start it to continue"
+                    : "the throttle is open but the train hasn't moved. Check power, brakes and the pantograph if fitted");
+            }
+            if (!Paused && head != null && Engineer.Reason == EngineerReason.WaitImpossible)
+            {
+                if (!ReferenceEquals(head, impossibleTold))
+                    Main.Notify($"AI engineer: {Name} is waiting {head.WaitCondition?.Message}, which can't happen now. {status}");
+                impossibleTold = head;
+                stoodOn = null;
+                return;
+            }
             // A wait the order itself asks for ("At X; waiting 240 s") isn't trouble.
-            if (head == null || !standing || DeferredHead || status.StartsWith("At ", StringComparison.Ordinal))
+            if (Paused || head == null || !standing || DeferredHead || Engineer.Reason == EngineerReason.ScheduledWait)
             {
                 stoodOn = null;
                 return;
@@ -1614,18 +1843,7 @@ namespace AIEngineer.Game
             if (!derailed)
                 return;
             Main.Notify($"AI engineer: {Name}'s train has derailed; the engineer holds it where it is.");
-            var run = Jobs;
-            if (run != null)
-            {
-                Jobs = null;
-                run.Cancel(this, "the train derailed");
-            }
-            var sort = Sort;
-            if (sort != null)
-            {
-                Sort = null;
-                sort.Cancel(this, "the train derailed");
-            }
+            CancelAssignment("the train derailed");
         }
 
         /// <summary>The consist as the engineer sees it.</summary>
@@ -1648,6 +1866,7 @@ namespace AIEngineer.Game
             var gripForce = 0.0;
             var power = 0;
             var hasCars = false;
+            state.Supply = LinePowerReader.Read(Loco);
             var allLocosInMu = true;
             foreach (var car in set.cars)
             {
@@ -1692,6 +1911,8 @@ namespace AIEngineer.Game
                     // Only the lead and its MU partners contribute grip and power. All cars contribute mass.
                     if (car == Loco || AreMuLinked(Loco, car))
                     {
+                        if (car != Loco && state.Supply.Interrupted())
+                            state.Supply = state.Supply.WithPartner(LinePowerReader.Read(car));
                         var held = slip != null ? GripLimit(car, slip) : 0;
                         var unsandedGrip = held > 1f ? held / Math.Max(1f, slip.SandCoef) : 0;
                         gripForce += unsandedGrip;
@@ -1761,6 +1982,7 @@ namespace AIEngineer.Game
             state.OnTrack = onTrack;
             // A fire gone out stops nothing while there is steam, and it is a firing player's to light.
             state.CanMove = Controls.EngineRunning || (Steam != null && Steam.PlayerFires);
+            state.CheckSupply();
             var brakeset = Loco.brakeSystem?.brakeset;
             // A light engine (only locos in MU with this loco and their tenders/slugs; any car or caboose is a train)
             // brakes on the independent alone unless the loco has no independent; the automatic stays a last-resort backup.
@@ -1781,7 +2003,49 @@ namespace AIEngineer.Game
                 ContinuousThrottle = Steam != null,
             };
             ReadAir(set, ref state);
+            if (state.AmericanAir && !state.Controls.HasDynamicBrake && Math.Abs(state.SpeedTowardA) < Engineer.Tuning.StandingBelow
+                && Math.Abs(state.RiseTowardA) >= Engineer.Tuning.GradeStartFrom && BrakesMod.PeriodRigging)
+                ReadPeriodBraking(set, ref state);
             return state;
+        }
+
+        // Upper bound with cool brakes, charged reservoirs and dry rail.
+        // A Period freight car has its tare weight's brake even when loaded.
+        // The game applies MaxBrakingForcePerBogie / 11500 to each bogie's mass.
+        // Never infer insufficient capacity from low cylinder or pipe pressure.
+        private void ReadPeriodBraking(Trainset set, ref TrainState state)
+        {
+            double resistance = 0, gravity = 0;
+            foreach (var car in set.cars)
+            {
+                var type = car.carLivery?.parentType;
+                if (type == null || car.massController == null || car.Bogies == null || car.brakeSystem == null)
+                    return;
+                var mass = car.massController.TotalMass;
+                var power = IsPower(car);
+                if (mass <= 0 || type.mass <= 0 || type.brakes.MaxBrakingForcePerBogie <= 0
+                    || (!power && (BrakesMod.Equipment(car) != "American" || car.cargoCapacity <= 0)))
+                    return;
+                double bogies = 0;
+                foreach (var bogie in car.Bogies)
+                {
+                    if (bogie == null || bogie.rb == null)
+                        return;
+                    bogies += bogie.rb.mass;
+                }
+                if (bogies <= 0)
+                    return;
+                var forward = car.transform.forward;
+                var alignment = Vector3.Dot(forward, Loco.transform.forward);
+                if (Math.Abs(alignment) < 0.5)
+                    return;
+                gravity += mass * 9.81 * forward.y * Math.Sign(alignment);
+                var rigging = power ? 1 : type.mass / (double)mass;
+                var force = type.brakes.MaxBrakingForcePerBogie / 11500.0 * bogies * rigging;
+                resistance += force + mass * 9.81 * type.RollingResistanceCoef;
+            }
+            state.FullBrakeResistance = resistance;
+            state.GradePull = Math.Abs(gravity);
         }
 
         private static readonly List<MultipleUnitModule> MuQueue = new List<MultipleUnitModule>(8);
@@ -1940,6 +2204,7 @@ namespace AIEngineer.Game
         {
             var any = false;
             var anyAux = false;
+            var european = state.Controls.SlowAir;
             var cylinder = 0.0;
             var idleCylinder = 0.0;
             var pipe = double.PositiveInfinity;
@@ -1961,6 +2226,7 @@ namespace AIEngineer.Game
                     continue;
                 }
                 any = true;
+                european = european && BrakesMod.Equipment(car) == "European";
                 if (brakes.hasHandbrake)
                     handbrakeCars++;
                 cylinder = Math.Max(cylinder, brakes.brakeCylinderPressure - 1.0);
@@ -1977,6 +2243,9 @@ namespace AIEngineer.Game
             }
             // Cars not on the loco's air (no hoses to it) can't be released from the cab: only their hand brakes count.
             var onAir = any && state.Controls.HasTrainBrake;
+            state.Controls.EuropeanCars = onAir && european;
+            state.Controls.GraduatedRelease = state.Controls.EuropeanCars && BrakesMod.Equipment(Loco) == "European";
+            state.AmericanAir = onAir && state.Controls.SlowAir && BrakesMod.Equipment(Loco) == "American";
             state.AirKnown = onAir || handbrakes > 0;
             state.CarCylinderMax = onAir ? Math.Max(cylinder, idleCylinder) : 0;
             state.CarPipeMin = onAir ? pipe : 5;
@@ -2184,6 +2453,11 @@ namespace AIEngineer.Game
             var target = coupler.GetFirstCouplerInRange(1.5f);
             if (target == null || target.train.trainset?.id != targetOwner || Mathf.Abs(target.train.GetForwardSpeed()) > World.MovingSpeed)
                 return;
+            if (Rescuing)
+            {
+                CoupleRescue(coupler, target, targetOwner);
+                return;
+            }
             var pickedUp = target.train.trainset.cars.Count;
             var was = set.id;
             CouplerLogic.CoupleFirstInRange(coupler, 1.5f, releaseHandbrakesOnCoupledCars: true);

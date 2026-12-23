@@ -27,7 +27,7 @@ namespace AIEngineer.Game
     /// each destination (or job) to a track, and drives pull / set-out /
     /// consolidation cycles until every track holds one clean coupled cut.
     /// </summary>
-    internal sealed class SortRun
+    internal sealed class SortRun : IAssignment
     {
         private enum Phase
         {
@@ -45,14 +45,14 @@ namespace AIEngineer.Game
         private const int MaxReplans = 3;
         private const float NoRouteSeconds = 45;
 
+        /// <summary>How long a move may stand held by cars before it is planned again from what stands now, s, as in a job run.</summary>
+        private const float HeldSeconds = 120;
+
         private readonly World world;
         private readonly SortableBowl bowl;
         private readonly SortMode mode;
         private readonly Dictionary<int, string> trackNames = new Dictionary<int, string>();
-        private readonly HashSet<Waypoint> mine = new HashSet<Waypoint>();
-        private readonly HashSet<Waypoint> before = new HashSet<Waypoint>();
-        public DeferredOrders Later { get; } = new DeferredOrders();
-        private readonly List<Waypoint> issued = new List<Waypoint>();
+        public AssignmentOrders Orders { get; } = new AssignmentOrders();
         private readonly List<OccupiedSpan> standing = new List<OccupiedSpan>();
         private readonly HashSet<Waypoint> clearTried = new HashSet<Waypoint>();
         private readonly HashSet<Waypoint> clearMoves = new HashSet<Waypoint>();
@@ -63,8 +63,9 @@ namespace AIEngineer.Game
         private SetupPending pending;
         private SortAssignment assignment;
         private Phase phase;
-        private Waypoint stuckOn;
-        private float stuckSince;
+        private readonly OrderStall noRoute = new OrderStall(NoRouteSeconds);
+        private readonly OrderStall heldByCars = new OrderStall(HeldSeconds);
+        private int heldReplans;
         private string resumingYard;
         private float nextResume;
         private float nextKeepBowl;
@@ -97,9 +98,17 @@ namespace AIEngineer.Game
                 trackNames[t.Track] = t.Id;
         }
 
+        internal SortableBowl Bowl => bowl;
         public string YardName => bowl.Name;
 
         public SortMode Mode => mode;
+
+        // A player hold must not count toward the live no-route timeout.
+        public void ResetRouteWait()
+        {
+            noRoute.Reset();
+            heldByCars.Reset();
+        }
 
         public bool Planning => pending != null || phase == Phase.Resuming;
 
@@ -108,7 +117,6 @@ namespace AIEngineer.Game
             : pending != null ? "Planning the yard sort"
             : null;
 
-        public bool Owns(Waypoint order) => mine.Contains(order);
 
         public string Status { get; private set; } = "";
 
@@ -239,6 +247,11 @@ namespace AIEngineer.Game
                 previewSuspended = null;
             }
 
+            if (world.Occupancy.ScanIncomplete)
+            {
+                previewTask = null;
+                previewResult = null;
+            }
             if (previewTask != null && previewTask.IsCompleted)
             {
                 if (!previewTask.IsFaulted && !previewTask.IsCanceled)
@@ -259,11 +272,20 @@ namespace AIEngineer.Game
                 previewTask = null;
             }
 
-            var suspended = SuspendedYard(world, bowl);
-            if (previewTask == null && (previewResult == null || Time.unscaledTime >= previewNextScan))
+            var scan = previewTask == null && Time.unscaledTime >= previewNextScan;
+            if (scan)
             {
                 previewNextScan = Time.unscaledTime + 1.5f;
                 world.ScanCars();
+            }
+            if (world.Occupancy.ScanIncomplete)
+            {
+                previewResult = null;
+                return UnavailablePreview;
+            }
+            var suspended = SuspendedYard(world, bowl);
+            if (scan)
+            {
                 var fp = YardFingerprint(world, bowl, mode, loco);
                 if (previewResult == null || fp != previewFingerprint
                     || !string.Equals(suspended, previewSuspended, StringComparison.Ordinal))
@@ -281,6 +303,11 @@ namespace AIEngineer.Game
                 Computing = previewTask != null,
             };
         }
+
+        private static readonly SortPreview UnavailablePreview = new SortPreview
+        {
+            Assignment = new SortAssignment { Problems = { "Waiting for car positions to preview the yard" } },
+        };
 
         private static System.Threading.Tasks.Task<SortAssignment> LaunchPreviewTask(World world, SortableBowl bowl, SortMode mode, TrainCar loco)
         {
@@ -363,42 +390,28 @@ namespace AIEngineer.Game
                 problems.Add("a yard needs at least two tracks to sort");
                 return null;
             }
-            if (queue && (session.Jobs != null || session.Sort != null))
+            world.ScanCars();
+            var admission = session.Admission(AssignmentKind.Sort, queue);
+            if (admission == AssignmentAdmission.Conflict)
             {
                 problems.Add(session.Sort != null
                     ? $"already sorting {session.Sort.YardName}; use Sort now to switch yards"
                     : "can't queue a yard sort behind an active job run; use Sort now to switch to sorting");
                 return null;
             }
-            if (session.Jobs != null)
+            if (admission == AssignmentAdmission.PositionsUnknown)
             {
-                session.Jobs.Cancel(session, "it was ordered to sort a yard");
-                session.Jobs = null;
+                problems.Add("car positions are unavailable; try again when the scan recovers");
+                return null;
             }
-            if (session.Sort != null)
-            {
-                session.Sort.Cancel(session, "it was given another yard to sort");
-                session.Sort = null;
-            }
-            session.LeaveHelper();
             var run = new SortRun(world, bowl, mode);
-            if (queue)
-            {
-                foreach (var w in session.Engineer.Queue)
-                    run.before.Add(w);
-            }
-            else
-            {
-                session.Engineer.ClearQueue();
-            }
-            session.Engineer.SetWaypoints();
-            session.Sort = run;
-            Host.Wake(session);
+            var waiting = session.Assign(run, queue);
+            session.RecordEvent($"Accepted sort of {bowl.Name}");
             Main.Log($"sort: {session.Name}: ordered to sort {bowl.Name} ({ModeLabel(mode)})");
-            if (run.before.Count > 0)
+            if (waiting != null)
             {
                 run.phase = Phase.Starting;
-                run.Status = "Waiting its turn behind the orders queued";
+                run.Status = waiting;
             }
             else
             {
@@ -438,6 +451,11 @@ namespace AIEngineer.Game
                     Main.Log($"sort: {session.Name}: uncoupled {n} car{(n == 1 ? "" : "s")} on its other side first");
                     session.Engineer.Note = $"uncoupled the {n} car{(n == 1 ? "" : "s")} on its other side first";
                     world.ScanCars();
+                    if (world.Occupancy.ScanIncomplete)
+                    {
+                        phase = Phase.Starting;
+                        return;
+                    }
                 }
             }
             KeepBowlCars(session);
@@ -468,6 +486,8 @@ namespace AIEngineer.Game
             resumingYard = null;
             phase = Phase.Starting;
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return;
             KeepBowlCars(session);
             Begin(session);
         }
@@ -524,7 +544,7 @@ namespace AIEngineer.Game
             }
         }
 
-        private void ReleaseKept(Session session)
+        public void ReleaseCars()
         {
             foreach (var car in keptCarSet)
                 Session.CarProtection.Release(car);
@@ -546,6 +566,11 @@ namespace AIEngineer.Game
             spotInvalidated = false;
             var watch = System.Diagnostics.Stopwatch.StartNew();
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+            {
+                phase = Phase.Starting;
+                return;
+            }
             var fp = YardFingerprint(world, bowl, mode, session.Loco);
             var state = session.Read();
             var initialEnds = InitialEnds(world.Graph, bowl);
@@ -596,6 +621,11 @@ namespace AIEngineer.Game
                 return;
             }
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+            {
+                pending = asked;
+                return;
+            }
             var train = session.Loco.trainset;
             var liveFp = YardFingerprint(world, bowl, mode, session.Loco);
             if (train != asked.Train || (train != null ? train.cars.Count : 0) != asked.TrainCars || liveFp != asked.Fingerprint)
@@ -620,11 +650,10 @@ namespace AIEngineer.Game
             }
             if (assignment.AlreadySorted)
             {
-                ReleaseKept(session);
                 Main.Notify($"AI engineer: {session.Name}: {bowl.Name} is already sorted.");
                 Main.Log($"sort: {session.Name}: {bowl.Name} is already sorted");
                 Status = "Done";
-                session.Sort = null;
+                session.CompleteAssignment(this);
                 return;
             }
             phase = Phase.Working;
@@ -634,44 +663,35 @@ namespace AIEngineer.Game
         public void Tick(Session session)
         {
             var engineer = session.Engineer;
-            if (engineer.Mode != EngineerMode.Waypoints)
-            {
-                Cancel(session, "the engineer was given another mode");
-                session.Sort = null;
-                return;
-            }
-            if (session.Sort != this)
+            if (!session.CanTick(this))
                 return;
             if (!ReadOutcomes(session))
                 return;
             if (phase == Phase.Working && Time.unscaledTime >= nextKeepBowl)
                 KeepBowlCars(session);
-            if (engineer.Queue.Count > 0)
+            switch (Orders.Turn(engineer))
             {
-                var head = engineer.Queue[0];
-                if (before.Contains(head))
+                case AssignmentTurn.Wait:
                     return;
-                if (mine.Contains(head))
-                {
+                case AssignmentTurn.Monitor:
+                    var head = engineer.Queue[0];
                     if (spotInvalidated)
                     {
                         spotInvalidated = false;
-                        RemoveMine(engineer);
+                        Orders.RemoveMine(engineer);
                         Main.Log($"sort: {session.Name}: working-end stretch on {head.Label} became occupied; replanning move");
                         PlanNextMove(session);
                         return;
                     }
-                    WatchForNoRoute(session, head);
+                    if (!WatchHeld(session, head))
+                        WatchForNoRoute(session, head);
                     return;
-                }
-                if (!Later.AtHead(engineer))
-                {
-                    Cancel(session, "other orders came first");
-                    session.Sort = null;
+                case AssignmentTurn.Interrupted:
+                    session.CancelAssignment("other orders came first");
                     return;
-                }
             }
-            stuckOn = null;
+            noRoute.Reset();
+            heldByCars.Reset();
             spotInvalidated = false;
             if (pending != null)
             {
@@ -689,17 +709,19 @@ namespace AIEngineer.Game
                 Begin(session);
                 return;
             }
-            if (++moves > MoveLimit)
+            PlanNextMove(session, countMove: true);
+        }
+
+        private void PlanNextMove(Session session, bool countMove = false)
+        {
+            world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return;
+            if (countMove && ++moves > MoveLimit)
             {
                 End(session, $"it gave up after {MoveLimit} moves");
                 return;
             }
-            PlanNextMove(session);
-        }
-
-        private void PlanNextMove(Session session)
-        {
-            world.ScanCars();
             var ownId = session.Loco.trainset != null ? session.Loco.trainset.id : int.MinValue;
             var tracks = ReadYardTracks(world, bowl, mode, assignment.WorkingEnds, ownId, assignment, out var yardCarsById);
             var inTrain = ReadLocoCars(session.Loco, mode, out var locoCarsById);
@@ -1066,6 +1088,17 @@ namespace AIEngineer.Game
             return ends;
         }
 
+        // A protected span has no trainset. It still occupies the track, as does
+        // a cut whose trainset disappeared between the scan and the yard read.
+        internal static bool BlockIfUnresolved(SortTrack track, Trainset set)
+        {
+            if (set != null && set.cars.Count > 0)
+                return false;
+            track.Blocked = true;
+            track.BlockedReason = "unidentified car on or near the track";
+            return true;
+        }
+
         private static List<YardTrackState> ReadYardTracks(World world, SortableBowl bowl, SortMode mode,
             Dictionary<int, TrackEnd> workingEnds, int ownId, SortAssignment activePlan, out Dictionary<int, TrainCar> carsById)
         {
@@ -1124,8 +1157,8 @@ namespace AIEngineer.Game
                 foreach (var owner in owners)
                 {
                     var set = FindSet(owner);
-                    if (set == null || set.cars.Count == 0)
-                        continue;
+                    if (BlockIfUnresolved(st, set))
+                        break;
                     if (set.locoIndices.Count > 0)
                     {
                         st.Blocked = true;
@@ -1319,29 +1352,20 @@ namespace AIEngineer.Game
 
         private void Queue(Engineer engineer, Waypoint waypoint)
         {
-            mine.Add(waypoint);
-            issued.Add(waypoint);
-            Later.InsertBefore(engineer, waypoint);
+            Orders.Queue(engineer, waypoint);
         }
 
         private bool ReadOutcomes(Session session)
         {
             var engineer = session.Engineer;
-            while (issued.Count > 0)
+            while (Orders.TakeOutcome(engineer, out var order))
             {
-                var order = issued[0];
-                var queued = false;
-                for (var i = 0; i < engineer.Queue.Count && !queued; i++)
-                    queued = ReferenceEquals(engineer.Queue[i], order);
-                if (queued)
-                    return true;
-                issued.RemoveAt(0);
                 if (order.Outcome == OrderOutcome.NoCars || order.Outcome == OrderOutcome.NotCoupled)
                 {
                     var label = order.Label ?? "a cut";
                     couplingsFailed.TryGetValue(label, out var times);
                     couplingsFailed[label] = ++times;
-                    RemoveMine(engineer);
+                    Orders.RemoveMine(engineer);
                     var what = order.Outcome == OrderOutcome.NoCars ? "found no cars at" : "couldn't couple to";
                     Main.Log($"sort: {session.Name}: {what} {label} (time {times})");
                     if (times >= 2)
@@ -1352,31 +1376,44 @@ namespace AIEngineer.Game
                 }
                 else if (order.Outcome == OrderOutcome.NothingCut)
                 {
-                    RemoveMine(engineer);
+                    Orders.RemoveMine(engineer);
                     End(session, $"none of the cars for {order.Label ?? "a set-out"} were at the far end to cut off");
                     return false;
                 }
+                else if (order.Outcome == OrderOutcome.Done && !clearMoves.Contains(order))
+                    heldReplans = 0;
             }
+            return true;
+        }
+
+        /// <summary>
+        /// A move standing held by cars (put there after it was planned, or another train that
+        /// stays): after a while the next move is planned from what stands now. Held again and
+        /// again without one move done, the sort ends and says so, rather than wait forever.
+        /// </summary>
+        private bool WatchHeld(Session session, Waypoint head)
+        {
+            var engineer = session.Engineer;
+            // Between its tries the engineer replans, and says nothing for a moment: still held.
+            if (!heldByCars.Expired(head, engineer.Reason == EngineerReason.CarsAhead, Time.unscaledTime,
+                unsure: string.IsNullOrEmpty(engineer.Status)))
+                return false;
+            Orders.RemoveMine(engineer);
+            if (++heldReplans > MaxReplans)
+            {
+                End(session, $"cars stand in the way to {head.Label}");
+                return true;
+            }
+            Main.Log($"sort: {session.Name}: held by cars ahead on the way to {head.Label} for {HeldSeconds:F0} s; planning the move again ({heldReplans}/{MaxReplans})");
+            visitedMoves.Clear();
+            PlanNextMove(session);
             return true;
         }
 
         private void WatchForNoRoute(Session session, Waypoint head)
         {
-            var status = session.Engineer.Status ?? "";
-            if (!status.StartsWith("No route", StringComparison.Ordinal) && !status.StartsWith("The waypoint is under", StringComparison.Ordinal))
-            {
-                stuckOn = null;
+            if (!noRoute.Expired(head, session.Engineer.RouteUnavailable, Time.unscaledTime))
                 return;
-            }
-            if (!ReferenceEquals(stuckOn, head))
-            {
-                stuckOn = head;
-                stuckSince = Time.unscaledTime;
-                return;
-            }
-            if (Time.unscaledTime - stuckSince < NoRouteSeconds)
-                return;
-            stuckOn = null;
             var engineer = session.Engineer;
             if (clearMoves.Contains(head))
             {
@@ -1385,8 +1422,10 @@ namespace AIEngineer.Game
             }
             if (clearTried.Add(head) && ClearOfSwitches(session))
                 return;
-            RemoveMine(engineer);
-            End(session, status.Contains("foul")
+            // Read before the orders go: taking them away clears the reason.
+            var fouled = engineer.Reason == EngineerReason.RouteFouled;
+            Orders.RemoveMine(engineer);
+            End(session, fouled
                 ? $"no route to {head.Label}: cars foul a switch on the way"
                 : $"no route to {head.Label}");
         }
@@ -1403,26 +1442,16 @@ namespace AIEngineer.Game
                 goals.Add(new WaypointGoal(goal, dir));
             }
             var step = new Waypoint(goals) { Label = "clear of the switches", Arrival = Arrival.Any };
-            mine.Add(step);
             clearMoves.Add(step);
-            session.Engineer.PutFirst(step);
+            Orders.PutFirst(session.Engineer, step);
             Main.Log($"sort: {session.Name}: running clear of the switches first");
             return true;
-        }
-
-        private void RemoveMine(Engineer engineer)
-        {
-            for (var i = engineer.Queue.Count - 1; i >= 0; i--)
-                if (mine.Contains(engineer.Queue[i]))
-                    engineer.RemoveAt(i);
-            issued.Clear();
         }
 
         public void Cancel(Session session, string why)
         {
             pending = null;
-            ReleaseKept(session);
-            RemoveMine(session.Engineer);
+            session.RecordEvent($"Stopped sorting {bowl.Name}: {why}");
             Main.Notify($"AI engineer: {session.Name} stopped sorting {bowl.Name}: {why}.");
             Main.Log($"sort: {session.Name}: stopped sorting {bowl.Name}: {why}");
         }
@@ -1430,9 +1459,9 @@ namespace AIEngineer.Game
         private void End(Session session, string why)
         {
             pending = null;
-            ReleaseKept(session);
             if (why != null)
             {
+                session.RecordEvent($"Stopped sorting {bowl.Name}: {why}");
                 Main.Notify($"AI engineer: {session.Name} stopped sorting {bowl.Name}: {why}.");
                 Main.Log($"sort: {session.Name}: stopped sorting {bowl.Name}: {why} ({setOuts} set-outs, {moves} cycles)");
                 Status = "Stopped";
@@ -1440,11 +1469,12 @@ namespace AIEngineer.Game
             else
             {
                 var summary = FinalTrackSummary(session);
+                session.RecordEvent($"Finished sorting {bowl.Name}: {summary}");
                 Main.Notify($"AI engineer: {session.Name} finished sorting {bowl.Name}: {summary}.");
                 Main.Log($"sort: {session.Name}: finished sorting {bowl.Name} ({setOuts} set-outs, {moves} cycles): {summary}");
                 Status = "Done";
             }
-            session.Sort = null;
+            session.CompleteAssignment(this);
         }
 
         private string FinalTrackSummary(Session session)
@@ -1452,6 +1482,8 @@ namespace AIEngineer.Game
             if (assignment == null)
                 return "done";
             world.ScanCars();
+            if (world.Occupancy.ScanIncomplete)
+                return "car positions unavailable for the final count";
             var ownId = session.Loco.trainset != null ? session.Loco.trainset.id : int.MinValue;
             var tracks = ReadYardTracks(world, bowl, mode, assignment.WorkingEnds, ownId, assignment, out _);
             var parts = new List<string>();

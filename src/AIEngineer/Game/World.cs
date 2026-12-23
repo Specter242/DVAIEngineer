@@ -13,7 +13,7 @@ namespace AIEngineer.Game
     /// The game has no interlocking of its own (a switch thrown under a car
     /// splits it), so a switch with a car across its points is never thrown.
     /// </summary>
-    internal sealed class World : IEngineerWorld
+    internal sealed class World : IEngineerWorld, ISwitchBlockers, ITurntableControl
     {
         /// <summary>A consist faster than this (m/s) counts as moving.</summary>
         internal const float MovingSpeed = 0.3f;
@@ -28,10 +28,12 @@ namespace AIEngineer.Game
         public World(Network network)
         {
             Network = network;
+            occupancy.BeginScan(); // No authority to move until the first successful scan.
             selectedBranch = SelectedBranch;
             interlocking = new Interlocking(network.Graph, occupancy);
         }
 
+        internal readonly DepotClaims DepotClaims = new DepotClaims();
         public Network Network { get; }
 
         public TrackGraph Graph => Network.Graph;
@@ -44,11 +46,29 @@ namespace AIEngineer.Game
 
         public Func<int, int> SelectedBranchFunc => selectedBranch;
 
+        public bool TryAlign(Waypoint order, TrainState train, ConsistEnd? leader, bool avoid, double maxSpeed)
+        {
+            var moved = Network.TryAlign(order, train, occupancy, (trial, bridge) =>
+            {
+                var preview = new FrozenWorld(trial, occupancy, interlocking.Copy(occupancy, trial), LieOf, Time.time);
+                return Turntables.UsesBridge(RoutePlanner.Plan(order, train, preview, leader, avoid, maxSpeed: maxSpeed).Route, bridge);
+            });
+            if (moved)
+            {
+                // Retire the old connections before any other engineer can plan this tick.
+                Network.RefreshTurntables();
+                interlocking = interlocking.Copy(occupancy, Graph);
+            }
+            return moved;
+        }
+
         public int SelectedBranch(int junction)
         {
             var j = Network.Junctions[junction];
             return j != null ? j.selectedBranch : 0;
         }
+
+        public int? SwitchBlocker(int junction, int owner) => interlocking.BlockingOwner(junction, owner, Time.time);
 
         public bool CanThrow(int junction, int owner) => interlocking.CanThrow(junction, owner, Time.time);
 
@@ -59,7 +79,7 @@ namespace AIEngineer.Game
         public void Throw(int junction, int branch, int owner)
         {
             var j = Network.Junctions[junction];
-            if (j == null)
+            if (occupancy.ScanIncomplete || j == null)
                 return;
             j.Switch(Junction.SwitchMode.REGULAR, (byte)branch);
             interlocking.Hold(junction, owner, Time.time);
@@ -94,40 +114,112 @@ namespace AIEngineer.Game
         /// </summary>
         public void ScanCars()
         {
-            var previous = Graph;
-            Network.RefreshTurntables();
-            if (Graph != previous)
-                interlocking = interlocking.Copy(occupancy, Graph);
-            occupancy.Clear();
-            Meets.NextScan();
-            var spawner = CarSpawner.Instance;
-            if (spawner == null)
+            var next = occupancy.BeginScan();
+            TrainCar reading = null;
+            try
+            {
+                var previous = Graph;
+                Network.RefreshTurntables();
+                if (Graph != previous)
+                    interlocking = interlocking.Copy(occupancy, Graph);
+                var spawner = CarSpawner.Instance;
+                if (spawner == null || spawner.AllCars == null || spawner.AllCars.Count == 0)
+                {
+                    ScanFailed("car list unavailable");
+                    return;
+                }
+                foreach (var set in Trainset.allSets)
+                {
+                    if (set?.firstCar != null && set.firstCar.rb != null && Mathf.Abs(set.firstCar.GetForwardSpeed()) > MovingSpeed)
+                        next.MarkMoving(set.id);
+                }
+                foreach (var car in spawner.AllCars)
+                {
+                    reading = car;
+                    if (car == null) // Destroyed Unity object awaiting removal.
+                        continue;
+                    Exception failure = null;
+                    try
+                    {
+                        if (ScanCar(car, next))
+                        {
+                            unplaced.Remove(car);
+                            continue;
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        failure = e;
+                    }
+                    if (unplaced.Add(car))
+                    {
+                        var id = car.logicCar != null ? car.ID : car.GetInstanceID().ToString();
+                        Main.Warn($"Can't place car {id} precisely ({failure?.GetBaseException().Message ?? "no track spans"}); protecting nearby tracks");
+                    }
+                    if (!ProtectNearby(car, next))
+                    {
+                        ScanFailed("no reliable position for an unreadable car", car);
+                        return;
+                    }
+                }
+                reading = null;
+                interlocking.Expire(Time.time);
+                if (++scanCount >= 30 || geometry.Count > spawner.AllCars.Count + 16)
+                    PruneGeometry(spawner.AllCars);
+            }
+            catch (Exception e)
+            {
+                ScanFailed(scanWarned ? null : $"{(reading != null ? reading.GetInstanceID().ToString() : "car scan")}: {e.GetBaseException().Message}", reading);
                 return;
-            foreach (var set in Trainset.allSets)
-            {
-                if (set?.firstCar != null && Mathf.Abs(set.firstCar.GetForwardSpeed()) > MovingSpeed)
-                    occupancy.MarkMoving(set.id);
             }
-            foreach (var car in spawner.AllCars)
-            {
-                try
-                {
-                    ScanCar(car);
-                }
-                catch (Exception e)
-                {
-                    // One car that can't be read (another mod's, half spawned) mustn't hide every car after it.
-                    if (!scanWarned)
-                        Main.Warn($"a car couldn't be placed on the network ({(car != null ? car.ID : "?")}: {e.GetBaseException().Message}); the engineers don't see it");
-                    scanWarned = true;
-                }
-            }
-            interlocking.Expire(Time.time);
-            if (++scanCount >= 30 || geometry.Count > spawner.AllCars.Count + 16)
-                PruneGeometry(spawner.AllCars);
+            occupancy.CommitScan();
+            Meets.NextScan();
+            if (scanWarned)
+                Main.Log("Car positions available again");
+            scanWarned = scanTold = false;
         }
 
-        private bool scanWarned;
+        /// <summary>How long every train may be held for a car that can't be placed before the player is told which, s.</summary>
+        private const float ScanNotice = 10;
+
+        private void ScanFailed(string reason, TrainCar car = null)
+        {
+            if (!scanWarned)
+            {
+                scanWarned = true;
+                scanFailedAt = Time.unscaledTime;
+                Main.Warn($"Holding trains and switches until car positions are available: {reason}");
+                return;
+            }
+            if (scanTold || Time.unscaledTime - scanFailedAt < ScanNotice)
+                return;
+            scanTold = true;
+            Main.Notify("AI engineer: every engineer is holding: the position of "
+                + (car != null && car.logicCar != null ? $"{car.ID} can't be read. Rerail or remove it." : "a car can't be read."));
+        }
+
+        private readonly HashSet<TrainCar> unplaced = new HashSet<TrainCar>();
+        private readonly List<(int Track, double Offset)> nearby = new List<(int Track, double Offset)>();
+
+        private bool ProtectNearby(TrainCar car, OccupancyIndex next)
+        {
+            var abs = car.transform.position - WorldMover.currentMove;
+            if (float.IsNaN(abs.x) || float.IsInfinity(abs.x) || float.IsNaN(abs.z) || float.IsInfinity(abs.z))
+                return false;
+            // The pivot may be off center. Allow a whole car length plus
+            // margin for the simplified map polyline and the ends of curves.
+            var radius = 35f;
+            if (car.FrontCouplerAnchor != null && car.RearCouplerAnchor != null)
+                radius = Mathf.Max(radius, car.InterCouplerDistance + 5f);
+            if (!(radius > 0 && radius <= 250))
+                return false;
+            nearby.Clear();
+            Network.FindTracksNear(new Vector2(abs.x, abs.z), radius, nearby);
+            return next.ProtectNearby(Graph, nearby, radius);
+        }
+
+        private bool scanWarned, scanTold;
+        private float scanFailedAt;
         private int scanCount;
 
         private readonly HashSet<TrainCar> activeCars = new HashSet<TrainCar>();
@@ -167,23 +259,37 @@ namespace AIEngineer.Game
             for (var i = 0; i < deadGeometry.Count; i++)
                 geometry.Remove(deadGeometry[i]);
             deadGeometry.Clear();
+            foreach (var car in unplaced)
+            {
+                if (car == null || !activeCars.Contains(car))
+                    deadGeometry.Add(car);
+            }
+            foreach (var car in deadGeometry)
+                unplaced.Remove(car);
+            deadGeometry.Clear();
             activeCars.Clear();
         }
 
-        private void ScanCar(TrainCar car)
+        internal static bool FiniteSpan(double from, double to) =>
+            !double.IsNaN(from) && !double.IsInfinity(from) && !double.IsNaN(to) && !double.IsInfinity(to);
+
+        private bool ScanCar(TrainCar car, OccupancyIndex next)
         {
-            if (car == null || car.Bogies == null || car.Bogies.Length < 2)
-                return;
             var owner = car.trainset?.id ?? car.GetInstanceID();
             if (car.derailed)
             {
-                AddDerailed(car, owner);
-                return;
+                AddDerailed(car, owner, next);
+                return true;
             }
             scanSpans.Clear();
             SpansOf(car, scanSpans);
             foreach (var (track, from, to) in scanSpans)
-                occupancy.Add(track, new OccupiedSpan(from, to, owner));
+            {
+                if (!FiniteSpan(from, to))
+                    return false;
+                next.Add(track, new OccupiedSpan(from, to, owner));
+            }
+            return scanSpans.Count > 0;
         }
 
         /// <summary>
@@ -213,6 +319,9 @@ namespace AIEngineer.Game
 
             var rawFront = fs + fSign * g.FrontOverhang;
             var rawRear = rs - rSign * g.RearOverhang;
+            // Clamping would turn an infinite reading into a plausible track endpoint.
+            if (!FiniteSpan(rawFront, rawRear))
+                return;
             var frontCoupler = Clamp(ft, rawFront);
             var rearCoupler = Clamp(rt, rawRear);
 
@@ -403,13 +512,13 @@ namespace AIEngineer.Game
         private double Clamp(int track, double offset) => Math.Max(0, Math.Min(Graph.Length(track), offset));
 
         /// <summary>A derailed car blocks the track it lies nearest, its whole length around where it lies.</summary>
-        private void AddDerailed(TrainCar car, int owner)
+        private void AddDerailed(TrainCar car, int owner, OccupancyIndex next)
         {
             var abs = car.transform.position - WorldMover.currentMove;
             if (!Network.TryFindNearest(new Vector2(abs.x, abs.z), 12f, out var p, out _))
                 return;
             var half = car.InterCouplerDistance / 2 + 1;
-            occupancy.Add(p.Track, new OccupiedSpan(Clamp(p.Track, p.Offset - half), Clamp(p.Track, p.Offset + half), owner));
+            next.Add(p.Track, new OccupiedSpan(Clamp(p.Track, p.Offset - half), Clamp(p.Track, p.Offset + half), owner));
         }
 
         /// <summary>A consist's outer coupler on the network, and the direction out of the consist there.</summary>
