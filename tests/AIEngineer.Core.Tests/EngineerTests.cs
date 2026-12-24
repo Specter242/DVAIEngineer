@@ -348,6 +348,82 @@ public class EngineerTests
         Assert.InRange(train.EndB.Offset, 395, 400.5);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SwitchbackCanFinishAnAlmostStoppedPullOnTheCommonStem(bool bLeads)
+    {
+        var (world, j) = Wye();
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 400)));
+        TrainState Orient(TrainState state)
+        {
+            if (bLeads)
+            {
+                (state.EndA, state.EndB) = (state.EndB, state.EndA);
+                (state.OutwardA, state.OutwardB) = (state.OutwardB, state.OutwardA);
+            }
+            return state;
+        }
+        engineer.Tick(0.2, Orient(new NetworkTrain(world, new TrackPosition(1, 150), TrackDirection.Backward, 80).State()), world);
+        var state = Orient(new NetworkTrain(world, new TrackPosition(0, 83.8), TrackDirection.Forward, 80).State());
+        // 11.2 m short of the planned pull. Keep the full mark at speed.
+        state.SpeedTowardA = bLeads ? -1 : 1;
+        engineer.Tick(0.2, state, world);
+        Assert.Equal(11.2, engineer.StopAt - engineer.Progress, 3);
+        // At 0.4 km/h with the tail already 3.8 m past the points, finish stopping.
+        state.SpeedTowardA *= 0.4 / 3.6;
+        var braking = engineer.Tick(0.2, state, world);
+        Assert.Equal(0, engineer.TargetSpeed);
+        Assert.Equal(0, braking.Controls.Throttle);
+        Assert.Equal(0, engineer.LegIndex);
+        Assert.Empty(world.Throws);
+        state.SpeedTowardA = 0;
+        engineer.Tick(0.2, state, world);
+        Assert.Equal(1, engineer.LegIndex);
+        engineer.Tick(0.2, state, world);
+        Assert.Equal(1, world.Selected[j]);
+        Assert.Equal(bLeads ? ConsistEnd.A : ConsistEnd.B, engineer.ActiveLeg.Leader);
+    }
+
+    [Theory]
+    [InlineData(2.4, false, false)]
+    [InlineData(3.4, false, false)]
+    [InlineData(3.8, true, false)]
+    [InlineData(3.8, false, true)]
+    public void SwitchbackKeepsPullingWhileTheMeasuredRearOrTheSwitchIsFoul(double rear, bool onPoints, bool onBranch)
+    {
+        var (world, j) = Wye();
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 400)));
+        engineer.Tick(0.2, new NetworkTrain(world, new TrackPosition(1, 150), TrackDirection.Backward, 80).State(), world);
+        var state = new NetworkTrain(world, new TrackPosition(0, 83.8), TrackDirection.Forward, 80).State();
+        state.EndB = new TrackPosition(0, rear);
+        world.OwnCarsAcross = n => n == j && onPoints;
+        if (onBranch)
+            world.Occupancy.Add(1, new OccupiedSpan(18, 30, owner: 9));
+        engineer.Tick(0.2, state, world);
+        Assert.Equal(11.2, engineer.StopAt - engineer.Progress, 3);
+        Assert.Equal(0, engineer.LegIndex);
+        Assert.Empty(world.Throws);
+    }
+
+    [Fact]
+    public void SwitchbackReplansIfTheFrontReachesTheMarkWithTheTailStillOnTheOldBranch()
+    {
+        var (world, _) = Wye();
+        var engineer = new Engineer();
+        engineer.GoTo(new Waypoint(new TrackPosition(2, 400)));
+        engineer.Tick(0.2, new NetworkTrain(world, new TrackPosition(1, 150), TrackDirection.Backward, 80).State(), world);
+        var state = new NetworkTrain(world, new TrackPosition(0, 95), TrackDirection.Forward, 80).State();
+        state.EndB = new TrackPosition(1, 1);
+        state.OutwardB = TrackDirection.Forward;
+        var output = engineer.Tick(0.2, state, world);
+        Assert.Null(engineer.Route);
+        Assert.Equal(0, output.Controls.Throttle);
+        Assert.Empty(world.Throws);
+    }
+
     [Fact]
     public void AmericanSwitchbackWaitsForPipeRechargeBeforeTakingPowerAgain()
     {

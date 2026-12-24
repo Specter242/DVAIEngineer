@@ -1427,7 +1427,14 @@ namespace AIEngineer.Diagnostics
             TrainCar unowned = null;
             foreach (var yard in Dispatch.Yards(world.Network, from))
             {
-                var spot = yard.Tracks.Find(t => t.Length > 80 && !world.Occupancy.IsOccupied(t.Track, int.MinValue));
+                // Lying clearly east and west, for the coupling buttons' order.
+                var spot = yard.Tracks.Find(t =>
+                {
+                    if (t.Length <= 80 || world.Occupancy.IsOccupied(t.Track, int.MinValue))
+                        return false;
+                    var d = world.Network.MapPointAt(new TrackPosition(t.Track, t.Length)) - world.Network.MapPointAt(new TrackPosition(t.Track, 0));
+                    return Mathf.Abs(d.x) > 2 * Mathf.Abs(d.y);
+                });
                 if (spot == null)
                     continue;
                 var flat = TrainCarType.FlatbedEmpty.ToV2();
@@ -1645,6 +1652,16 @@ namespace AIEngineer.Diagnostics
             var back = UI.Tablet.TabletMap.PageShown;
             (yard != overview && back == overview ? (Action<string, string>)Pass : Fail)("tablet up a level", $"yard letter slot {letterSlot}: {overview} to {yard}; pressed again: {back}");
             var car = cut != null && cut.Count > 0 ? cut[0] : null;
+            // West stays on the left whichever end of the cut is picked.
+            foreach (var tapped in car != null ? new[] { cut[0], cut[cut.Count - 1] } : new TrainCar[0])
+            {
+                var shown = UI.Tablet.TabletMap.PickForTest(tapped);
+                var west = UI.Tablet.TabletMap.VerbForTest("Couple, west end");
+                var east = UI.Tablet.TabletMap.VerbForTest("Couple, east end");
+                SaveScreen(screen, tapped == cut[0] ? "tablet-couple-first" : "tablet-couple-last");
+                Check("tablet west first", shown && west == 0 && east == 1, $"{tapped.ID} picked {shown}: west button {west}, east button {east}");
+                UI.Tablet.TabletMap.Unpick();
+            }
             // The cut, pressed on the map where it is drawn, through the map's press.
             var picked = false;
             if (car != null && UI.Tablet.TabletMap.PickForTest(car))

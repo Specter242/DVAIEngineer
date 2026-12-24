@@ -928,8 +928,10 @@ namespace AIEngineer.UI.Tablet
             var network = world.Network;
             var here = network.MapPointAt(p);
             var near = (network.MapPointAt(cut.Ends[0].Position) - here).sqrMagnitude <= (network.MapPointAt(cut.Ends[1].Position) - here).sqrMagnitude ? 0 : 1;
+            // Keep west on the left regardless of where the cut was tapped.
+            var first = cut.EndNames[near] == "east" ? 1 - near : near;
             var list = new List<Verb>();
-            foreach (var end in new[] { near, 1 - near })
+            foreach (var end in new[] { first, 1 - first })
             {
                 var side = end == 0 ? CutSide.End0 : CutSide.End1;
                 var label = $"Couple, {cut.EndNames[end]} end";

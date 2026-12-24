@@ -206,7 +206,9 @@ press **Release** on Engineers. Paying alone never sends it away.
 
 - **Stop:** the leading end stops at the waypoint.
 - **Couple:** runs on up to ten car lengths past the waypoint to the cars
-  standing there, couples at walking pace, and releases their hand brakes.
+  standing there, couples at walking pace, and leaves their hand brakes set. The engineer
+  releases them when the train is ready to leave. Release them yourself if
+  you drive it away.
 - **Leave N:** stops at the waypoint and cuts off the N cars at the end of
   the train away from the loco, setting their hand brakes.
 

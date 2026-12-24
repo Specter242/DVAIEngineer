@@ -82,6 +82,136 @@ public class SlowAirTests
         return new Run(train.Position, maxOver, time, train.EaseOffsWhileMoving, output.TrainBrake, stopAt, train.EaseOffs);
     }
 
+    [Theory]
+    [InlineData(-0.009, 37, true)]
+    [InlineData(-0.013, 70, true)]
+    [InlineData(-0.013, 37, false)]
+    [InlineData(-0.016, 70, false)]
+    [InlineData(-0.025, 37, false)]
+    [InlineData(-0.009, 15, false)]
+    public void SteamBailsOnAShortCutOnlyWithRoomAndAnEasingGrade(double grade, double room, bool bail)
+    {
+        var controller = new SpeedController();
+        var caps = SlowFreight;
+        caps.ContinuousThrottle = caps.ManualLapLocoBrake = true;
+        var input = new ControlInput
+        {
+            Dt = 0.2, Speed = 3, Target = 2, ToStop = 125, Uphill = -0.016,
+            ChestKnown = true, ChestPressure = 2, FeedPressure = 14, CarCount = 6,
+            LocoMassShare = 0.4,
+        };
+        Assert.True(controller.Update(input, caps).TrainBrake > 0);
+        input.CarBrakesApplied = input.BrakesDragging = true;
+        input.LocoBrakeCylinderShare = 0.67;
+        input.Uphill = grade;
+        input.ToStop = room;
+        input.Target = 1.7;
+        input.Speed = 0.45;
+        ControlOutput output = default;
+        for (var i = 0; i < 30; i++)
+        {
+            input.Speed -= 0.008;
+            output = controller.Update(input, caps);
+        }
+        Assert.Equal(bail, output.BailOff);
+        Assert.True(output.TrainBrake > 0);
+        if (bail) Assert.Equal(0, output.Throttle);
+    }
+
+    [Fact]
+    public void DownhillCrawlBetweenStandingAndBailSpeedsCanRecover()
+    {
+        var controller = new SpeedController();
+        var caps = SlowFreight;
+        caps.ContinuousThrottle = caps.ManualLapLocoBrake = true;
+        var input = new ControlInput
+        {
+            Dt = 0.2, Speed = 3, Target = 2, ToStop = 90, Uphill = -0.009,
+            ChestKnown = true, ChestPressure = 2, FeedPressure = 14,
+        };
+        Assert.True(controller.Update(input, caps).TrainBrake > 0);
+        input.Speed = 0.075;
+        input.LocoBrakeCylinderShare = 0.67;
+        input.CarBrakesApplied = input.BrakesDragging = true;
+        for (var i = 0; i < 25; i++)
+            controller.Update(input, caps);
+        var recovery = controller.Update(input, caps);
+        Assert.True(recovery.TrainBrake > 0);
+        Assert.InRange(recovery.Throttle, 0.01, 0.10);
+    }
+
+    [Fact]
+    public void SteamLetsGravityStartTheSwitchMoveBeforePoweringAgainstASet()
+    {
+        var controller = new SpeedController();
+        var caps = SlowFreight;
+        caps.ContinuousThrottle = true;
+        var input = new ControlInput
+        {
+            Dt = 0.2, Speed = 0.036, Target = 3.9, ToStop = 141, Uphill = -0.016,
+            LocoBrakeCylinderShare = 1, ChestKnown = true, ChestPressure = 1.1, FeedPressure = 14,
+        };
+        for (var i = 0; i < 20; i++)
+            Assert.Equal(0, controller.Update(input, caps).Throttle);
+        for (var i = 0; i < 40; i++)
+        {
+            input.LocoBrakeCylinderShare = 0;
+            input.Speed += 0.03;
+            Assert.Equal(0, controller.Update(input, caps).Throttle);
+        }
+        input.CarBrakesApplied = true;
+        for (var i = 0; i < 30; i++)
+            Assert.InRange(controller.Update(input, caps).Throttle, 0, 0.1);
+        Assert.True(controller.Update(input, caps).Throttle > 0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SteamSwitchingWaitsForAirBeforeOpeningTheRegulator(bool preferIndependent)
+    {
+        var controller = new SpeedController();
+        var caps = SlowFreight;
+        caps.ContinuousThrottle = true;
+        caps.PreferIndependent = preferIndependent;
+        var input = new ControlInput
+        {
+            Dt = 0.2, Target = 4.57, ToStop = 217, Uphill = 0.01375, BrakesDragging = true,
+            CarBrakesApplied = true, ChestKnown = true, ChestPressure = 1, FeedPressure = 14.2,
+            TrainMass = 63_474, GripForce = 61_784,
+        };
+        for (var i = 0; i < 275; i++)
+        {
+            var hold = controller.Update(input, caps);
+            Assert.Equal(0, hold.Throttle);
+            Assert.Equal(1, hold.LocoBrake);
+            Assert.Equal(0, hold.TrainBrake);
+        }
+        input.BrakesDragging = input.CarBrakesApplied = false;
+        var build = controller.Update(input, caps);
+        Assert.True(build.Throttle > 0);
+        Assert.Equal(1, build.LocoBrake);
+        Assert.Equal(0, build.TrainBrake);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(0.014)]
+    public void CoastsWhileCarsVentDuringASwitchingMove(double grade)
+    {
+        var controller = new SpeedController();
+        var input = new ControlInput
+        {
+            Dt = 0.2, Speed = 1.5, Target = 2.5, ToStop = 70, Uphill = grade,
+            BrakesDragging = true, CarBrakesApplied = true,
+        };
+        for (var i = 0; i < 40; i++)
+            Assert.Equal(0, controller.Update(input, SlowFreight).Throttle);
+        // An auxiliary reservoir still filling is distinct from a brake dragging.
+        input.CarBrakesApplied = false;
+        Assert.True(controller.Update(input, SlowFreight).Throttle > 0);
+    }
+
     [Fact]
     public void ItStopsAtTheMarkEasingTheBrakeOnlyToLetItGoAtTheEnd()
     {

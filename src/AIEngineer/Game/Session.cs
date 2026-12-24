@@ -1879,7 +1879,11 @@ namespace AIEngineer.Game
                 length += car.InterCouplerDistance;
                 var isPower = IsPower(car);
                 if (isPower)
+                {
                     power++;
+                    if (CarTypes.IsTender(car.carLivery))
+                        state.TenderCars++;
+                }
                 else
                     hasCars = true;
                 if (car.derailed)
@@ -2448,8 +2452,7 @@ namespace AIEngineer.Game
             var coupler = EndCoupler(end);
             if (set == null || coupler == null || coupler.IsCoupled())
                 return;
-            // The scan can be half a second old. Check the actual coupler before the
-            // stock call, which also takes the hand brakes off the cars it joins.
+            // The scan can be half a second old. Check the actual coupler first.
             var target = coupler.GetFirstCouplerInRange(1.5f);
             if (target == null || target.train.trainset?.id != targetOwner || Mathf.Abs(target.train.GetForwardSpeed()) > World.MovingSpeed)
                 return;
@@ -2460,7 +2463,10 @@ namespace AIEngineer.Game
             }
             var pickedUp = target.train.trainset.cars.Count;
             var was = set.id;
-            CouplerLogic.CoupleFirstInRange(coupler, 1.5f, releaseHandbrakesOnCoupledCars: true);
+            // The stock convenience release happens on contact, before the
+            // new train's mass, brake pipe or direction of travel is known.
+            // Leave the cut secured until the departure check owns the release.
+            CouplerLogic.CoupleFirstInRange(coupler, 1.5f, releaseHandbrakesOnCoupledCars: false);
             if (coupler.coupledTo != target)
                 return;
             Engineer.ConfirmCoupling();

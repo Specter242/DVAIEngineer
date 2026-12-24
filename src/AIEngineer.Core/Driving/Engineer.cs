@@ -27,6 +27,9 @@ namespace AIEngineer.Core.Driving
         /// <summary>How many of those cars are power (locos, tenders, slugs); the engineer's own loco is always one, so 0 reads as 1.</summary>
         public int PowerCars;
 
+        /// <summary>Tenders count toward train length and braking, but never contribute tractive effort.</summary>
+        public int TenderCars;
+
         /// <summary>Whether the car at the end away from the loco is power too: then neither way is shoving.</summary>
         public bool PowerAtFarEnd;
 
@@ -922,16 +925,21 @@ namespace AIEngineer.Core.Driving
         // Even on dry rail a heavy train can roll back during the long
         // cylinder release. Use the same holding margin as for a descent.
         private bool NeedsUphillHold(TrainState train, double uphill) =>
-            train.Controls.SlowAir && train.Controls.HasTrainBrake && !train.Controls.ContinuousThrottle
+            train.Controls.SlowAir && train.Controls.HasTrainBrake && (train.Steam || !train.Controls.ContinuousThrottle)
             && uphill >= Tuning.GradeStartFrom && train.HandbrakeCars > 0
             && (Adhesion(train) < Tuning.PoorRailAdhesion || IndependentHold(LocoShare(train)) < RequiredHold(uphill));
 
         // GripShare is the highest reading across engines, so it only
         // measures the whole pull directly on a single powered engine.
-        private bool ProvePullBeforeRelease(TrainState train, double uphill) =>
+        private bool ProvePullBeforeRelease(TrainState train, double uphill, ConsistEnd? toward) =>
             train.HandbrakesOn > 0 && train.AirKnown && !NeedCharge(train) && CylindersReleased(train)
-            && NeedsUphillHold(train, uphill) && !Controls(train).PreferIndependent
-            && train.HasMotorCurrent && train.PowerCars == 1 && train.TrainMass > 0 && train.GripForce > 0;
+            && NeedsUphillHold(train, uphill) && train.PowerCars - train.TenderCars == 1
+            && train.TrainMass > 0 && train.GripForce > 0
+            // The grip reading is unsigned. Residual pull before the reverser
+            // changes ends does not prove the engine can hold the new way.
+            && (train.Steam ? toward.HasValue && train.Reverser == toward
+                && train.SteamFeed > 1 && !double.IsNaN(train.SteamChest)
+                : train.HasMotorCurrent && !Controls(train).PreferIndependent);
 
         private bool DepartureWait(TrainState train, double uphill, double speed) =>
             controller.DepartureWaiting || Math.Abs(speed) < StandingSpeed || train.HandbrakesOn > 0
@@ -947,7 +955,7 @@ namespace AIEngineer.Core.Driving
             || (lingerAccepted == train.CarCount && train.CarCylinderMax < Settings.LingeringCylinder);
 
         /// <summary>
-        /// Freight-car hand brakes to hold a grade during recharge. Heavy or wet notched
+        /// Freight-car hand brakes to hold a grade during recharge. Heavy or wet
         /// starts also need them until the car cylinders have released.
         /// </summary>
         public int NeededHoldHandbrakes(TrainState train, double uphill, bool downhill, int extra = 0)
@@ -1542,6 +1550,20 @@ namespace AIEngineer.Core.Driving
                 return;
             }
 
+            // A switchback's mark includes spare room beyond the points. If the train
+            // has almost stopped already, avoid a second start just to use up the margin.
+            var pulledClear = false;
+            var tailFouls = false;
+            if (!lastLeg && leg.EndsInReversal && obstruction == EngineerReason.None
+                && legEnd - progress <= Conductor.ReversalWindow && Math.Abs(speed) < 0.15)
+            {
+                var back = route.Legs[legIndex + 1];
+                var tail = back.Leader == ConsistEnd.A ? train.EndA : train.EndB;
+                var outward = back.Leader == ConsistEnd.A ? train.OutwardA : train.OutwardB;
+                pulledClear = ClearToReverse(back, tail, outward, world, out tailFouls);
+                if (pulledClear)
+                    stopAt = Math.Min(stopAt, progress);
+            }
             StopAt = stopAt;
             // On direct-release air the train may reach a steep stop before
             // it has held a steady brake long enough to measure the grade.
@@ -1575,8 +1597,9 @@ namespace AIEngineer.Core.Driving
                 ToStop = stopAt - progress,
                 Dt = dt,
                 BrakesDragging = !AirReady(train, downhill),
+                CarBrakesApplied = !CylindersReleased(train),
                 HandbrakesOn = train.HandbrakesOn > 0,
-                ProvePull = ProvePullBeforeRelease(train, uphill),
+                ProvePull = ProvePullBeforeRelease(train, uphill, output.Toward),
                 HoldForHandbrakes = holdForHandbrakes,
                 PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
@@ -1619,8 +1642,17 @@ namespace AIEngineer.Core.Driving
             // Cars standing on the waypoint, or just past it: alongside them is as near as it gets.
             var carsAtWaypoint = lastLeg && !coupling && obstruction == EngineerReason.CarsAhead && !world.Occupancy.IsMoving(obstacleOwner)
                 && (obstacle >= legEnd - 1 || world.Occupancy.IsOccupiedBy(wp.Position.Track, wp.Position.Offset - 1, wp.Position.Offset + 1, obstacleOwner));
-            if (stopped && atStop && (stopAt >= legEnd - 0.01 || carsAtWaypoint))
+            if (stopped && atStop && (pulledClear || stopAt >= legEnd - 0.01 || carsAtWaypoint))
             {
+                // With the slack stretched out the tail can still be on the old
+                // branch at the nominal mark. Plan the rest of the pull from here.
+                if (tailFouls)
+                {
+                    output.Controls = Hold(train);
+                    Replan();
+                    Status = "Replanning to pull clear";
+                    return;
+                }
                 blockedSince = double.NaN;
                 legIndex++;
                 pieceHint = 0;
@@ -1750,6 +1782,33 @@ namespace AIEngineer.Core.Driving
             }
         }
 
+        private bool ClearToReverse(RouteLeg back, TrackPosition tail, TrackDirection outward, IEngineerWorld world, out bool tailFouls)
+        {
+            tailFouls = !back.TryLocate(tail, 0, 0, out var at, out var piece);
+            if (tailFouls)
+                return false;
+            // Only shorten a pull onto the common stem. A coupler on either branch
+            // may still foul the other even when it is well past the switch blades.
+            for (var i = 0; i < back.Switches.Count; i++)
+            {
+                var sw = back.Switches[i];
+                if (sw.AtDistance <= back.StartOverlap)
+                    continue;
+                if (sw.AtDistance - back.StartOverlap > Conductor.ReversalWindow + 0.01)
+                    return false;
+                var junction = world.Graph.Junction(sw.Junction);
+                if (tail.Track != junction.StemTrack || outward.ExitEnd() != junction.StemEnd
+                    || back.Pieces[piece].Direction != outward || world.SelectedBranch(sw.Junction) == sw.Branch)
+                    return false;
+                var gap = Math.Min(sw.AtDistance - at, Math.Abs(tail.Offset - world.Graph.OffsetOf(tail.Track, junction.StemEnd)));
+                tailFouls = gap <= Interlocking.FoulingDistance;
+                return gap >= Interlocking.FoulingDistance + 1
+                    && world.CanThrow(sw.Junction, owner) && !world.PointsOccupied(sw.Junction)
+                    && !Fouling.OtherBranchesFouled(world.Graph, world.Occupancy, sw.Junction, sw.Branch, owner);
+            }
+            return false;
+        }
+
         /// <summary>
         /// The run in to a coupling: the braking curve down to coupling
         /// speed at the cars, then on at that speed until the couplers meet,
@@ -1796,8 +1855,9 @@ namespace AIEngineer.Core.Driving
                     Tight = gap <= CoupleRunIn + reach,
                     Dt = dt,
                     BrakesDragging = !AirReady(train, downhill),
+                    CarBrakesApplied = !CylindersReleased(train),
                     HandbrakesOn = train.HandbrakesOn > 0,
-                    ProvePull = ProvePullBeforeRelease(train, uphill),
+                    ProvePull = ProvePullBeforeRelease(train, uphill, output.Toward),
                     HoldForHandbrakes = holdForHandbrakes,
                     PipeEmptyForBrake = pipeEmptyForBrake,
                     Slipping = train.Slipping,
@@ -2551,8 +2611,9 @@ namespace AIEngineer.Core.Driving
                 Halt = cap <= 0.01,
                 Dt = dt,
                 BrakesDragging = !AirReady(train, downhill),
+                CarBrakesApplied = !CylindersReleased(train),
                 HandbrakesOn = train.HandbrakesOn > 0,
-                ProvePull = ProvePullBeforeRelease(train, uphill),
+                ProvePull = ProvePullBeforeRelease(train, uphill, output.Toward),
                 HoldForHandbrakes = holdForHandbrakes,
                 PipeEmptyForBrake = pipeEmptyForBrake,
                 Slipping = train.Slipping,
@@ -3051,8 +3112,18 @@ namespace AIEngineer.Core.Driving
             // On a grade, keep the hand brakes set while charging and releasing the cars' air so a
             // heavy consist can't creep away before it is ready to depart. Once charged and released,
             // let them off with the independent brake still held full on.
-            if (train.HandbrakesOn > 0 && ((!needCharge && cylindersReady) || Math.Abs(train.RiseTowardA) < controller.Tuning.GradeStartFrom))
-                output.ReleaseHandbrakes = !ProvePullBeforeRelease(train, uphill) || (controller.PullReady && !train.Supply.Interrupted());
+            var onGrade = Math.Abs(uphill) >= Tuning.GradeStartFrom;
+            // A manual-lap valve can be in apply for several seconds before
+            // the engine has any appreciable brake. Check the gauge as well.
+            var buildingIndependent = onGrade && train.Controls.ManualLapLocoBrake
+                && train.LocoBrakeCylinderShare >= 0 && train.LocoBrakeCylinderShare < 0.85;
+            var provingPull = ProvePullBeforeRelease(train, uphill, output.Toward);
+            var waitingForSteam = train.HandbrakesOn > 0 && train.Steam && NeedsUphillHold(train, uphill)
+                && train.PowerCars - train.TenderCars == 1 && !needCharge && cylindersReady
+                && !provingPull;
+            if (train.HandbrakesOn > 0 && !train.Supply.Interrupted() && TargetSpeed > 0.01
+                && !buildingIndependent && !waitingForSteam && (!onGrade || (!needCharge && cylindersReady)))
+                output.ReleaseHandbrakes = !provingPull || controller.PullReady;
             // Track charging progress so a shut angle cock or parted hose warns within ~90 s
             // without falsely warning on a long train that is steadily charging.
             if (needCharge)
@@ -3089,7 +3160,11 @@ namespace AIEngineer.Core.Driving
                 airWarned = true;
                 Note = $"its brakes haven't come off in {Settings.AirWaitWarning / 60:F0} minutes ({AirStatus(train, downhill).ToLowerInvariant()}): is a hose apart or an angle cock shut?";
             }
-            Status = controller.TakingUpPower ? "Taking up power against the brakes" : AirStatus(train, downhill);
+            Status = controller.TakingUpPower ? "Taking up power against the brakes"
+                : waitingForSteam && train.Reverser != output.Toward ? "Setting the reverser"
+                : waitingForSteam ? "Waiting for steam and a tractive force reading"
+                : buildingIndependent && train.HandbrakesOn > 0 && !needCharge && cylindersReady
+                    ? "Waiting for the independent brake to apply" : AirStatus(train, downhill);
             Reason = EngineerReason.Air;
             return true;
         }

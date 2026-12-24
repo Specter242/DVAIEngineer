@@ -1,5 +1,13 @@
 # AI Engineer: changelog
 
+## 0.21.1 (2026-12-23)
+
+- Fixed: hand brakes stay set on cars the engineer couples to until the train is ready to leave, so a cut on a grade no longer rolls away at pickup. If you take over after a pickup, release them yourself.
+- Fixed: before reversing at a switch, the engineer checks that the end of the train is clear, and pulls farther if it isn't.
+- Fixed: a steam engineer no longer stops to rest while a heavy train is still creeping forward.
+- With Realistic Brakes, steam engineers wait for the car brakes to release before pulling, and work the engine against them much less while switching.
+- Fixed: on the tablet map, the button to couple to a cut's west end is always on the left and the east end on the right.
+
 ## 0.21.0 (2026-12-23)
 
 - Hold and resume orders, preview jobs, queue waits and restore saved assignments from Engineers.

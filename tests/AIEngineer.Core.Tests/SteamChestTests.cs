@@ -98,6 +98,59 @@ public class SteamChestTests
     }
 
     [Fact]
+    public void ASteamCutStillGainingGroundDoesNotRestShortOfAReversal()
+    {
+        var controller = new SpeedController();
+        var caps = new ControlCapabilities { HasTrainBrake = true, SlowAir = true, ContinuousThrottle = true };
+        var input = new StandingSteam { Chest = 5 }.Input(180_000, 0.018, dragging: false);
+        input.Target = 1.2;
+        input.ToStop = 13;
+        input.Speed = 0.08;
+        for (var i = 0; i < 220; i++)
+        {
+            var output = controller.Update(input, caps);
+            input.ToStop -= input.Speed * input.Dt;
+            Assert.False(controller.Resting);
+            Assert.Equal(0, output.LocoBrake);
+            Assert.Equal(0, output.TrainBrake);
+        }
+        Assert.InRange(input.ToStop, 9, 10);
+    }
+
+    [Theory]
+    [InlineData(false, false)] // Net zero despite repeated forward strokes.
+    [InlineData(false, true)]  // Wheels turning at a stand.
+    [InlineData(true, false)]  // A traction motor still needs its cooldown at a crawl.
+    public void ASteamProgressResetDoesNotHideAStallOrDefeatMotorProtection(bool motor, bool spinning)
+    {
+        var controller = new SpeedController();
+        var input = new StandingSteam { Chest = 5 }.Input(180_000, 0.018, dragging: false);
+        input.ToStop = 11.2;
+        input.MotorCurrentKnown = motor;
+        input.Slipping = spinning;
+        for (var i = 0; i < 220 && !controller.Resting; i++)
+        {
+            input.Speed = spinning ? 0 : motor || i % 20 < 10 ? 0.08 : -0.08;
+            controller.Update(input, Freight);
+        }
+        Assert.True(controller.Resting);
+        var held = controller.Update(input, Freight);
+        Assert.Equal(0, held.Throttle);
+        Assert.Equal(1, held.LocoBrake);
+    }
+
+    [Fact]
+    public void StandingSpeedometerBiasDoesNotCountAsForwardProgress()
+    {
+        var controller = new SpeedController();
+        var input = new StandingSteam { Chest = 5 }.Input(180_000, 0.018, dragging: false);
+        input.Speed = 0.036;
+        for (var i = 0; i < 220 && !controller.Resting; i++)
+            controller.Update(input, Freight);
+        Assert.True(controller.Resting);
+    }
+
+    [Fact]
     public void ADieselTakesUpPowerAsBefore()
     {
         var controller = new SpeedController();

@@ -125,6 +125,8 @@ namespace AIEngineer.Core.Driving
         /// the controller takes no power until they're off.
         /// </summary>
         public bool BrakesDragging;
+        /// <summary>Cars still braking, distinct from a low pipe or charging reservoirs.</summary>
+        public bool CarBrakesApplied;
 
         /// <summary>
         /// The planner's target a brake delay ahead of the train, if
@@ -843,6 +845,8 @@ namespace AIEngineer.Core.Driving
         private bool curveWas;
         private double steadyFor;
         private double stalledFor;
+        private double steamStallRun;
+        private double downhillCoastFor;
         private double restUntil = double.NegativeInfinity;
         // How long the loco brake has had the last meters without slowing the train.
         private double notSlowingFor;
@@ -1018,6 +1022,7 @@ namespace AIEngineer.Core.Driving
             bailLatchedOff = false;
             heldDescentFor = 0;
             departureWait = false;
+            downhillCoastFor = 0;
             rollReapply = false;
             waitCreepMeters = 0;
             RollingDuringAirWait = false;
@@ -1377,6 +1382,18 @@ namespace AIEngineer.Core.Driving
             var output = new ControlOutput();
             var speed = input.Speed;
             clock += input.Dt;
+            // A steam cut can crawl through several strokes without ever reaching
+            // the motor stall reset speed. Count signed train motion, including
+            // rollback between pulls, before any brake or slip handling returns.
+            // The speedometer can report +0.036 m/s on a secured, stationary
+            // consist. Ignore forward readings in the standing band.
+            steamStallRun = stalledFor > 0 && chest.Known && !input.MotorCurrentKnown
+                ? steamStallRun + (speed >= Engineer.StandingSpeed || speed < 0 ? speed * input.Dt : 0) : 0;
+            if (steamStallRun >= 0.5 && !input.Slipping)
+            {
+                steamStallRun = stalledFor = 0;
+                Stalls = 0;
+            }
             PullReady = false;
             if (speed >= t.StandingBelow || input.Halt || input.Uphill < t.GradeStartFrom)
                 GuardedStart = false;
@@ -1634,13 +1651,15 @@ namespace AIEngineer.Core.Driving
 
             // A charged train can start with only the independent holding it.
             // Build pull before releasing it even when there is no pipe wait.
-            if (slow && !departureWait && input.Uphill >= t.GradeStartFrom && input.Target > 0.01
+            var steamAir = input.ChestKnown && caps.SlowAir && caps.HasTrainBrake;
+            if ((slow || steamAir) && !departureWait && input.Uphill >= t.GradeStartFrom && input.Target > 0.01
                 && !input.Halt && (gradeStart == GradeStart.Against
                     || (gradeStart == GradeStart.None && throttle <= 0 && speed > -t.StandingBelow && speed < 0.05)))
                 departureWait = true;
 
             if (departureWait)
             {
+                downhillCoastFor = 0;
                 braking = false;
                 WaitingForAir = true;
                 var uphillStart = caps.HasTrainBrake && input.Uphill >= t.GradeStartFrom && !input.HandbrakesOn && !input.HoldForHandbrakes;
@@ -1656,7 +1675,7 @@ namespace AIEngineer.Core.Driving
                 else if (Math.Abs(speed) >= t.AirWaitRollReapplySpeed
                     // An uphill cut already rolling against its hand brakes
                     // must stop before we let them off to take up power.
-                    || (slow && !caps.ContinuousThrottle
+                    || ((steamAir || (slow && !caps.ContinuousThrottle))
                         && input.Uphill >= t.GradeStartFrom && speed <= -Engineer.StandingSpeed
                         && input.HandbrakesOn && !input.HoldForHandbrakes))
                     rollReapply = true;
@@ -1699,7 +1718,7 @@ namespace AIEngineer.Core.Driving
                         LocoBrake = 1,
                     };
                 }
-                if (input.ProvePull && slow && input.Target > 0.01 && !input.Halt && !input.PowerCut)
+                if (input.ProvePull && (slow || steamAir) && input.Target > 0.01 && !input.Halt && !input.PowerCut)
                 {
                     GuardedStart = true;
                     airSet = 0;
@@ -1716,7 +1735,8 @@ namespace AIEngineer.Core.Driving
                         CantMove = CantMove.Power;
                     else if (input.Slipping || (overGrip && !(wet && sand && throttle > 0)))
                         CantMove = CantMove.Grip;
-                    else if (!overGrip && pull >= hold && throttle > 0)
+                    // A steam regulator can already be shut with the chest full.
+                    else if (!overGrip && pull >= hold && (throttle > 0 || (steamAir && input.ChestPressure > 1)))
                     {
                         // Keep the proven notch through the handoff instead
                         // of asking for another notch on the release tick.
@@ -1736,7 +1756,7 @@ namespace AIEngineer.Core.Driving
                     }
                     else if (!overGrip && gradeStart != GradeStart.Releasing)
                     {
-                        var takeUp = TakeUpPower(input, slow, caps.ContinuousThrottle);
+                        var takeUp = TakeUpPower(input, true, caps.ContinuousThrottle);
                         TakingUpPower = true;
                         takeUp.Sand = sand && takeUp.Throttle > 0;
                         return takeUp;
@@ -1752,6 +1772,15 @@ namespace AIEngineer.Core.Driving
                     throttle = integral = 0;
                     return Held(caps, firm: true, speed: speed, grade: input.Uphill);
                 }
+                // Don't spend a long recharge working steam against the brakes.
+                // A vulnerable cut is secured above. The light engine holds on
+                // the independent, then takes up its chest once the cars are free.
+                if (steamAir && uphillStart && input.BrakesDragging && !input.HandbrakesOn)
+                {
+                    throttle = integral = airSet = 0;
+                    gradeStart = GradeStart.None;
+                    return new ControlOutput { LocoBrake = 1 };
+                }
                 if (uphillStart)
                 {
                     // No speed asked for yet (an order's first tick): the brakes stay on, never let off unpowered.
@@ -1762,7 +1791,7 @@ namespace AIEngineer.Core.Driving
                         gradeStart = GradeStart.None;
                         return new ControlOutput { LocoBrake = 1, TrainBrake = slow ? airSet : holdHard ? 1 : t.HoldTrainBrake };
                     }
-                    return TakeUpPower(input, slow, caps.ContinuousThrottle);
+                    return TakeUpPower(input, slow || steamAir, caps.ContinuousThrottle);
                 }
                 throttle = 0;
                 integral = 0;
@@ -2135,6 +2164,55 @@ namespace AIEngineer.Core.Driving
                         wanted = t.AirStretchMax;
                     }
                 }
+                // An engine and tender can be more than a third of a short
+                // cut. With a settled set on an easing grade, if the cars are
+                // already braking and the train is falling well below the curve,
+                // bail the engine before trying to pull against its cylinders.
+                var bailShortCut = slow && steamAir && caps.ManualLapLocoBrake
+                    && !input.SteepStop && !input.Tight && !input.Hold && !input.Halt
+                    && !bailLatchedOff && !input.WheelSliding && !input.LocoWheelSliding
+                    && input.LocoMassShare > 0 && input.LocoMassShare <= 0.6
+                    && airSet > 0.01 && airSet < 0.8 && input.CarBrakesApplied
+                    && clock - airSetAt >= build
+                    // Farther out, a train already losing speed on a moderate
+                    // grade has room to let the engine go before it stalls.
+                    && (input.Uphill >= -0.012 || (input.Uphill > -0.015
+                        && input.ToStop > Engineer.CoupleRunIn && acceleration < -0.03))
+                    && input.ToStop > 20 && input.ToStop <= t.AirLetGoFar
+                    && speed >= t.StandingBelow && speed < 2 && shortfall > 0.6 && acceleration < 0.01;
+                // At switching speed on level or rising track let a needless
+                // reduction go, then coast while the cylinders actually vent.
+                // Keep the separate descent and final-stop protections intact.
+                if (caps.SlowAir && caps.HasTrainBrake && !input.SteepStop && !downhillAirSet
+                    && input.Uphill >= 0 && speed >= 0 && speed < 3 && !input.Halt && !input.PowerCut)
+                {
+                    if (airSet > 0 && wanted > 0 && shortfall > 0.2 && !gradeAhead)
+                    {
+                        airSet = 0;
+                        airSetAt = clock;
+                    }
+                    if (input.CarBrakesApplied || airSet > 0)
+                        wanted = integral = 0;
+                }
+                // Let gravity start a short downhill move. Opening the regulator
+                // as the independent vents fills the chest just as the first
+                // reduction is needed. Allow a small pull if the cut slows or
+                // won't roll, without winding up power against a retained set.
+                if (steamAir && input.Uphill < -t.AirGradeFrom && speed >= 0
+                    && (input.Tight || input.ToStop <= t.AirLetGoFar))
+                {
+                    downhillCoastFor = acceleration > t.StallAcceleration ? 0 : downhillCoastFor + input.Dt;
+                    if (downhillCoastFor < t.AirUrgentWait || shortfall <= 0.2
+                        || (speed < t.StandingBelow && input.LocoBrakeCylinderShare > 0.2
+                            && airSet <= 0.01 && downhillCoastFor < t.AirStepWait))
+                        wanted = integral = 0;
+                    else if (input.CarBrakesApplied || airSet > 0 || input.LocoBrakeCylinderShare > 0.2)
+                        wanted = integral = Math.Min(wanted, 0.10);
+                }
+                else
+                    downhillCoastFor = 0;
+                if (bailShortCut && input.LocoBrakeCylinderShare > 0.1)
+                    wanted = integral = 0;
                 // After letting go of a steep-downgrade set inside AirLetGoFar of a stop, glide in rather
                 // than opening heavy throttle back up while car cylinders release and reservoirs are low.
                 var glideSpeed = !caps.GraduatedRelease && !caps.EuropeanCars && input.ToStop <= 75
@@ -2415,7 +2493,7 @@ namespace AIEngineer.Core.Driving
                         && airSet >= 0.99 && !input.WheelSliding && !input.LocoWheelSliding && throttle <= 0)
                         output.LocoBrake = 1;
                     else if (airSet > 0.01 && !bailLatchedOff && !input.Hold && !input.Tight && input.ToStop > 0
-                        && Math.Abs(speed) >= t.StandingBelow && input.LocoMassShare <= t.BailMaxLocoMassShare)
+                        && Math.Abs(speed) >= t.StandingBelow && (input.LocoMassShare <= t.BailMaxLocoMassShare || bailShortCut))
                         output.BailOff = true;
                 }
                 // Rolling back against the way it should go: hold it on the loco brake until power takes it.
