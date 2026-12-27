@@ -10,6 +10,10 @@ Comms Tablet's Engineers app, or the Comms Radio.
 How to play it: [PLAYER-README.md](PLAYER-README.md) (the zip carries it as
 `README.md`). Version history: [CHANGELOG.md](CHANGELOG.md).
 
+**0.21.2 (December 27, 2026)** uses partial sand on locomotives with adjustable
+sanders, including during braking. Automated checks cover both adjustable
+and on/off sanders. This update has not been tested in game.
+
 ## Install
 
 Download the installable ZIP from

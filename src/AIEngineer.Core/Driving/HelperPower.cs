@@ -100,7 +100,8 @@ namespace AIEngineer.Core.Driving
     {
         public double Throttle;
         public double LocoBrake;
-        public bool Sand;
+        public float SandAmount;
+        public bool Sand { get => SandAmount > 0; set => SandAmount = value ? 1f : 0f; }
 
         /// <summary>Desired helper direction (true = helper's front, false = back); null leaves the reverser alone.</summary>
         public bool? Forward;
@@ -216,7 +217,7 @@ namespace AIEngineer.Core.Driving
             }
 
             var throttleWas = throttle;
-            var sand = false;
+            var sandAmount = 0f;
             if (wanted <= 0.001)
             {
                 throttle = 0;
@@ -348,10 +349,11 @@ namespace AIEngineer.Core.Driving
                     sandBurstUntil = clock + t.SandBurst;
                     sandCooldownUntil = sandBurstUntil + t.SandCooldown;
                 }
-                sand = input.Slipping
-                    || (!input.Standing && !input.PowerCut && (
-                        (clock < slip.SandUntil && (throttle > 0.01 || wanted > 0.05))
-                        || (!lowSand && throttle > 0.01 && clock < sandBurstUntil)));
+                if (input.Slipping || (!input.Standing && !input.PowerCut
+                    && clock < slip.SandUntil && (throttle > 0.01 || wanted > 0.05)))
+                    sandAmount = 1f;
+                else if (!input.Standing && !input.PowerCut && !lowSand && throttle > 0.01 && clock < sandBurstUntil)
+                    sandAmount = SandControl.PreventiveBurst(adhesion, unsandedGrip);
             }
 
             double? steamReverser = null;
@@ -381,7 +383,7 @@ namespace AIEngineer.Core.Driving
             {
                 Throttle = Clamp(throttle, 0, 1),
                 LocoBrake = 0,
-                Sand = sand,
+                SandAmount = sandAmount,
                 Forward = ownForward,
                 SteamReverser = steamReverser,
                 Limit = limit,

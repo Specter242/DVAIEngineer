@@ -15,6 +15,21 @@ namespace AIEngineer.Game
         private static readonly List<MultipleUnitModule> Queue = new List<MultipleUnitModule>(16);
         private static readonly HashSet<MultipleUnitModule> Seen = new HashSet<MultipleUnitModule>();
 
+        /// <summary>MU forwards one setting to every unit. Can we rely on the same cab spec throughout?</summary>
+        public static bool SameCabThroughout(TrainCar root)
+        {
+            if (root.muModule == null)
+                return true;
+            Walk(root.muModule);
+            for (var i = 1; i < Queue.Count; i++)
+            {
+                var partner = Queue[i]?.train;
+                if (partner == null || partner.carLivery != root.carLivery)
+                    return false;
+            }
+            return true;
+        }
+
         /// <summary>True if <paramref name="a"/> and <paramref name="b"/> share any MU link (cable, wireless channel, or chain of both).</summary>
         public static bool AreLinked(TrainCar a, TrainCar b)
         {

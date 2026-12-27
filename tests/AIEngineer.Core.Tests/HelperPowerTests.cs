@@ -262,14 +262,14 @@ public class HelperPowerTests
         inp.UnsandedGripShare = 0.95;
         inp.GripShare = 0.95;
         var sandy = h.Tick(inp);
-        Assert.True(sandy.Sand);
+        Assert.Equal(0.5f, sandy.SandAmount);
 
         // Active wheelslip cuts throttle immediately, holds sand on, and sets a recovery ceiling.
         inp.Slipping = true;
         inp.SlipLevel = 0.5;
         var slip1 = h.Tick(inp);
         Assert.True(slip1.Throttle < sandy.Throttle - 0.1);
-        Assert.True(slip1.Sand);
+        Assert.Equal(1f, slip1.SandAmount);
         Assert.Equal(HelperLimit.WheelSlip, slip1.Limit);
 
         // After slip stops, throttle stays capped during hold window instead of jumping back to 0.8.
@@ -279,7 +279,7 @@ public class HelperPowerTests
         inp.GripShare = 0.4;
         var after = h.Tick(inp);
         Assert.Equal(slip1.Throttle, after.Throttle, 3);
-        Assert.True(after.Sand); // post-slip sand still running
+        Assert.Equal(1f, after.SandAmount); // post-slip sand still running
     }
 
     [Fact]

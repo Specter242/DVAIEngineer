@@ -1,5 +1,9 @@
 # AI Engineer: changelog
 
+## 0.21.2 (2026-12-27)
+
+- On locomotives with adjustable sanders, the engineer now uses less sand when a light application is enough. Full sand is still available when grip is poor.
+
 ## 0.21.1 (2026-12-23)
 
 - Fixed: hand brakes stay set on cars the engineer couples to until the train is ready to leave, so a cut on a grade no longer rolls away at pickup. If you take over after a pickup, release them yourself.

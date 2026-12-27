@@ -623,7 +623,7 @@ public class GradeStartTests
         Assert.False(output.Sand);
         // Right at the dry adhesion limit (>= SandGripOn = 0.94): fires a short non-latching burst (2.0 s).
         output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.95, UnsandedGripShare = 0.95 }, Freight);
-        Assert.True(output.Sand);
+        Assert.Equal(0.5f, output.SandAmount);
         // Still inside the 2.0 s burst: holds on even after sand lowers GripShare.
         for (var i = 0; i < 8; i++)
             output = controller.Update(new ControlInput { Speed = 5, Target = 11, ToStop = double.PositiveInfinity, Dt = 0.2, GripShare = 0.60, UnsandedGripShare = 0.95 }, Freight);

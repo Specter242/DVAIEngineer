@@ -214,6 +214,7 @@ namespace AIEngineer.Game
         private readonly ControlHand dynamicBrake;
         private readonly ControlHand reverser;
         private readonly OverridableBaseControl sander;
+        private readonly SandControl sandControl;
         private readonly HornControl horn;
 
         // After something else eased the throttle (wheel-slip protection): no more than this until then.
@@ -248,6 +249,9 @@ namespace AIEngineer.Game
             dynamicBrake = new ControlHand(overrider?.DynamicBrake);
             reverser = new ControlHand(overrider?.Reverser);
             sander = overrider?.Sander;
+            if (sander != null && loco.carLivery != null)
+                sandControl = ReadSander(loco.carLivery.interiorPrefab, sander.portId)
+                    ?? ReadSander(loco.carLivery.externalInteractablesPrefab, sander.portId) ?? default;
             horn = overrider?.Horn;
             hands = new[]
             {
@@ -421,7 +425,36 @@ namespace AIEngineer.Game
 #endif
         /// <summary>The throttle (a steam loco's regulator), 0 to 1.</summary>
         public float Throttle => throttle.Value;
-        public bool Sanding => sander != null && sander.Value > 0.5f;
+        public bool Sanding => sander != null && sander.Value > 0.01f;
+
+        // Follow BaseControlsOverrider's prefab lookup even with the cab unloaded.
+        // IsNotched alone is false for buttons and missing specs as well as smooth levers.
+        private static SandControl? ReadSander(GameObject prefab, string portId)
+        {
+            if (prefab == null || !prefab.TryGetComponent<InteractablePortFeedersController>(out var feeders)
+                || feeders.entries == null || string.IsNullOrEmpty(portId))
+                return null;
+            foreach (var feeder in feeders.entries)
+            {
+                if (feeder == null || feeder.portId != portId)
+                    continue;
+                if (feeder.GetComponent<ControlSpec>() is INotchedSpec spec)
+                    return new SandControl(spec.IsNotched, spec.NotchCount);
+                return default(SandControl);
+            }
+            return null;
+        }
+
+        private void ApplySand(float amount)
+        {
+            if (sander == null)
+                return;
+            var setting = sandControl.Setting(amount);
+            if (setting > 0f && setting < 1f && !MultipleUnitLink.SameCabThroughout(loco))
+                setting = 1f;
+            if (Mathf.Abs(sander.Value - setting) > 0.01f)
+                sander.Set(setting);
+        }
 
         /// <summary>The control someone or something else has moved since the engineer set it, as the player reads it; null if none.</summary>
         public string MovedByAnother(float now) =>
@@ -740,12 +773,7 @@ namespace AIEngineer.Game
                 else
                     throttle.Set(power, now);
             }
-            if (sander != null)
-            {
-                var sand = output.Sand ? 1f : 0f;
-                if (Mathf.Abs(sander.Value - sand) > 0.01f)
-                    sander.Set(sand);
-            }
+            ApplySand(output.SandAmount);
             if (shifting)
                 dynamicBrake.ForceZero(now);
             else
@@ -909,12 +937,7 @@ namespace AIEngineer.Game
                 else
                     throttle.Set(power, now);
             }
-            if (sander != null)
-            {
-                var sand = output.Sand ? 1f : 0f;
-                if (Mathf.Abs(sander.Value - sand) > 0.01f)
-                    sander.Set(sand);
-            }
+            ApplySand(output.SandAmount);
             if (shifting)
                 dynamicBrake.ForceZero(now);
             else

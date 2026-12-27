@@ -13,6 +13,34 @@ public sealed class SandUsageTests
 
     public SandUsageTests(ITestOutputHelper output) => this.output = output;
 
+    [Fact]
+    public void PartialSandRequiresAVariableControl()
+    {
+        Assert.Equal(0f, default(SandControl).Setting(0f));
+        Assert.Equal(1f, default(SandControl).Setting(0.25f));
+        Assert.Equal(1f, new SandControl(true, 2).Setting(0.25f));
+        Assert.Equal(0.25f, new SandControl(false, 1).Setting(0.25f));
+        Assert.Equal(0.5f, new SandControl(true, 3).Setting(0.25f));
+        Assert.Equal(0.75f, new SandControl(true, 5).Setting(0.6f));
+        Assert.Equal(1f, new SandControl(true, 5).Setting(1f));
+    }
+
+    [Fact]
+    public void RoutineWetBrakingUsesPartialSandUntilSlideOrUrgency()
+    {
+        var caps = new ControlCapabilities { HasTrainBrake = false };
+        var ctrl = new SpeedController();
+        var input = new ControlInput { Speed = 6, Target = 5, ToStop = 150, Dt = 0.2, RailAdhesion = 0.60 };
+        var routine = ctrl.Update(input, caps);
+        Assert.InRange(routine.SandAmount, 0.25f, 0.99f);
+        input.WheelSliding = true;
+        Assert.Equal(1f, ctrl.Update(input, caps).SandAmount);
+        input.WheelSliding = false;
+        Assert.Equal(1f, ctrl.Update(input, caps).SandAmount);
+        input.Target = 2;
+        Assert.Equal(1f, new SpeedController().Update(input, caps).SandAmount);
+    }
+
     private readonly struct LocoSpec
     {
         public readonly string Name;
@@ -146,7 +174,7 @@ public sealed class SandUsageTests
             for (var k = 0; k < 10; k++)
             {
                 const double sub = 0.02;
-                var sandTarget = outp.Sand && sandRemaining > 0 ? 1.0 : 0.0;
+                var sandTarget = sandRemaining > 0 ? outp.SandAmount : 0.0;
                 sandFlow += (sandTarget - sandFlow) * Math.Min(1, sub / 0.5);
                 var burned = Math.Min(sandRemaining, sandFlow * loco.SandRate * sub);
                 sandRemaining -= burned;
@@ -206,7 +234,7 @@ public sealed class SandUsageTests
             }
             for (var k = 0; k < 10; k++)
             {
-                var sandMult = outp.Sand ? 1.4 : 1.0;
+                var sandMult = 1.0 + 0.4 * outp.SandAmount;
                 var limit = adhesion * sandMult * 1.1 * (1.0 - 0.8 * slide);
                 var reqDecel = outp.LocoBrake * 1.2;
                 if (speed > 0.05 && reqDecel > limit)
@@ -233,7 +261,7 @@ public sealed class SandUsageTests
         {
             var h = new HelperController();
             double sand = 0, throttle = 0;
-            bool sandOn = false;
+            float sandAmount = 0f;
             double dryGrip = 74_000, maxForce = 160_000, power = 400_000;
             for (var i = 0; i < 300; i++) // 60 s climb at 4 -> 8 m/s
             {
@@ -254,12 +282,12 @@ public sealed class SandUsageTests
                     EngineRunning = true,
                     HelperIsSteam = false,
                     LeadIsSteam = true,
-                    GripShare = unsanded / (sandOn ? 1.5 : 1.0),
+                    GripShare = unsanded / (1.0 + 0.5 * sandAmount),
                     UnsandedGripShare = unsanded,
                     RailAdhesion = adhesion,
                 });
                 throttle = outp.Throttle;
-                sandOn = outp.Sand;
+                sandAmount = outp.SandAmount;
                 if (outp.Sand)
                     sand += 0.2;
             }
@@ -646,7 +674,7 @@ public sealed class SandUsageTests
             for (var k = 0; k < 10; k++)
             {
                 const double sub = 0.02;
-                var sandTarget = outp.Sand && sandRemaining > 0 ? 1.0 : 0.0;
+                var sandTarget = sandRemaining > 0 ? outp.SandAmount : 0.0;
                 sandFlow += (sandTarget - sandFlow) * Math.Min(1, sub / 0.5);
                 sandRemaining = Math.Max(0, sandRemaining - sandFlow * sandRate * sub);
                 sandCoef = 1.0 + (sandMax - 1.0) * sandFlow;
@@ -746,7 +774,7 @@ public sealed class SandUsageTests
         //    and moderate braking (> 0.20 loco / > 0.30 train), and post-slide sand holds for 5 s.
         var snowCtrl = new SpeedController();
         var snowCrawl = snowCtrl.Update(new ControlInput { Speed = 0.35, Target = 0.0, ToStop = 2.0, Dt = 0.2, RailAdhesion = 0.30, SandLevel = 0.90 }, caps);
-        Assert.True(snowCrawl.Sand);
+        Assert.Equal(1f, snowCrawl.SandAmount);
 
         var snowHold = new SpeedController().Update(new ControlInput { Speed = 0.20, Target = 0.0, ToStop = 1.5, Dt = 0.2, RailAdhesion = 0.30, SandLevel = 0.90 }, caps);
         Assert.True(snowHold.Sand);
@@ -760,7 +788,7 @@ public sealed class SandUsageTests
         ControlOutput after3s = default;
         for (var i = 0; i < 15; i++)
             after3s = snowSlide.Update(new ControlInput { Speed = 5.0, Target = 4.8, ToStop = 150, Dt = 0.2, RailAdhesion = 0.30, SandLevel = 0.25 }, caps);
-        Assert.True(after3s.Sand);
+        Assert.Equal(1f, after3s.SandAmount);
 
         // 2. Low-sand rationing (< 1/3 box) still suppresses non-urgent HoldStopped and routine braking sand on snow.
         var lowHold = new SpeedController().Update(new ControlInput { Speed = 0.20, Target = 0.0, ToStop = 1.5, Dt = 0.2, RailAdhesion = 0.30, SandLevel = 0.25 }, caps);

@@ -56,8 +56,9 @@ namespace AIEngineer.Core.Driving
         public double LocoBrake;
         public double DynamicBrake;
 
-        /// <summary>Whether to sand the rails: the wheels are slipping, or just were.</summary>
-        public bool Sand;
+        /// <summary>Fraction of full flow on a variable sander. A protective request always restores full flow.</summary>
+        public float SandAmount;
+        public bool Sand { get => SandAmount > 0; set => SandAmount = value ? 1f : 0f; }
 
         /// <summary>Finish a grade stop with the measured brake force through the stock low-speed taper.</summary>
         public bool FinishGradeStop;
@@ -2052,7 +2053,7 @@ namespace AIEngineer.Core.Driving
                 }
                 if (needSandBrake)
                     output.LocoBrake = Math.Max(output.LocoBrake, t.SnowSandedIndependent);
-                output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
+                output.SandAmount = BrakingSand(input, output, adhesion, Math.Abs(speed));
                 return output;
             }
             notSlowingFor = 0;
@@ -2427,6 +2428,11 @@ namespace AIEngineer.Core.Driving
                             || burstActive
                             || gradeStartActive
                             || fallbackUphillSand))));
+                // Only a preventive burst can use less than full flow. Keep recovery,
+                // grade starts and sustained pulls at the existing setting.
+                if (output.Sand && burstActive && !input.Slipping && !postSlipActive
+                    && !continuousSand && !gradeStartActive && !fallbackUphillSand)
+                    output.SandAmount = SandControl.PreventiveBurst(adhesion, unsandedGrip);
                 if (!Resting)
                     holdHard = false;
                 // A train that won't move under power: rest the motors rather than burn them.
@@ -2545,7 +2551,7 @@ namespace AIEngineer.Core.Driving
                 output.LocoBrake = Math.Min(output.LocoBrake, slideCeiling);
                 output.DynamicBrake = Math.Min(output.DynamicBrake, slideCeiling);
             }
-            output.Sand = BrakingSand(input, output, adhesion, Math.Abs(speed));
+            output.SandAmount = BrakingSand(input, output, adhesion, Math.Abs(speed));
             return output;
         }
 
@@ -2710,18 +2716,24 @@ namespace AIEngineer.Core.Driving
             lastSlideLevel = input.WheelSliding ? input.WheelSlideLevel : 0;
         }
 
-        private bool BrakingSand(ControlInput input, ControlOutput output, double adhesion, double absSpeed)
+        private float BrakingSand(ControlInput input, ControlOutput output, double adhesion, double absSpeed)
         {
             var t = Tuning;
             if (absSpeed < t.StandingBelow)
-                return false;
+                return 0f;
             if (input.WheelSliding || clock < brakeSandUntil)
-                return true;
-            var lowSand = input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare;
-            if (lowSand && !(input.ToStop <= 0 || input.Speed - input.Target > 2.5))
-                return false;
-            return adhesion < t.BrakeSandAdhesion
-                && (output.LocoBrake > 0.20 || output.DynamicBrake > 0.20 || output.TrainBrake > 0.30);
+                return 1f;
+            var urgent = input.ToStop <= 0 || input.Speed - input.Target > 2.5;
+            if (!urgent && input.SandLevel.HasValue && input.SandLevel.Value < t.SandLowShare)
+                return 0f;
+            if (adhesion >= t.BrakeSandAdhesion
+                || !(output.LocoBrake > 0.20 || output.DynamicBrake > 0.20 || output.TrainBrake > 0.30))
+                return 0f;
+            if (urgent || adhesion < SnowAdhesion || input.LocoWheelSliding || input.Slipping)
+                return 1f;
+            var demand = Math.Max(output.TrainBrake, Math.Max(output.LocoBrake, output.DynamicBrake));
+            // A light brake gets a quarter opening, rising to full at 70% brake.
+            return (float)Clamp(0.25 + 1.5 * (demand - 0.20), 0.25, 1);
         }
 
         private enum GradeStart
