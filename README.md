@@ -10,6 +10,10 @@ Comms Tablet's Engineers app, or the Comms Radio.
 How to play it: [PLAYER-README.md](PLAYER-README.md) (the zip carries it as
 `README.md`). Version history: [CHANGELOG.md](CHANGELOG.md).
 
+**0.22.0 (December 28, 2026)** In Multiplayer Rewrite, both hosts and guests can assign engineers to trains their game controls. An engineer keeps control of the train while working. Everyone in a session needs 0.22.0.
+
+Two players connected with all four updated mods and shared a lit steam locomotive for 30 seconds. Engineer orders and VR were not tested in that session.
+
 **0.21.2 (December 27, 2026)** uses partial sand on locomotives with adjustable
 sanders, including during braking. Automated checks cover both adjustable
 and on/off sanders. This update has not been tested in game.
@@ -24,7 +28,7 @@ that version.
 
 Requires Derail Valley (Build 99) and Unity Mod Manager. Optional: Realistic
 Brakes, Realistic Firing, the Comms Tablet, Railroad Contracts, Skin Manager,
-and Multiplayer (the host drives). Game and third-party mod assemblies are not
+Multiplayer Rewrite, and the original Multiplayer mod (the host drives). Game and third-party mod assemblies are not
 included.
 
 ## Build

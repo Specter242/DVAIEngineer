@@ -228,7 +228,7 @@ namespace AIEngineer.Held
             if (camera == null)
                 return "No tablet: load a game first";
             // A client's item would be its own; the host gives them (as the Comms Tablet).
-            if (!Game.MultiplayerGate.MayDrive)
+            if (!Game.MultiplayerGate.MayGiveItems)
                 return "In multiplayer, only the host can give engineer's tablets";
             if (source == null)
                 return "The engineer's tablet couldn't be built; see the mod's log";

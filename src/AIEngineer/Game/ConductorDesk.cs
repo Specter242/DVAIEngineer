@@ -36,7 +36,7 @@ namespace AIEngineer.Game
         }
 
         /// <summary>Whether the map may offer the conductor a destination now.</summary>
-        public static bool CanPlan => PlayerLoco != null && MultiplayerGate.MayDrive;
+        public static bool CanPlan => PlayerLoco != null && MultiplayerGate.MayDriveLoco(PlayerLoco);
 
         /// <summary>
         /// Has the conductor plan a route for the player's train, standing

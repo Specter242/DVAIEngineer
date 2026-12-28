@@ -140,7 +140,7 @@ in English.
   - **With the Comms Tablet installed,** these pages are its **Engineers**
     app instead, on the Comms Tablet's home screen, and the engineer's
     tablet is not given, sold, or put in front of you by F9; one you saved
-    loads as a Comms Tablet. In multiplayer only the host has the app.
+    loads as a Comms Tablet. With the original Multiplayer mod, only the host has the app.
 - **A helper, by the whistle or horn (doubleheading).** Any locomotive the
   engineer can drive (steam, diesel-electric, diesel-hydraulic,
   diesel-mechanical, electric, or modded) coupled in the train you drive — and
@@ -318,9 +318,9 @@ Hover a setting's ? in the mod manager's window for more.
 
 - **VR:** the tablet's plates can be pressed, but not the tracks and cars
   on its map; use the Comms Radio mode to point at track.
-- **Multiplayer:** only the host gives orders and drives; a client has no
-  tablet pages. Every player needs the mod. Not yet tried in a
-  multiplayer session.
+- **Multiplayer Rewrite** lets each player give orders on trains their game controls.
+  With the original Multiplayer mod only the host gives orders and drives.
+  Everyone needs the same version of AI Engineer.
 - After loading, check **Engineers → Saved**. Nothing sets off on its
   own. Resume a draft to check its cars and orders, or discard it.
   **Resume valid** skips held work and drafts needing review. Timed waits

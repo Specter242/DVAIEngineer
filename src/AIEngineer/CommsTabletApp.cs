@@ -68,7 +68,7 @@ namespace AIEngineer
             return icon;
         }
 
-        /// <summary>Offered wherever this game may run engineers: alone, or as a Multiplayer session's host.</summary>
+        /// <summary>Offered wherever this game may run engineers: alone, as a Multiplayer session's host, or any player under DvMp.</summary>
         public static bool Available() => MultiplayerGate.MayDrive;
 
         public static int Open(RectTransform region, GameObject tablet, Action invalidate, Action<int, Rect, bool> placeSlot,

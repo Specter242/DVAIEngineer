@@ -233,6 +233,7 @@ namespace AIEngineer
             {
                 try
                 {
+                    MultiplayerGate.KeepTrain(s.Loco, false, ref s.TrainHeld);
                     s.Dispose();
                 }
                 catch (Exception e)
@@ -279,6 +280,16 @@ namespace AIEngineer
         {
             if (loco == null || !loco.IsLoco)
                 return null;
+            // Orders require current authority even when a previous driver left a cached crew.
+            // Read-only callers can still inspect its history after a handover.
+            if (create && !MultiplayerGate.MayDriveLoco(loco))
+            {
+                // Before anything is touched: handing a client's loco jobs would uncouple cars at once.
+                if (Time.unscaledTime > nextGateNotice)
+                    Main.Notify($"AI engineer: {MultiplayerGate.Refusal}.");
+                nextGateNotice = Time.unscaledTime + 10f;
+                return null;
+            }
             foreach (var s in sessions)
             {
                 if (s.Loco == loco)
@@ -286,14 +297,6 @@ namespace AIEngineer
             }
             if (!create || World == null)
                 return null;
-            if (!MultiplayerGate.MayDrive)
-            {
-                // Before anything is touched: handing a client's loco jobs would uncouple cars at once.
-                if (Time.unscaledTime > nextGateNotice)
-                    Main.Notify("AI engineer: only the host runs engineers in multiplayer.");
-                nextGateNotice = Time.unscaledTime + 10f;
-                return null;
-            }
             var session = new Session(loco, world, NewSettings())
             {
                 NextTick = Time.time,
@@ -431,6 +434,9 @@ namespace AIEngineer
                         s.Dispose();
                         continue;
                     }
+                    // A crew that stopped working while off the active list lets go of its DvMp hold here.
+                    if (s.TrainHeld && s.Engineer.Mode == EngineerMode.Off && !s.ConductorWorking)
+                        MultiplayerGate.KeepTrain(s.Loco, false, ref s.TrainHeld);
                     if (schedule.Needed(now, s.Engineer.Mode != EngineerMode.Off || s.ConductorWorking, s.Idle, s.NextTick, s.WhistleActive))
                         active.Add(s);
                 }
@@ -454,6 +460,8 @@ namespace AIEngineer
                 if (s.WhistleActive)
                     s.TickWhistle(now);
                 var working = s.Engineer.Mode != EngineerMode.Off || s.ConductorWorking;
+                // Under DvMp a working crew keeps its train on this game, and lets go once it stops working.
+                MultiplayerGate.KeepTrain(s.Loco, working, ref s.TrainHeld);
                 var idle = s.Idle;
                 if (!schedule.Needed(now, working, idle, s.NextTick, s.WhistleActive))
                 {

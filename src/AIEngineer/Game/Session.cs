@@ -258,6 +258,9 @@ namespace AIEngineer.Game
         /// <summary>The loco's power, or a caboose: what rides with the loco through a job run (<see cref="TrainMakeup.RidingWithLoco"/>).</summary>
         public static bool RidesWithLoco(TrainCar car) => IsPower(car) || (car != null && car.IsCaboose);
 
+        /// <summary>Whether this game holds the loco's train under DvMp while the engineer works (MultiplayerGate.KeepTrain).</summary>
+        internal bool TrainHeld;
+
         /// <summary>
         /// Whether the engineer has nothing to do but hold the train:
         /// standing on hold, with no orders, waiting for release, or at a warehouse
@@ -281,7 +284,7 @@ namespace AIEngineer.Game
 
         public string Pause()
         {
-            if (!MultiplayerGate.MayDrive || !CanPause || !Engineer.Pause())
+            if (!MultiplayerGate.MayDriveLoco(Loco) || !CanPause || !Engineer.Pause())
                 return "No active engineer to hold";
             pausedCars = Loco.trainset.cars.ToArray();
             RecordEvent("Hold requested");
@@ -293,7 +296,7 @@ namespace AIEngineer.Game
 
         public string Resume()
         {
-            if (!MultiplayerGate.MayDrive || !Paused || Loco == null || Loco.trainset == null)
+            if (!MultiplayerGate.MayDriveLoco(Loco) || !Paused || Loco == null || Loco.trainset == null)
                 return "No held engineer to resume";
             var cars = Loco.trainset.cars;
             if (pausedCars == null || cars.Count != pausedCars.Length)
@@ -462,9 +465,9 @@ namespace AIEngineer.Game
             {
                 if (Loco == null)
                     return;
-                if (!MultiplayerGate.MayDrive)
+                if (!MultiplayerGate.MayDriveLoco(Loco))
                 {
-                    StandConductorDown("only the host has a conductor in multiplayer");
+                    StandConductorDown(MultiplayerGate.Refusal);
                     return;
                 }
                 var state = Read();
@@ -921,10 +924,10 @@ namespace AIEngineer.Game
                 Main.Notify($"AI engineer: {Name} {Unsupported}.");
                 return;
             }
-            if (!MultiplayerGate.MayDrive)
+            if (!MultiplayerGate.MayDriveLoco(Loco))
             {
                 Stop(secure: false);
-                Main.Notify("AI engineer: only the host runs engineers in multiplayer.");
+                Main.Notify($"AI engineer: {Name}: {MultiplayerGate.Refusal}.");
                 return;
             }
             if (!Controls.Usable)

@@ -102,9 +102,35 @@ namespace AIEngineer
             var host = new GameObject("AIEngineer");
             Object.DontDestroyOnLoad(host);
             host.AddComponent<Host>();
+#if !PUBLIC_RELEASE
+            LoadDvMpTest(modEntry);
+#endif
             Log($"loaded {modEntry.Info.Version}");
             return true;
         }
+
+#if !PUBLIC_RELEASE
+        /// <summary>
+        /// The two-player test for DvMp's harness (src/AIEngineer.DvMpTest), when it lies beside the mod and DvMp is
+        /// installed: an assembly of its own, as one type here needing DvMp.Api would fail the mod without DvMp. Loaded
+        /// from its bytes, so its reference to this assembly binds to the one already loaded.
+        /// </summary>
+        private static void LoadDvMpTest(UnityModManager.ModEntry modEntry)
+        {
+            var path = System.IO.Path.Combine(modEntry.Path, "AIEngineer.DvMpTest.dll");
+            if (!System.IO.File.Exists(path) || UnityModManager.FindMod("DvMp") == null)
+                return;
+            try
+            {
+                System.Reflection.Assembly.Load(System.IO.File.ReadAllBytes(path));
+                Log("DvMp two-player test loaded");
+            }
+            catch (Exception e)
+            {
+                Error("Couldn't load the DvMp two-player test", e);
+            }
+        }
+#endif
 
         public static void Log(string message) => Mod?.Logger.Log(message);
 

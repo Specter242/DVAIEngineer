@@ -1,5 +1,9 @@
 # AI Engineer: changelog
 
+## 0.22.0 (2026-12-28)
+
+- In Multiplayer Rewrite, both hosts and guests can assign engineers to trains their game controls. An engineer keeps control of the train while working. Everyone in a session needs 0.22.0.
+
 ## 0.21.2 (2026-12-27)
 
 - On locomotives with adjustable sanders, the engineer now uses less sand when a light application is enough. Full sand is still available when grip is poor.

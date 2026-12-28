@@ -284,7 +284,7 @@ namespace AIEngineer.UI.Tablet
         {
             var active = crew.Engineer.MeetPreference == preference;
             if (Button(new Rect(x, Top + 79, width, 62), preference.ToString(), active ? PlateOn : Plate,
-                MultiplayerGate.MayDrive && crew.Engineer.Mode == EngineerMode.Waypoints))
+                MultiplayerGate.MayDriveLoco(crew.Loco) && crew.Engineer.Mode == EngineerMode.Waypoints))
             {
                 crew.Engineer.MeetPreference = preference;
                 crew.RecordEvent($"Meet preference: {preference}");

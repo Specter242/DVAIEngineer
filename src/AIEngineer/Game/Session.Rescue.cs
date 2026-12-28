@@ -54,7 +54,7 @@ namespace AIEngineer.Game
 
         internal string StartRescue(TrainCar lead)
         {
-            if (!MultiplayerGate.MayDrive || !CanOfferRescue(Loco, lead) || Rescuing || !Parked(Loco)
+            if (!MultiplayerGate.MayDriveLoco(Loco) || !CanOfferRescue(Loco, lead) || Rescuing || !Parked(Loco)
                 || !Controls.Usable || !Controls.HasLocoBrake || !Controls.HasTrainBrakeControl
                 || Loco.SimController?.controlsOverrider?.BrakeCutout == null || Dispatch.Unrestored(Loco)
                 || Loco.preventCouple || !IndependentLocomotive())
@@ -255,7 +255,7 @@ namespace AIEngineer.Game
         internal string ReturnFromRescue()
         {
             var run = rescue;
-            if (!RescueHelping || !MultiplayerGate.MayDrive || Helper == null || !run.JointIntact
+            if (!RescueHelping || !MultiplayerGate.MayDriveLoco(Loco) || Helper == null || !run.JointIntact
                 || PlayerManager.Car != run.Lead || !IndependentLocomotive() || Host.EngineerOn(run.Joined)
                 || Controls.MovedByAnother(Time.time) != null)
                 return "Check the crew, coupling and controls. No cars detached.";

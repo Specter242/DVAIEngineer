@@ -83,4 +83,11 @@
     <InternalsVisibleTo Include="AIEngineer.AdapterCheck" />
   </ItemGroup>
 
+  <!-- The two-player test under DvMp (src/AIEngineer.DvMpTest), which never ships. Granted in public
+       builds too, as the game's Mono checks access at run time: DvMp's harness can then run the test
+       beside a public build (a separate loader mod loads it there; Main.LoadDvMpTest is developer-only). -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="AIEngineer.DvMpTest" />
+  </ItemGroup>
+
 </Project>
